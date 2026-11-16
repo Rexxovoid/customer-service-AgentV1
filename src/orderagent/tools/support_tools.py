@@ -1,7 +1,12 @@
+import json
+import re
+import sqlite3
+import time
 from uuid import NAMESPACE_URL, uuid5
 
 from langchain.tools import ToolRuntime, tool
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.callbacks.manager import dispatch_custom_event
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from langgraph.types import Command
 
@@ -9,6 +14,7 @@ from orderagent.integrations.handoff import HandoffGateway, HandoffRequest, Hand
 from orderagent.integrations.ragflow import RAG_ERROR_MESSAGES
 from orderagent.schemas.order_schema import ToolContext, ToolResult
 from orderagent.schemas.support_schema import HandoffQuery, SupportQuery
+from orderagent.tools.issue_event_policy import save_resolution_before_end
 from orderagent.tools.session_policy import (
     AUTO_HANDOFF_FROM,
     HANDOFF_SUGGESTION,
@@ -91,7 +97,7 @@ def support_reply(state) -> str:
 
 
 def create_support_tools(
-    repository, gateway: HandoffGateway, *, order_repository=None
+    repository, gateway: HandoffGateway, *, order_repository=None, issue_repository=None
 ) -> list[BaseTool]:
     """通过官方工具和Command实现咨询、交接与结束，不持久化质量登记。"""
 
@@ -102,6 +108,56 @@ def create_support_tools(
             for c in runtime.state["messages"][-1].tool_calls
             if c["id"] == runtime.tool_call_id
         )
+        # 统一记录实际已提供方案，避免只有网页入口保存、CLI和测评缺少同一事件。
+        # 沿用已校验的本人会话关联；不由方案创建问题，不把建议当成已尝试。
+        if (
+            issue_repository is not None
+            and result.ok
+            and (result.data or {}).get("action") == "advice"
+        ):
+            started = time.perf_counter()
+            memory_status = "not_linked"
+            try:
+                context = runtime.context
+                conversation = getattr(context, "conversation_id", None)
+                current = next(
+                    (m for m in reversed(runtime.state["messages"]) if isinstance(m, HumanMessage)),
+                    None,
+                )
+                selected = (
+                    issue_repository.linked(context.user_id, conversation) if conversation else None
+                )
+                if selected and current and current.id:
+                    issue_repository.append(
+                        context.user_id,
+                        selected,
+                        "advice",
+                        {
+                            "text": result.data["answer"],
+                            "customer_reply": result.data["message"],
+                            "knowledge_id": result.data.get("id"),
+                        },
+                        "tool_result",
+                        f"advice:{conversation}:{current.id}",
+                        conversation,
+                        current.id,
+                    )
+                    memory_status = "saved"
+            except Exception:
+                memory_status = "write_failed"
+            finally:
+                try:
+                    dispatch_custom_event(
+                        "memory_diagnostic",
+                        {
+                            "operation": "provided_advice",
+                            "status": memory_status,
+                            "seconds": time.perf_counter() - started,
+                        },
+                        config=runtime.config,
+                    )
+                except Exception:
+                    pass
         visible_result = result
         if result.data and result.data.get("action") in {"advice", "clarification"}:
             visible_result = result.model_copy(
@@ -169,8 +225,14 @@ def create_support_tools(
     ) -> Command:
         """查询耳机、鼠标、键盘故障规则，允许多次有依据排查，不登记订单售后。
 
+        用户问“之前那个问题还有别的办法吗”仍是继续求解：从当前上下文或记忆读取症状、环境及
+        已给方案后调用本工具，不以列出问题档案代替处理，不重复询问是否需要排查。
+        只有曾提供方案不代表用户试过；已明确无效步骤不要当作新方案，不能编造替代维修动作。
+
         category只能headphones/mice/keyboards；issue写具体症状；environment只填用户明确提供
-        的型号、系统、连接方式，禁止猜测。订单号可选，提供时必须是用户已说过的本人订单。
+        的型号、系统、连接方式，禁止猜测。订单号可选，可来自本会话用户原文、成功订单查询，
+        或已读取且程序能复核的本人历史引用；历史只是候选，仍核验当前归属。
+        多个候选先确认目标或读取明确关联的问题详情，不默认最近一笔；来源不足先核对，不编造来源。
         同一故障未解决时继续用本工具，不能仅因已给方案就人工；不能用商品工具找维修方案。
         首次问题及同问题继续求解is_question=true；只补信息或查询进度为false。
         明确换成新的独立故障才令new_issue=true，不清楚先询问，禁止为规避次数伪造新问题。
@@ -199,19 +261,126 @@ def create_support_tools(
         )
         binding = order_id or ("" if new_issue else state.get("support_order_id", ""))
         if binding and order_repository is not None:
-            supplied = any(
-                isinstance(m, HumanMessage) and binding in m.text for m in state["messages"]
+            # 来源与归属分开：只认可真实工具消息，再回读当前用户数据库，不信模型自报来源。
+            order_pattern = re.compile(
+                r"(?<![A-Za-z0-9_-])" + re.escape(binding) + r"(?![A-Za-z0-9_-])"
             )
-            owned = (
-                order_repository.find_owned(binding, runtime.context.user_id)
-                if isinstance(runtime.context, ToolContext) and supplied
+            source = (
+                "current_user_message"
+                if any(
+                    isinstance(m, HumanMessage) and order_pattern.search(m.text)
+                    for m in state["messages"]
+                )
                 else None
             )
+            error_code = "ORDER_SOURCE_REQUIRED"
+            calls = {
+                call["id"]: call
+                for message in state["messages"]
+                if isinstance(message, AIMessage)
+                for call in message.tool_calls
+            }
+            user = runtime.context.user_id if isinstance(runtime.context, ToolContext) else None
+            if source is None and any(
+                isinstance(m, ToolMessage)
+                and m.name == "query_order"
+                and m.status != "error"
+                and calls.get(m.tool_call_id, {}).get("name") == "query_order"
+                and calls[m.tool_call_id].get("args", {}).get("order_id") == binding
+                and isinstance(m.artifact, dict)
+                and m.artifact.get("ok") is True
+                and (m.artifact.get("data") or {}).get("order_id") == binding
+                for m in state["messages"]
+            ):
+                source = "order_query_result"
+            for message in reversed(state["messages"]):
+                if source or not user:
+                    break
+                if not isinstance(message, ToolMessage) or message.status == "error":
+                    continue
+                call = calls.get(message.tool_call_id, {})
+                if call.get("name") != message.name:
+                    continue
+                if message.name == "recall_issue_memory" and issue_repository is not None:
+                    try:
+                        payload = json.loads(message.content)
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(payload, dict) or payload.get("ok") is not True:
+                        continue
+                    data = payload.get("data") or {}
+                    if not isinstance(data, dict):
+                        continue
+                    if data.get("id") and call.get("args", {}).get("issue_id") != data["id"]:
+                        continue
+                    candidates = data.get("issues", [])
+                    orders = data.get("orders", [])
+                    if len(candidates) > 1 or len(orders) > 1:
+                        error_code = "ORDER_SOURCE_AMBIGUOUS"
+                        break
+                    try:
+                        if any(row.get("order_id") == binding for row in orders) and any(
+                            row.get("order_id") == binding
+                            and row.get("source") == "owned_order_query"
+                            for row in issue_repository.orders(user)
+                        ):
+                            source = "remembered_order"
+                        for candidate in [data] if data.get("id") else candidates:
+                            if source:
+                                break
+                            saved = issue_repository.get(user, candidate["id"])
+                            visible_ids = (
+                                {e["id"] for e in data.get("events", []) if isinstance(e, dict)}
+                                if data.get("id")
+                                else None
+                            )
+                            if visible_ids is None and (
+                                candidate.get("title") != saved["title"]
+                                or not order_pattern.search(saved["title"])
+                            ):
+                                continue
+                            if any(
+                                e["source"] == "user_statement"
+                                and e.get("message_id")
+                                and (visible_ids is None or e["id"] in visible_ids)
+                                and order_pattern.search(e["payload"].get("quote", ""))
+                                for e in saved["events"]
+                            ):
+                                source = "historical_user_reference"
+                    except LookupError:
+                        # 历史引用已失效或不属于当前用户，不能使用旧工具快照放行。
+                        continue
+                    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+                        error_code = "ORDER_SOURCE_UNAVAILABLE"
+            if not user:
+                error_code = "CONTEXT_REQUIRED"
+            owned = order_repository.find_owned(binding, user) if source and user else None
+            if source and user and owned is None:
+                error_code = "ORDER_NOT_FOUND"
+            try:
+                dispatch_custom_event(
+                    "order_source_diagnostic",
+                    {
+                        "stage": "order_source_validation",
+                        "source": source,
+                        "error_code": None if owned is not None else error_code,
+                        "ownership_verified": owned is not None,
+                    },
+                    config=runtime.config,
+                )
+            except Exception:
+                pass
             if owned is None:
+                message = {
+                    "ORDER_SOURCE_REQUIRED": "暂时无法确认订单来源，请提供订单号或核对之前的订单。",
+                    "ORDER_SOURCE_AMBIGUOUS": "之前问过多个问题或订单，请先确认这次要查哪一笔。",
+                    "ORDER_SOURCE_UNAVAILABLE": "暂时无法核对之前的订单记录，请提供订单号。",
+                    "CONTEXT_REQUIRED": "登录状态暂时无法确认，请重新登录后查询。",
+                }.get(error_code, "订单不存在或不属于当前用户。")
                 return command(
                     runtime,
                     {},
-                    ToolResult.failure("ORDER_NOT_FOUND", "订单不存在或不属于当前用户。"),
+                    ToolResult.failure(error_code, message),
                 )
             prefix = {"headphones": "HP-P-", "mice": "MS-P-", "keyboards": "KB-P-"}[category]
             if not any(item.product_id.startswith(prefix) for item in owned.items):
@@ -243,7 +412,24 @@ def create_support_tools(
         if state["support_question_count"] >= AUTO_HANDOFF_FROM:
             return handoff(runtime, state, "同一质量问题第6次有效求解仍未解决，自动转人工")
         history = {k: list(v) for k, v in state.get("support_advice_history", {}).items()}
-        attempts = history.get(key, [])
+        historical = getattr(runtime.context, "historical_attempts", ())
+        if issue_repository is not None and getattr(runtime.context, "conversation_id", None):
+            try:
+                selected = issue_repository.linked(
+                    runtime.context.user_id, runtime.context.conversation_id
+                )
+                historical = tuple(
+                    e["payload"]["text"]
+                    for e in (
+                        issue_repository.get(runtime.context.user_id, selected)["events"]
+                        if selected
+                        else []
+                    )
+                    if e["kind"] == "advice"
+                )[-5:]
+            except Exception:
+                historical = ()
+        attempts = list(dict.fromkeys([*historical, *history.get(key, [])]))
         query = query.model_copy(update={"attempted_solutions": attempts})
         state["support_error_code"] = ""
         try:
@@ -272,7 +458,7 @@ def create_support_tools(
         elif knowledge.answer in attempts:
             message = (
                 "这些步骤已经提供过，不重复推荐。"
-                "请告诉我已尝试的步骤和结果，以便继续核查；也可选择人工。"
+                "本次没有查到其他有依据的方案，也可选择人工继续核查。"
             )
             phase = "awaiting_information"
         else:
@@ -355,7 +541,14 @@ def create_support_tools(
 
         引用、假设、否定的结束话术不能触发；单纯沉默、断网不能调用。
         清空问题计数、咨询上下文和待确认引导，绝不删除退货台账、不标记退款完成、不撤销平台申请。
+        明确解决短句由程序先尝试保存当前唯一问题的解决事件；普通结束不标记解决，记忆失败不阻断结束。
         """
+        memory = save_resolution_before_end(
+            issue_repository, runtime.context, runtime.state["messages"], config=runtime.config
+        )
+        message = "本次咨询已结束。如果还有新问题，可以开启新的咨询。已有退货申请不会因此取消。"
+        if memory["memory_status"] == "write_failed":
+            message += "部分历史记录暂未保存。"
         return command(
             runtime,
             reset_consultation(),
@@ -363,7 +556,9 @@ def create_support_tools(
                 ok=True,
                 data={
                     "action": "session_ended",
-                    "message": "本次咨询已结束，提问次数已清零；已有退货记录保持不变。",
+                    "message": message,
+                    "memory_status": memory["memory_status"],
+                    "memory_code": memory.get("code"),
                 },
             ),
         )

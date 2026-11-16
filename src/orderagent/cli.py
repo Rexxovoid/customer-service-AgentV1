@@ -70,7 +70,10 @@ def main() -> int:
                             **tracking,
                             "callbacks": [collector, *tracking.get("callbacks", [])],
                         },
-                        context=context,
+                        context=ToolContext(
+                            user_id=context.user_id,
+                            conversation_id=config["configurable"]["thread_id"],
+                        ),
                         print_mode=("updates", "custom") if args.trace else (),
                     )
                 finally:

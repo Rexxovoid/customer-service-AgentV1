@@ -15,11 +15,13 @@ from orderagent.models import create_deepseek_model
 from orderagent.prompts.order_prompt import ORDER_SYSTEM_PROMPT
 from orderagent.repositories import JsonOrderRepository, JsonProductRepository
 from orderagent.repositories.after_sales_repository import AfterSalesRepository
+from orderagent.repositories.issue_repository import IssueRepository
 from orderagent.repositories.support_repository import JsonSupportRepository
 from orderagent.schemas.order_schema import ToolContext
 from orderagent.schemas.return_schema import ReturnAgentState
 from orderagent.settings import Settings
 from orderagent.tools import ProductQueryTool, create_order_query_tool
+from orderagent.tools.issue_tools import create_issue_tools
 from orderagent.tools.return_tools import create_return_tool
 from orderagent.tools.support_tools import create_support_tools
 
@@ -32,12 +34,16 @@ def create_order_agent(
     return_gateway: ReturnGateway | None = None,
     return_clock: Callable[[], datetime] | None = None,
     support_repository=None,
+    issue_repository=None,
 ):
     """组装官方Agent图、业务工具、中间件和内存检查点，支持注入测试模型或客服适配器。"""
     after_sales = AfterSalesRepository(settings.after_sales_db_path)
     order_repository = JsonOrderRepository(settings.orders_path, after_sales)
     agent_model = model if model is not None else create_deepseek_model(settings)
-    query_tool = create_order_query_tool(order_repository)
+    issue_repository = issue_repository or IssueRepository(
+        settings.after_sales_db_path.parent / "chat" / "chat.sqlite3"
+    )
+    query_tool = create_order_query_tool(order_repository, issue_repository)
     product_tool = ProductQueryTool(JsonProductRepository(settings.products_path))
     gateway = (
         handoff_gateway
@@ -52,7 +58,10 @@ def create_order_agent(
         else:
             support_repository = JsonSupportRepository([settings.support_path])
     support_tools = create_support_tools(
-        support_repository, gateway, order_repository=order_repository
+        support_repository,
+        gateway,
+        order_repository=order_repository,
+        issue_repository=issue_repository,
     )
     return_tool = create_return_tool(
         order_repository,
@@ -66,7 +75,16 @@ def create_order_agent(
     )
     return create_deep_agent(
         model=agent_model,
-        tools=[query_tool, product_tool.as_langchain_tool(), *support_tools, return_tool],
+        tools=[
+            query_tool,
+            product_tool.as_langchain_tool(),
+            *support_tools,
+            return_tool,
+            *create_issue_tools(
+                issue_repository
+                or IssueRepository(settings.after_sales_db_path.parent / "chat" / "chat.sqlite3")
+            ),
+        ],
         system_prompt=ORDER_SYSTEM_PROMPT,
         context_schema=ToolContext,
         state_schema=ReturnAgentState,
@@ -74,7 +92,7 @@ def create_order_agent(
         middleware=[
             # 框架内部需要read_file；业务策略同时隐藏并拦截该工具。
             FilesystemMiddleware(tools=["read_file"]),
-            BusinessToolPolicyMiddleware(gateway, order_repository, after_sales),
+            BusinessToolPolicyMiddleware(gateway, order_repository, after_sales, issue_repository),
             ModelCallLimitMiddleware(run_limit=settings.max_model_calls, exit_behavior="error"),
             ToolCallLimitMiddleware(run_limit=settings.max_tool_calls, exit_behavior="error"),
         ],

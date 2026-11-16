@@ -8,7 +8,7 @@ from orderagent.agents.agent_factory import create_order_agent
 from orderagent.integrations.handoff import HandoffResponse, MockHandoffGateway
 from orderagent.repositories.order_repository import DataLoadError
 from orderagent.repositories.support_repository import JsonSupportRepository
-from orderagent.schemas.order_schema import ToolContext
+from orderagent.schemas.order_schema import OrderQuery, ToolContext
 from orderagent.schemas.support_schema import HandoffQuery, SupportQuery
 from orderagent.settings import ConfigurationError, Settings
 from orderagent.tools.support_tools import create_support_tools
@@ -178,11 +178,12 @@ def test_not_tried_and_resolved_feedback_do_not_transfer():
         gateway=gateway,
     )
     ask(graph, "耳机左耳没有声音")
-    ask(graph, "还没用这个办法")
+    pending = ask(graph, "还没用这个办法")
+    assert pending["support_phase"] == "advised"
     state = ask(graph, "已经解决了")
-    assert state["support_phase"] == "advised"
+    assert state["support_phase"] is None and state["support_question_count"] == 0
     assert not gateway.requests
-    assert len(model._requests) == 3
+    assert len(model._requests) == 2
 
 
 def test_explicit_handoff_needs_no_model_and_passes_issue():
@@ -239,7 +240,7 @@ def test_parallel_quality_calls_are_rejected():
     assert not state.get("support_advice")
     results = [m for m in state["messages"] if isinstance(m, ToolMessage)]
     assert len(results) == 2
-    assert all(m.artifact["error"]["code"] == "INVALID_ARGUMENTS" for m in results)
+    assert all(m.artifact["error"]["code"] == "DUPLICATE_TOOL_CALL" for m in results)
 
 
 def test_model_schemas_hide_identity_and_mock_controls(repository):
@@ -257,6 +258,114 @@ def test_model_schemas_hide_identity_and_mock_controls(repository):
         "topic",
         "request_human",
     }
+
+
+@pytest.mark.parametrize(
+    "source,expected",
+    [
+        ("current", None), ("history_list", None), ("history_detail", None),
+        ("remembered_order", None), ("query_result", None),
+        ("missing", "ORDER_SOURCE_REQUIRED"), ("foreign_history", "ORDER_SOURCE_REQUIRED"),
+        ("stale", "ORDER_SOURCE_REQUIRED"), ("unavailable", "ORDER_SOURCE_UNAVAILABLE"),
+        ("ambiguous", "ORDER_SOURCE_AMBIGUOUS"),
+        ("unowned_current", "ORDER_NOT_FOUND"), ("unowned_history", "ORDER_NOT_FOUND"),
+        ("partial_number", "ORDER_SOURCE_REQUIRED"), ("no_context", "CONTEXT_REQUIRED"),
+    ],
+)
+def test_quality_order_provenance_is_revalidated_without_old_user_messages(
+    tmp_path, monkeypatch, source, expected
+):
+    import sqlite3
+
+    from orderagent.evaluation.runner import Collector, FixtureKnowledge
+    from orderagent.repositories import JsonOrderRepository
+    from orderagent.repositories.issue_repository import IssueRepository
+    from orderagent.tools.order_query_tool import query_order
+
+    settings = Settings(after_sales_db_path=tmp_path / "business.sqlite3")
+    memory = IssueRepository(tmp_path / "chat.sqlite3")
+    order_id = "DEMO-HP-O-0001" if source.startswith("unowned") else "DEMO-HP-O-0004"
+    original = f"订单{order_id}的耳机左耳没声音"
+    responses = []
+    if source in {
+        "history_list", "history_detail", "foreign_history", "stale", "unavailable",
+        "ambiguous", "unowned_history",
+    }:
+        issue = memory.append(
+            "OTHER" if source == "foreign_history" else "DEMO-U-004", "", "statement",
+            {"text": original, "quote": original}, "user_statement", "old-event",
+            "old-conversation", "old-message",
+        )
+        if source == "ambiguous":
+            memory.append(
+                "DEMO-U-004", "", "statement",
+                {"text": "订单DEMO-HP-O-0008右耳无声", "quote": "订单DEMO-HP-O-0008右耳无声"},
+                "user_statement", "another-event", "another-conversation", "another-message",
+            )
+        args = {} if source in {"history_list", "ambiguous"} else {"issue_id": issue}
+        responses.append(tool_call("recall_issue_memory", args, "read-history"))
+        if source in {"stale", "unavailable"}:
+            get = memory.get
+            reads = []
+
+            def changed_after_read(*args):
+                reads.append(1)
+                if len(reads) > 1:
+                    if source == "stale":
+                        raise LookupError("reference removed")
+                    raise sqlite3.OperationalError("private database error")
+                return get(*args)
+
+            monkeypatch.setattr(memory, "get", changed_after_read)
+    elif source == "remembered_order":
+        result = query_order(
+            JsonOrderRepository(settings.orders_path),
+            OrderQuery(order_id=order_id),
+            ToolContext(user_id="DEMO-U-004"),
+        )
+        assert result.ok
+        memory.remember_order("DEMO-U-004", result.data, "old-query")
+        responses.append(tool_call("recall_issue_memory", {}, "read-orders"))
+    elif source == "query_result":
+        responses.append(tool_call("query_order", {"order_id": order_id}, "query-order"))
+    responses.extend([
+        quality_call(order_id=order_id, environment="播放设备支持声道平衡"),
+        AIMessage(content="请核对订单信息。"),
+    ])
+    model = ScriptedChatModel(responses=responses)
+    graph = create_order_agent(
+        settings, model=model, issue_repository=memory,
+        support_repository=FixtureKnowledge("basic_headphone_rule"),
+    )
+    collector = Collector()
+    text = original if source in {"current", "unowned_current", "no_context"} else (
+        "订单DEMO-HP-O-00040耳机没声音" if source == "partial_number"
+        else "之前那个耳机问题还是没声音，订单已经核验过了。"
+    )
+    state = graph.invoke(
+        {"messages": [{"role": "user", "content": text}]},
+        {"configurable": {"thread_id": "new-thread"}, "callbacks": [collector]},
+        context=None if source == "no_context" else ToolContext(
+            user_id="DEMO-U-004", conversation_id="new-conversation"
+        ),
+    )
+    result = next(
+        m.artifact for m in state["messages"]
+        if isinstance(m, ToolMessage) and m.name == "query_quality_support"
+    )
+    assert result["ok"] is (expected is None)
+    if expected:
+        assert result["error"]["code"] == expected
+        assert not state.get("support_question_count")
+    else:
+        assert state["support_order_id"] == order_id
+        assert state["support_phase"] == "advised"
+    diagnostic = next(e["data"] for e in collector.events if e["name"] == "order_source_diagnostic")
+    assert diagnostic["error_code"] == expected
+    assert diagnostic["ownership_verified"] is (expected is None)
+    # 历史来源测试未向新线程复制原用户消息。
+    if source not in {"current", "unowned_current", "no_context", "partial_number"}:
+        assert all(order_id not in m.text for m in state["messages"] if m.type == "human")
 
 
 def test_environment_constraints_and_specific_case_priority(repository):

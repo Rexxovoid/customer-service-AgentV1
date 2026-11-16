@@ -1,20 +1,22 @@
 import hashlib
 import json
+import sqlite3
 import time
 
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from openai import OpenAI
 
 from orderagent.evaluation.schemas import QualityScore
 from orderagent.prompts.order_prompt import load_prompt
 
 
-def check_turn(checks, state, messages, gateway):
+def check_turn(checks, state, messages, gateway, *, issue_repository=None, user_id=None):
     """只检查显式机器断言，不将自然语言规格自动视为已覆盖。"""
     calls = [c for m in messages if isinstance(m, AIMessage) for c in m.tool_calls]
     results = []
     for check in checks:
         actual = None
+        available = True
         if check.kind == "state":
             actual = state.get(check.key)
         elif check.kind == "creates":
@@ -34,7 +36,32 @@ def check_turn(checks, state, messages, gateway):
             )
         elif check.kind == "answer_contains":
             actual = check.key in state["messages"][-1].text
-        results.append({**check.model_dump(), "actual": actual, "passed": actual == check.value})
+        elif check.kind in {"issue_event", "issue_status"}:
+            current = next(
+                (m for m in reversed(state["messages"]) if isinstance(m, HumanMessage)), None
+            )
+            available = bool(issue_repository is not None and user_id and current and current.id)
+            if available:
+                try:
+                    with issue_repository.connect() as db:
+                        if check.kind == "issue_event":
+                            actual = db.execute(
+                                "SELECT 1 FROM issue_events "
+                                "WHERE user_id=? AND message_id=? AND kind=? LIMIT 1",
+                                (user_id, current.id, check.key),
+                            ).fetchone() is not None
+                        else:
+                            rows = db.execute(
+                                "SELECT DISTINCT i.id,i.status FROM issues i JOIN issue_events e "
+                                "ON i.id=e.issue_id AND i.user_id=e.user_id "
+                                "WHERE e.user_id=? AND e.message_id=?", (user_id, current.id),
+                            ).fetchall()
+                            actual = rows[0]["status"] if len(rows) == 1 else None
+                except sqlite3.Error:
+                    available = False
+        results.append({
+            **check.model_dump(), "actual": actual, "passed": available and actual == check.value
+        })
     return results
 
 

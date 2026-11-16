@@ -1,14 +1,19 @@
+import time
 from uuid import uuid4
 
 from langchain.agents.middleware import AgentMiddleware, ModelResponse, hook_config
+from langchain_core.callbacks.manager import dispatch_custom_event
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.config import get_config
-from pydantic import BaseModel, ConfigDict, ValidationError
+from langgraph.types import Command
+from pydantic import BaseModel, ConfigDict
 
 from orderagent.schemas.order_schema import OrderQuery, ToolResult
 from orderagent.schemas.product_schema import ProductQuery
 from orderagent.schemas.return_schema import ReturnAgentState, ReturnQuery
 from orderagent.schemas.support_schema import HandoffQuery, SupportQuery
+from orderagent.tools.issue_event_policy import RESOLUTION_PHRASES, save_resolution_before_end
+from orderagent.tools.issue_tools import IssueMemoryQuery
 from orderagent.tools.session_policy import (
     AUTO_HANDOFF_FROM,
     HANDOFF_SUGGESTION,
@@ -17,6 +22,12 @@ from orderagent.tools.session_policy import (
     reset_consultation,
 )
 from orderagent.tools.support_tools import support_reply, transfer_support
+from orderagent.tools.tool_execution_policy import (
+    evaluate_batch,
+    refresh_dependencies,
+    tool_call_key,
+    tool_payload,
+)
 
 
 class EndSessionQuery(BaseModel):
@@ -30,6 +41,8 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
 
     state_schema = ReturnAgentState
     argument_schemas = {
+        "recall_issue_memory": IssueMemoryQuery,
+        "record_issue_memory": IssueMemoryQuery,
         "query_order": OrderQuery,
         "query_products": ProductQuery,
         "query_quality_support": SupportQuery,
@@ -38,15 +51,21 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
         "end_support_session": EndSessionQuery,
     }
 
-    def __init__(self, handoff_gateway, order_repository=None, after_sales=None):
+    def __init__(
+        self, handoff_gateway, order_repository=None, after_sales=None, issue_repository=None
+    ):
         self.handoff_gateway = handoff_gateway
         self.order_repository = order_repository
         self.after_sales = after_sales
+        self.issue_repository = issue_repository
 
     @hook_config(can_jump_to=["end"])
     def before_model(self, state, runtime):
         """展示工具回复；完整结束短句清零，完整人工请求交接，其余语义交给模型工具。"""
         last = state["messages"][-1]
+        execution = refresh_dependencies(
+            state, runtime.context, get_config().get("configurable", {}).get("thread_id", "")
+        )
         if isinstance(last, ToolMessage) and last.artifact:
             data = last.artifact.get("data") or {}
             if data.get("action") in {
@@ -57,24 +76,37 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
                 "session_ended",
             }:
                 message = data.get("message") or support_reply(state)
-                return {"messages": [AIMessage(content=message)], "jump_to": "end"}
+                return {
+                    "messages": [AIMessage(content=message)],
+                    "jump_to": "end",
+                    "tool_execution": {} if data.get("action") == "session_ended" else execution,
+                }
         if not isinstance(last, HumanMessage):
-            return None
+            return {"tool_execution": execution}
         text = last.text.strip().rstrip("。！？.!?")
-        if text in {
-            "解决了",
-            "已解决",
-            "问题解决了",
-            "不用了",
-            "结束咨询",
-            "结束本次咨询",
-            "不需要帮助了",
-        }:
+        if (
+            (
+                text in RESOLUTION_PHRASES
+                or text
+                in {
+                    "不用了",
+                    "结束咨询",
+                    "结束本次咨询",
+                    "不需要帮助了",
+                }
+            )
+            and "?" not in last.text
+            and "？" not in last.text
+        ):
+            memory = save_resolution_before_end(
+                self.issue_repository, runtime.context, state["messages"], config=get_config()
+            )
+            message = "本次咨询已结束。如果还有新问题，可以开启新的咨询。已有退货申请不会因此取消。"
+            if memory["memory_status"] == "write_failed":
+                message += "部分历史记录暂未保存。"
             return {
                 **reset_consultation(),
-                "messages": [
-                    AIMessage(content="本次咨询已结束，提问次数已清零；已有退货记录保持不变。")
-                ],
+                "messages": [AIMessage(content=message)],
                 "jump_to": "end",
             }
         if text in {"不退了", "不用退货了", "不退货了", "取消退货", "取消退货申请"}:
@@ -88,7 +120,7 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
                 **reset_consultation(),
                 "messages": [
                     AIMessage(
-                        content="已结束本次机器人退货引导，咨询次数已清零；未撤销或删除已有平台/模拟申请记录。"
+                        content="已结束本次退货引导。这不会撤销已有的平台或模拟申请，如需撤销，请通过对应申请入口处理。"
                     )
                 ],
                 "jump_to": "end",
@@ -117,7 +149,11 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
                 f"quality:{state.get('support_problem_key', '')}"
             )
             if cached:
-                return {"messages": [AIMessage(content=cached["message"])], "jump_to": "end"}
+                return {
+                    "messages": [AIMessage(content=cached["message"])],
+                    "jump_to": "end",
+                    "tool_execution": execution,
+                }
             progress = advance_question(state, "quality", state["support_question_scope"])
             combined = {**state, **progress}
             if progress["support_question_count"] >= AUTO_HANDOFF_FROM:
@@ -129,15 +165,16 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
                     self.handoff_gateway,
                 )
                 return {
+                    "tool_execution": execution,
                     **progress,
                     **update,
                     "messages": [AIMessage(content=update["support_handoff"]["message"])],
                     "jump_to": "end",
                 }
             # 先记次数再交模型处理；后续工具通过同一消息ID去重，直接补问也不会漏数。
-            return progress
+            return {**progress, "tool_execution": execution}
         if text not in {"转人工", "人工客服", "找客服", "请转人工"}:
-            return None
+            return {"tool_execution": execution}
         topic = state.get("active_support_topic") or (
             "return" if state.get("return_stage") else "quality"
         )
@@ -157,6 +194,7 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
         if topic == "return":
             update["return_stage"] = "handoff"
         return {
+            "tool_execution": execution,
             **update,
             "messages": [AIMessage(content=update["support_handoff"]["message"])],
             "jump_to": "end",
@@ -165,6 +203,56 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
     def after_model(self, state, runtime):
         """模型直接补问而无工具时，仍补齐已计数第4—5次的人工建议。"""
         last = state["messages"][-1]
+        if isinstance(last, AIMessage) and not last.tool_calls and not last.text.strip():
+            finish = last.response_metadata.get("finish_reason")
+            code = "MODEL_OUTPUT_TRUNCATED" if finish == "length" else "MODEL_EMPTY_RESPONSE"
+            try:
+                dispatch_custom_event(
+                    "model_output_diagnostic",
+                    {
+                        "stage": "model_response_invalid",
+                        "error_code": code,
+                        "finish_reason": finish,
+                        "usage": last.usage_metadata,
+                    },
+                )
+            except Exception:
+                pass
+            # 不能把空白当成功回复，不自动重跑模型或补造未执行的记忆。
+            raise RuntimeError(code)
+        if isinstance(last, AIMessage) and last.tool_calls:
+            started = time.perf_counter()
+            decision = evaluate_batch(
+                state,
+                runtime.context,
+                get_config().get("configurable", {}).get("thread_id", ""),
+                self.argument_schemas,
+            )
+            try:
+                dispatch_custom_event(
+                    "tool_execution_diagnostic",
+                    {
+                        "stage": "batch_preflight",
+                        "policy_version": decision["policy_version"],
+                        "scope_id": decision["scope_id"],
+                        "batch_id": decision["batch_id"],
+                        "tool_names": decision["tool_names"],
+                        "allowed": decision["allowed"],
+                        "errors": [
+                            {"call_id": key, "code": error["code"], "fields": error.get("fields")}
+                            for key, error in decision["errors"].items()
+                        ],
+                        "next_tools": decision["next_tools"],
+                        "dependency_stage": decision["stage"],
+                        "history_status": decision["history_status"],
+                        "memory_status": decision["memory_status"],
+                        "memory_saved": decision["memory_saved"],
+                        "policy_seconds": time.perf_counter() - started,
+                    },
+                )
+            except Exception:
+                pass
+            return {"tool_execution": decision}
         latest = next((m for m in reversed(state["messages"]) if isinstance(m, HumanMessage)), None)
         topic = state.get("active_support_topic")
         count = state.get(
@@ -250,34 +338,108 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
                     ]
                 )
         tools = [t for t in request.tools if getattr(t, "name", None) in self.argument_schemas]
+        execution = refresh_dependencies(
+            state,
+            request.runtime.context,
+            get_config().get("configurable", {}).get("thread_id", ""),
+        )
+        if execution["next_tools"]:
+            tools = [t for t in tools if t.name in execution["next_tools"]]
         return handler(request.override(tools=tools))
 
     def wrap_tool_call(self, request, handler):
-        """参数、工具白名单及业务操作不并行边界保持原校验。"""
-        schema = self.argument_schemas.get(request.tool_call["name"])
-        if schema is None:
-            result = ToolResult.failure("UNKNOWN_TOOL", "当前仅支持已注册的订单、商品和售后工具。")
-        else:
+        """仅执行整批预检允许的原调用，真实执行仍交官方handler，不重排或重放。"""
+        decision = request.state.get("tool_execution", {})
+        last = request.state["messages"][-1]
+        if decision.get("batch_id") != last.id:
+            decision = evaluate_batch(
+                request.state,
+                request.runtime.context,
+                request.runtime.config.get("configurable", {}).get("thread_id", ""),
+                self.argument_schemas,
+            )
+        error = decision["errors"].get(request.tool_call["id"])
+        if decision["allowed"] and decision["call_keys"].get(
+            request.tool_call["id"]
+        ) != tool_call_key(request.tool_call):
+            error = {
+                "code": "TOOL_BATCH_STATE_CHANGED",
+                "message": "调用与预检不一致，请重新核对当前状态。",
+            }
+        if error is None and decision["allowed"]:
+            started = time.perf_counter()
+            outcome = "exception"
+            code, error_type, memory_status = None, None, None
             try:
-                schema.model_validate(request.tool_call["args"])
-                calls = request.state["messages"][-1].tool_calls
-                if len(calls) > 1 and any(
-                    c["name"]
-                    in {
-                        "query_quality_support",
-                        "handoff_to_human",
-                        "handle_return",
-                        "end_support_session",
-                    }
-                    for c in calls
-                ):
-                    raise ValueError("业务状态操作不能并行")
-            except (ValidationError, TypeError, ValueError):
-                result = ToolResult.failure(
-                    "INVALID_ARGUMENTS", "参数不合法，请按工具格式提供查询条件。"
+                result = handler(request)
+                message = result
+                if isinstance(result, Command):
+                    message = next(
+                        (
+                            m
+                            for m in (result.update or {}).get("messages", [])
+                            if isinstance(m, ToolMessage)
+                            and m.tool_call_id == request.tool_call["id"]
+                        ),
+                        None,
+                    )
+                payload = tool_payload(message) if isinstance(message, ToolMessage) else {}
+                outcome = (
+                    "success"
+                    if payload.get("ok") is True
+                    else ("business_error" if payload.get("ok") is False else "unknown")
                 )
-            else:
-                return handler(request)
+                code = (payload.get("error") or {}).get("code") or payload.get("code")
+                memory_status = payload.get("memory_status")
+                return result
+            except Exception as exc:
+                error_type = type(exc).__name__
+                raise
+            finally:
+                try:
+                    dispatch_custom_event(
+                        "tool_execution_diagnostic",
+                        {
+                            "stage": "tool_execution",
+                            "scope_id": decision["scope_id"],
+                            "batch_id": decision["batch_id"],
+                            "tool": request.tool_call["name"],
+                            "call_id": request.tool_call["id"],
+                            "executed": True,
+                            "outcome": outcome,
+                            "error_code": code,
+                            "error_type": error_type,
+                            "memory_status": memory_status,
+                            "seconds": time.perf_counter() - started,
+                        },
+                        config=request.runtime.config,
+                    )
+                except Exception:
+                    pass
+        error = error or {
+            "code": "TOOL_BATCH_REJECTED",
+            "message": "本批尚未执行，请按前置要求处理。",
+        }
+        result = ToolResult.failure(error["code"], error["message"])
+        if error.get("fields"):
+            result = result.model_copy(update={"data": {"validation_fields": error["fields"]}})
+        try:
+            dispatch_custom_event(
+                "tool_execution_diagnostic",
+                {
+                    "stage": "tool_rejected",
+                    "scope_id": decision["scope_id"],
+                    "batch_id": decision["batch_id"],
+                    "tool": request.tool_call["name"],
+                    "call_id": request.tool_call["id"],
+                    "executed": False,
+                    "error_code": error["code"],
+                    "seconds": None,
+                },
+                config=request.runtime.config,
+            )
+        except Exception:
+            pass
         return ToolMessage(
             content=result.model_dump_json(),
             artifact=result.model_dump(mode="json"),

@@ -9,6 +9,11 @@ class ToolContext(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
     user_id: str = Field(min_length=1, max_length=100)
+    issue_id: str | None = None
+    conversation_id: str | None = None
+    historical_attempts: tuple[str, ...] = Field(
+        default=(), description="兼容字段：历史已提供方案，用户是否尝试须另查反馈"
+    )
 
 
 class OrderQuery(BaseModel):

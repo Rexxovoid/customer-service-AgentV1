@@ -19,6 +19,62 @@ from orderagent.settings import PROJECT_ROOT, Settings
 from tests.fake_chat_model import ScriptedChatModel, tool_call
 
 
+@pytest.mark.parametrize("new_session", [False, True])
+def test_memory_survives_new_thread_without_copying_old_messages(
+    tmp_path, monkeypatch, new_session
+):
+    from orderagent.evaluation.runner import _run_case
+    from orderagent.evaluation.schemas import Case
+    from orderagent.repositories.issue_repository import IssueRepository
+
+    statement = "My left ear has no sound."
+    model = ScriptedChatModel(
+        responses=[
+            tool_call("record_issue_memory", {"text": statement, "quote": statement}),
+            AIMessage(content="Recorded."),
+            tool_call("recall_issue_memory", {}, "read-memory"),
+            AIMessage(content="Read completed."),
+        ]
+    )
+    monkeypatch.setattr(
+        "orderagent.agents.agent_factory.create_deepseek_model", lambda settings: model
+    )
+    case = Case(
+        id="E91", category="memory", user_id="DEMO-U-004",
+        mode="controlled_agent", fixture="basic_headphone_rule", reference="test",
+        turns=[
+            {"user": statement, "expect": [], "forbid": [],
+             "checks": [{"kind": "tool_error", "key": '"saved"', "value": True}]},
+            {"user": "Read my previous issue.", "new_session": new_session,
+             "expect": [], "forbid": [],
+             "checks": [{"kind": "tool", "key": "recall_issue_memory", "value": True}]},
+        ],
+    )
+    result = _run_case(case, Settings(), tmp_path)
+    assert result["status"] == "pass", result.get("error_diagnostic")
+    first, second = result["turns"]
+    assert (first["session_id"] != second["session_id"]) is new_session
+    assert second["session_index"] == (2 if new_session else 1)
+    assert second["new_session"] is new_session
+    # 第二轮首次模型请求是否含第一轮用户消息，直接验证检查点隔离。
+    assert any(m.type == "human" and m.text == statement for m in model._requests[2]) is (
+        not new_session
+    )
+    read = next(m for m in second["messages"] if m.get("name") == "recall_issue_memory")
+    payload = json.loads(read["content"])
+    assert payload["ok"] and payload["data"]["issues"][0]["title"] == statement
+    repo = IssueRepository(tmp_path / result["run_id"] / "chat" / "chat.sqlite3")
+    assert len(repo.list(case.user_id)) == 1
+    assert repo.list("OTHER-USER") == []
+    events = [e for e in result["events"] if e["name"] == "memory_diagnostic"]
+    assert [e["data"]["status"] for e in events] == ["saved", "read"]
+    assert events[1]["session_id"] == second["session_id"]
+    from orderagent.evaluation.report import archive_case
+
+    archived = archive_case(result, tmp_path / result["run_id"])
+    assert archived["turns"][1]["session_id"] == second["session_id"]
+
+
 def test_dataset_load_and_fixtures_are_explicit():
     cases = load_cases(PROJECT_ROOT / "data/evaluation/cases.jsonl")
     assert {c.id for c in cases} == {f"E{number:02d}" for number in range(1, 21)}
@@ -26,6 +82,29 @@ def test_dataset_load_and_fixtures_are_explicit():
     assert all(t.checks for c in cases for t in c.turns)
     with pytest.raises(ValidationError):
         cases[5].model_validate({**cases[5].model_dump(), "fixture": "unknown"})
+
+
+def test_issue_checks_read_current_message_database_events_not_tool_calls(tmp_path):
+    from langchain_core.messages import HumanMessage
+
+    from orderagent.repositories.issue_repository import IssueRepository
+
+    repo = IssueRepository(tmp_path / "memory.sqlite3")
+    issue = repo.append("U", "", "statement", {"text": "fault"}, "user_action", "initial")
+    repo.append("U", issue, "resolved", {}, "user_action", "resolved", message="M")
+    state = {"messages": [HumanMessage(content="已经恢复正常", id="M"), AIMessage(content="好的")]}
+    checks = [Check(kind="issue_event", key="resolved", value=True),
+              Check(kind="issue_status", value="user_confirmed_resolved")]
+    result = check_turn(checks, state, [], EvaluationReturns(), issue_repository=repo, user_id="U")
+    assert all(c["passed"] for c in result)
+    assert not check_turn(
+        checks, state, [], EvaluationReturns(), issue_repository=repo, user_id="OTHER"
+    )[0]["passed"]
+    assert not check_turn(checks, state, [], EvaluationReturns())[0]["passed"]
+    state["messages"][0] = HumanMessage(content="谢谢", id="OTHER-MESSAGE")
+    assert not check_turn(
+        checks, state, [], EvaluationReturns(), issue_repository=repo, user_id="U"
+    )[0]["passed"]
 
 
 @pytest.mark.parametrize(
@@ -602,4 +681,7 @@ def test_fixture_is_not_live_rag_and_records_events(tmp_path, monkeypatch):
     from orderagent.evaluation.report import load_evidence
 
     evidence = load_evidence(Path(result["workdir"]), result)
-    assert evidence["diagnostics"][0]["data"]["stage"] == "fixture"
+    assert any(
+        e["name"] == "rag_diagnostic" and e["data"].get("stage") == "fixture"
+        for e in evidence["diagnostics"]
+    )

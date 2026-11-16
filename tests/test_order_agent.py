@@ -36,6 +36,8 @@ def test_actual_deep_agent_graph_executes_order_tool(context, config):
             "handoff_to_human",
             "handle_return",
             "end_support_session",
+            "recall_issue_memory",
+            "record_issue_memory",
         }
         for names in model._bound_tools
     )
@@ -91,6 +93,8 @@ def test_unoffered_framework_and_unknown_tools_cannot_execute(context, config, n
             "handoff_to_human",
             "handle_return",
             "end_support_session",
+            "recall_issue_memory",
+            "record_issue_memory",
         }
         for names in model._bound_tools
     )
@@ -202,17 +206,32 @@ def test_cli_rejects_invalid_message_before_model_creation(monkeypatch, text):
 
 
 def test_cli_reset_uses_official_checkpoint_deletion(monkeypatch, capsys):
+    from types import SimpleNamespace
+
     from orderagent import cli
 
     graph, model = build([AIMessage(content="第一轮"), AIMessage(content="新会话")])
     inputs = iter(["旧消息", "/reset", "新消息", "/exit"])
-    monkeypatch.setattr(cli, "create_order_agent", lambda _: graph)
+    contexts = []
+
+    def invoke(*args, **kwargs):
+        contexts.append(kwargs["context"])
+        assert kwargs["context"].conversation_id == kwargs["config"]["configurable"]["thread_id"]
+        return graph.invoke(*args, **kwargs)
+
+    monkeypatch.setattr(
+        cli,
+        "create_order_agent",
+        lambda _: SimpleNamespace(invoke=invoke, checkpointer=graph.checkpointer),
+    )
     monkeypatch.setattr("builtins.input", lambda _: next(inputs))
     monkeypatch.setattr("sys.argv", ["orderagent", "--user-id", "DEMO-U-001"])
     assert cli.main() == 0
     assert [m.content for m in model._requests[-1] if isinstance(m, HumanMessage)] == ["新消息"]
     threads = {c.config["configurable"]["thread_id"] for c in graph.checkpointer.list(None)}
     assert len(threads) == 1
+    assert len(contexts) == 2 and all(c.user_id == "DEMO-U-001" for c in contexts)
+    assert contexts[0].conversation_id != contexts[1].conversation_id
 
 
 def test_graph_uses_yaml_prompt_as_system_message(context, config, monkeypatch, tmp_path):
@@ -254,6 +273,8 @@ def test_product_tool_runs_in_official_graph_without_order_identity(config):
         "handoff_to_human",
         "handle_return",
         "end_support_session",
+        "recall_issue_memory",
+        "record_issue_memory",
     }
 
 

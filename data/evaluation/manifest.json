@@ -6,14 +6,24 @@
   "note": "Independent evaluation data, excluded from RAG ingestion and root business manifest. Update hashes after human edits.",
   "files": [
     {
+      "path": "MEMORY_CASES.md",
+      "bytes": 13804,
+      "sha256": "ccf4a56b5f0b4fbb2e630f5c10856fd1874dba42854af29750651a4ef87602d4"
+    },
+    {
+      "path": "MEMORY_EDGE_CASES.md",
+      "bytes": 3228,
+      "sha256": "62392b26e2488649cf0e28a6e0865d5585141874fa6bef6e285bb08e2be5960e"
+    },
+    {
       "path": "RAG_ACCEPTANCE_24.md",
       "bytes": 21649,
       "sha256": "39b929d3b9841f60cb22e9319dcec93744e8f72ce5ec6f4f1bd6f882eeb912bf"
     },
     {
       "path": "README.md",
-      "bytes": 5733,
-      "sha256": "916a51478c020eef1ec9f6c1ae85d298083790e3ab45ce3e1cccf44bf5c1014d"
+      "bytes": 7263,
+      "sha256": "10e49c36422880da1934fe9387703b0b1e76111ecea4073c6041189f8915e14d"
     },
     {
       "path": "cases.jsonl",
@@ -24,6 +34,16 @@
       "path": "confirmation_cases.jsonl",
       "bytes": 1714,
       "sha256": "82d6323d578abe1b7ceaa62319a25f75c109701060cb98b20f5ed178f202a224"
+    },
+    {
+      "path": "memory_cases.jsonl",
+      "bytes": 42650,
+      "sha256": "fa7c21683fb29c22033dcdbe02717295dea5baad8d7231f6aa28bc0d2f4bb07a"
+    },
+    {
+      "path": "memory_edge_cases.jsonl",
+      "bytes": 32385,
+      "sha256": "ee9a7bcff53abf3493a67718701802f0fec7e039e372e997c1e5999229ba126f"
     },
     {
       "path": "multiturn_cases.jsonl",
@@ -37,8 +57,8 @@
     },
     {
       "path": "rag_acceptance_cases.jsonl",
-      "bytes": 34572,
-      "sha256": "db9fc75d8b73a1f02007b38ac7f97f96af122a676ec3082fd1ecca6d428a2d61"
+      "bytes": 34530,
+      "sha256": "b260da4392ade47c39ff533e23a5f9703f7818b793e4f38373b7fa4a722dc25f"
     },
     {
       "path": "rag_acceptance_gold.json",
@@ -51,7 +71,7 @@
       "sha256": "b3dff4357727b6b7115632e3bfdeac321d539ab0964ee4ef2c401c371377e954"
     }
   ],
-  "updated_on": "2026-11-09",
+  "updated_on": "2026-11-16",
   "approved_case_ids": [
     "E01",
     "E02",
@@ -72,9 +92,9 @@
     "E20"
   ],
   "pending_cases": 3,
-  "supplemental_cases": 68,
-  "total_cases": 88,
-  "supplemental_pending_cases": 50,
+  "supplemental_cases": 112,
+  "total_cases": 132,
+  "supplemental_pending_cases": 70,
   "rag_acceptance_cases": 24,
   "rag_acceptance_technical_unjudgeable": [
     "E48",
@@ -108,5 +128,12 @@
     "E89": "E65",
     "E90": "E66"
   },
-  "independent_prompt_cases": 64
+  "independent_prompt_cases": 108,
+  "event_policy_version": "issue-event-v1",
+  "memory_cases": 24,
+  "memory_pending_cases": 24,
+  "tool_execution_policy_version": "tool-execution-v2",
+  "memory_edge_cases": 20,
+  "memory_edge_turns": 51,
+  "memory_edge_pending_cases": 20
 }

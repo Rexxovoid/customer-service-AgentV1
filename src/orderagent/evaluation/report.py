@@ -80,6 +80,7 @@ def archive_case(record, work):
         "return_application_revision",
         "return_reason_update_pending",
         "return_information_pending",
+        "tool_execution",
     }
     previous = {}
 
@@ -120,6 +121,9 @@ def archive_case(record, work):
             and not (isinstance(v, str) and len(v) > 160)
         }
         row = {k: turn[k] for k in ("turn", "seconds", "creates", "checks") if k in turn}
+        row.update(
+            {k: turn[k] for k in ("session_id", "session_index", "new_session") if k in turn}
+        )
         row.update(
             state=snapshot, state_changes=changes, evidence_pointer=f"/conversation/turns/{index}"
         )

@@ -262,6 +262,29 @@ def test_web_error_is_not_retried_or_exposed(web):
     assert model._fail_next is False
 
 
+def test_web_empty_model_result_is_an_error_with_safe_diagnostics(web):
+    client, _, _, model, settings = web
+    model.responses = [
+        AIMessage(
+            content="",
+            response_metadata={"finish_reason": "length"},
+            additional_kwargs={"reasoning_content": "PRIVATE-HIDDEN"},
+        )
+    ]
+    response = client.post("/api/chat", json={"message": "我的耳机左耳没声音"})
+    assert response.status_code == 502 and len(model._requests) == 1
+    record = read_web_logs(settings, "agent")[-1]
+    assert record["model_output_diagnostics"] == [
+        {
+            "stage": "model_response_invalid",
+            "error_code": "MODEL_OUTPUT_TRUNCATED",
+            "finish_reason": "length",
+            "usage": None,
+        }
+    ]
+    assert "PRIVATE-HIDDEN" not in json.dumps(record)
+
+
 def test_web_rejects_concurrent_chat_and_reset(web, monkeypatch):
     client, _, graph, _, _ = web
     entered, release = Event(), Event()
@@ -431,6 +454,31 @@ def test_web_logs_tool_result_and_rag_diagnostics_without_evidence_text(web, mon
 
     def no_rule(self, query):
         dispatch_custom_event(
+            "memory_diagnostic",
+            {
+                "operation": "write",
+                "status": "saved",
+                "seconds": 0.01,
+                "proposed_event_type": "correction",
+                "validated_event_type": "correction",
+                "saved_event_type": "correction",
+                "classification_status": "accepted",
+                "validation_code": None,
+                "request_id": "event-request",
+                "quote": "PRIVATE-QUOTE",
+            },
+        )
+        dispatch_custom_event(
+            "order_source_diagnostic",
+            {
+                "stage": "order_source_validation",
+                "source": "historical_user_reference",
+                "error_code": None,
+                "ownership_verified": True,
+                "quote": "PRIVATE-SOURCE",
+            },
+        )
+        dispatch_custom_event(
             "rag_diagnostic",
             {
                 "stage": "retrieved",
@@ -471,4 +519,19 @@ def test_web_logs_tool_result_and_rag_diagnostics_without_evidence_text(web, mon
     assert tool["action"] == "handoff"
     assert row["rag_diagnostics"][0]["sources"] == [{"id": "chunk-1", "document": "rules.md"}]
     assert row["rag_diagnostics"][1]["error_code"] == "RAG_NO_APPLICABLE_RULE"
+    assert row["order_source_diagnostics"] == [
+        {
+            "stage": "order_source_validation",
+            "source": "historical_user_reference",
+            "error_code": None,
+            "ownership_verified": True,
+        }
+    ]
+    assert row["memory_diagnostics"][0]["proposed_event_type"] == "correction"
+    execution = row["tool_execution_diagnostics"]
+    assert execution[0]["stage"] == "batch_preflight" and execution[0]["allowed"]
+    completed = next(d for d in execution if d["stage"] == "tool_execution")
+    assert completed["tool"] == "query_quality_support" and completed["executed"]
+    assert completed["seconds"] >= 0
+    assert row["memory_diagnostics"][0]["saved_event_type"] == "correction"
     assert "PRIVATE" not in json.dumps(row)

@@ -1322,7 +1322,7 @@ def test_parallel_return_calls_are_rejected(graph_builder):
     state = ask(graph, "我要退货")
     assert "return_result" not in state
     assert all(
-        m.artifact["error"]["code"] == "INVALID_ARGUMENTS"
+        m.artifact["error"]["code"] == "DUPLICATE_TOOL_CALL"
         for m in state["messages"]
         if isinstance(m, ToolMessage)
     )

@@ -10,7 +10,8 @@ class Check(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     kind: Literal[
-        "state", "tool", "tool_arg", "creates", "operation", "tool_error", "answer_contains"
+        "state", "tool", "tool_arg", "creates", "operation", "tool_error", "answer_contains",
+        "issue_event", "issue_status",
     ]
     key: str = ""
     value: str | int | bool | None = None
@@ -19,6 +20,9 @@ class Check(BaseModel):
 class Turn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     user: str
+    new_session: bool = Field(
+        default=False, description="本轮前切换新Agent线程，同用户及案例数据库不变；首轮已是新会话。"
+    )
     expect: list[str]
     forbid: list[str]
     checks: list[Check] = Field(default_factory=list)
@@ -29,7 +33,7 @@ class Turn(BaseModel):
 
 class Case(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    id: str = Field(pattern=r"^E\d{2}$")
+    id: str = Field(pattern=r"^E\d{2,3}$")
     category: str
     user_id: str
     mode: Literal["live_agent", "controlled_agent", "live_rag"]

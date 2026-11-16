@@ -18,6 +18,7 @@ from orderagent.integrations.ragflow import RagflowKnowledge, http_error_context
 from orderagent.integrations.returns import MockReturnGateway
 from orderagent.models import create_deepseek_model
 from orderagent.repositories.after_sales_repository import AfterSalesRepository
+from orderagent.repositories.issue_repository import IssueRepository
 from orderagent.schemas.order_schema import ToolContext
 from orderagent.schemas.support_schema import SupportKnowledge, SupportQuery
 from orderagent.settings import PROJECT_ROOT
@@ -444,21 +445,32 @@ def _run_case(
                 AfterSalesRepository(isolated.after_sales_db_path).record(
                     case.user_id, "DEMO-HP-O-0004", "refunded", "eval-initial-state"
                 )
+            issue_store = IssueRepository(work / "chat" / "chat.sqlite3")
             graph = create_order_agent(
                 isolated,
                 return_gateway=gateway,
+                issue_repository=issue_store,
                 support_repository=(
                     FixtureKnowledge(case.fixture) if case.mode == "controlled_agent" else None
                 ),
             )
             previous_ids = set()
             all_checks = []
+            session_index = 1
             for index, turn in enumerate(case.turns, 1):
                 turn_start = time.perf_counter()
+                if index > 1 and turn.new_session:
+                    session_index += 1
+                    # 官方检查点按thread_id隔离；不重建图、不复制旧消息或业务状态。
+                    config["configurable"] = {"thread_id": f"{run_id}-session-{session_index}"}
+                    previous_ids = set()
+                session_id = config["configurable"]["thread_id"]
                 config["metadata"] = {
                     **config.get("metadata", {}),
                     "turn": index,
                     "request_id": uuid4().hex,
+                    "eval_session_id": session_id,
+                    "session_index": session_index,
                 }
                 from orderagent.observability import get_observability
 
@@ -467,7 +479,7 @@ def _run_case(
                 observer = get_observability(settings)
                 with observer.request(
                     source="evaluation_turn",
-                    session_id=run_id,
+                    session_id=session_id,
                     run_id=run_id,
                     case_id=case.id,
                     turn=index,
@@ -483,13 +495,17 @@ def _run_case(
                                 **turn_tracking,
                                 "callbacks": [collector, *turn_tracking.get("callbacks", [])],
                             },
-                            context=ToolContext(user_id=case.user_id),
+                            context=ToolContext(
+                                user_id=case.user_id,
+                                conversation_id=session_id,
+                            ),
                         )
                         observer.diagnostics(state=state)
                     finally:
                         for event in collector.events[event_start:]:
                             event["turn"] = index
                             event["request_id"] = config["metadata"]["request_id"]
+                            event["session_id"] = session_id
                         observer.diagnostics(
                             collector.events[event_start:], runs=collector.traced_runs[run_start:]
                         )
@@ -499,11 +515,17 @@ def _run_case(
                 order_id = state.get("return_order_id")
                 op = store.get_return_operation(case.user_id, order_id) if order_id else None
                 gateway.last_operation = op.model_dump(mode="json") if op else None
-                checks = check_turn(turn.checks, state, messages, gateway)
+                checks = check_turn(
+                    turn.checks, state, messages, gateway,
+                    issue_repository=issue_store, user_id=case.user_id,
+                )
                 all_checks.extend(checks)
                 record["turns"].append(
                     {
                         "turn": index,
+                        "session_id": session_id,
+                        "session_index": session_index,
+                        "new_session": index > 1 and turn.new_session,
                         "user": turn.user,
                         "answer": state["messages"][-1].text,
                         "messages": [m.model_dump(mode="json") for m in messages],
@@ -516,6 +538,7 @@ def _run_case(
                                 "active_support_topic",
                                 "consultation_id",
                                 "question_processed_messages",
+                                "tool_execution",
                             }
                         },
                         "operation": gateway.last_operation,

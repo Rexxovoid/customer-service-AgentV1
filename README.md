@@ -1,5 +1,7 @@
 # OrderAgent · 数码电商售后助手
 
+正常咨询由Agent自动提取问题事件并按本轮依据关联历史问题，网页不提供手动登记或问题管理入口；歧义通过对话确认。成功订单查询保留可核查关联，当前状态仍查业务接口。边界见[问题记忆指南](docs/issue-memory-guide.md)。不自动恢复Agent检查点、不因历史人工改变新咨询路由。
+
 基于 LangChain 官方 **Deep Agents / LangGraph**，使用 DeepSeek、RAGFlow 和 uv，面向耳机、鼠标、键盘，支持本地网页聊天和命令行对话。
 
 当前支持订单查询、商品参数查询、质量排查、退货规则咨询、模拟申请入口和模拟人工交接。**尚未接入真实购物平台、真实退款、真人坐席或生产登录认证。**
@@ -165,6 +167,7 @@ uv run orderagent --user-id DEMO-U-004 --trace
 - [边界维护分工](docs/boundary-maintenance.md)：修改边界时应该检查哪些层和测试。
 - [当前边界规范](docs/rules.md)：当前实现、代码强制、提示词约束与未实现能力。
 - [测评操作指南](evals/EVALUATION_GUIDE.md)：运行、案例审批、人工评分和自动对比。
+- [问题记忆与自然对话](docs/issue-memory-guide.md)：历史关联、来源区别与口语化验收入口。
 - [数据说明](data/README.md) / [测评数据说明](data/evaluation/README.md)：数据来源与独立管理。
 - [未来目标](docs/maintask.md)：后续网页、工作台、知识管理、部署与性能规划。
 

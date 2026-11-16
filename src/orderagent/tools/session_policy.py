@@ -59,6 +59,7 @@ def reset_consultation():
     """结束会话级业务上下文，绝不删除SQLite记录或撤销平台申请。"""
     return {
         "consultation_id": uuid4().hex,
+        "tool_execution": {},
         "support_question_history": {},
         "support_question_count": 0,
         "support_question_scope": "",

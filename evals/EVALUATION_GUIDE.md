@@ -1,5 +1,43 @@
 # 测评操作指南
 
+## E103/E106/E107来源、复发和空答
+
+使用`uv run orderagent-eval run --cases data/evaluation/memory_cases.jsonl --ids E103,E106,E107 --repeat 2 --concurrency 1`。E103保留整轮不得出现UNSUPPORTED_USER_FACT及feedback实际入库断言；source_range_aligned说明两个原文范围被对齐，未接受摘要。E106复发阶段按先读／核验／保存／质量顺序检查实际事件及批次，不能以提高图步数掩盖无效往返。E107空答不再当作普通成功；在evidence诊断查model_output_diagnostic的结束原因与用量，无结束原因不能认定截断。
+
+单候选历史现在包含最多20个事件和5条方案，不必反复读同一详情；不会自动选定多候选或恢复图。工具策略版本为tool-execution-v2，历史实验不迁移。本次真实主模型测试使用固定知识夹具，不能替代真实RAG或所有自然语言要求的人工审核。
+
+## E92/E97/E98/E102/E110修复复测
+
+运行`uv run orderagent-eval run --cases data/evaluation/memory_cases.jsonl --ids E92,E97,E98,E102,E110 --repeat 1 --concurrency 1`。每轮ToolContext.conversation_id现在始终等于实际thread_id，单会话也可以登记关联与已给方案；切换仍保留案例数据库、不恢复旧图。
+
+看memory_diagnostic中的write与provided_advice分别核对用户事件和实际建议；source_failure_reasons定位原文摘录问题。E98机器仅检查格式标签、左右耳/正常词项及工具边界，必须人工确认最初左耳、改为右耳、左耳正常的时间关系；不把“最初：说的是左耳”误判为失败，也不把词项通过当语义证明。E102应读取真实已给方案，不以重新查询知识冒充回忆；E110未尝试补充必须实际保存。
+
+## 记忆极端场景独立集
+
+新增`data/evaluation/memory_edge_cases.jsonl`（E115—E134，20例51轮），说明见[极端场景清单](../data/evaluation/MEMORY_EDGE_CASES.md)。先用`uv run orderagent-eval run --cases data/evaluation/memory_edge_cases.jsonl --ids E115,E116,E117,E118 --repeat 1 --concurrency 1`核查。受控模式使用真实主模型和固定知识夹具，不能替代真实RAG验证；本次没有实际执行真实模型测试。
+
+memory_cases已全量核对24例59轮的断言，未改用户原文、业务实现或历史报告：工具正文含saved改查本轮数据库事件，不以最后一次记忆调用的类型代替整轮事件；补齐无入口创建、未尝试／礼貌不得误解决及当前8工具的禁止调用检查。E98允许“另一侧：左耳正常”；E103保留feedback必须入库并检查来源错误；E110保留supplement必须入库。最新实验中E110是未调用写入而非原文校验错误，不能与E103归为同一根因。真实未保存的事件仍应判失败，不修改金标迎合结果。
+
+## 工具并行与依赖顺序
+
+E112—E114增加独立商品、独立订单及订单到商品依赖场景，默认pending且未授权正文上传。运行：`uv run orderagent-eval run --cases data/evaluation/memory_cases.jsonl --ids E103,E106,E107,E112,E113,E114 --repeat 1 --concurrency 1`。它们使用真实主模型和固定知识夹具，未在本次修改中实际运行，不等同真实RAG验证。
+
+查看事件`tool_execution_diagnostic`和逐轮状态`tool_execution`：batch_preflight是整批预检，tool_rejected表示未执行，tool_execution是实际调用结果；policy_seconds不是业务耗时。确认next_tools、实际记忆保存结果、下游读取及数据库事件；写入失败可继续业务，不等于记忆已更新。E103/E106/E107的分类与并行错误分别归因。
+
+本轮新增的工具路由案例只自动检查显式工具出现和无申请创建；目标齐全、自然回答及调用顺序仍须人工检查，不能自动认定通过。真正同时执行和依赖批次零副作用由`tests/test_tool_execution_policy.py`通过官方图及Barrier受控回归验证。`--concurrency`控制跨案例并发，不控制工具批次并发。订单级幂等继续由原数据库实现。
+
+## 自动问题记忆
+
+事件程序校验组：`uv run orderagent-eval run --cases data/evaluation/memory_cases.jsonl --ids E93,E95,E103,E106,E107,E109,E110,E111 --repeat 1 --concurrency 1`。合并24例59轮，issue_event／issue_status直接查本轮当前用户的数据库事件／唯一问题状态。解决可由程序结束入口保存，不要求重复模型调用；其余分类不能只看参数合法。审计看memory_diagnostic及payload.event_validation。自然理解与并行故障仍需真实模型验证，不把有限规则当成通用语义分类器。
+
+历史订单来源修复可重点复测E93：`uv run orderagent-eval run --cases data/evaluation/memory_cases.jsonl --ids E93`。在evidence.json/diagnostics查order_source_diagnostic，核对source、error_code及ownership_verified；历史记录只定位候选，质量工具仍校验当前归属。来源与事件分类分开评价，不能因为不再报ORDER_NOT_FOUND就宣称E93完全通过。
+
+自然表达组 `data/evaluation/memory_cases.jsonl`（E100—E108，9例23轮）区分“查看已存内容”与“继续求解”，覆盖跨会话延续、多候选、未尝试／明确无效、纠正／复发和空历史。先跑 `uv run orderagent-eval run --cases data/evaluation/memory_cases.jsonl --ids E100`。不默认开裁判，不变更审批或上传权限；关键词断言之外的自然程度及事实归属需人工核查。详见[记忆验收说明](../data/evaluation/MEMORY_CASES.md)。
+
+合并文件中的同会话组为E97—E99，3例9轮，全程不切换thread_id；覆盖订单指代、症状纠正、已尝试与否定／假设区分。运行：`uv run orderagent-eval run --cases data/evaluation/memory_cases.jsonl --ids E97,E98,E99 --repeat 1 --concurrency 1`。这组末轮主要检查不调用记忆工具时能否复述历史消息，memory_diagnostics为空可以正常；不代表长期记忆失效。操作及人工核查见[记忆验收说明](../data/evaluation/MEMORY_CASES.md)。
+
+当前 `data/evaluation/memory_cases.jsonl` 已合并E91—E114，共24例59轮，原E91—E96为6例16轮基础组。运行与人工核查见[记忆验收说明](../data/evaluation/MEMORY_CASES.md)。先跑E91，再按ids选择组；无需开启裁判。案例使用真实主模型＋固定知识夹具，每案例数据库隔离；`new_session: true` 的轮次更换thread_id，保留用户和记忆库但不带旧消息。结果逐轮保存session_id/session_index/new_session，诊断关联session_id。查看 `evidence.json` 的记忆工具结果及 `memory_diagnostic` 事件，并核对案例目录下 `chat/chat.sqlite3`。浏览器跨登录和重启仍需另行验证。
+
 ## RAG混合权重对照
 
 `--vector-weight`支持live_rag及live_agent，范围0—1（拒绝NaN/Infinity），不填使用0.5，与日常网页/终端默认一致；显式指定需完整远端RAG配置，不支持controlled_agent夹具。参数覆盖只影响当前测评的隔离配置；官方SDK直接接收vector_similarity_weight，无新增模型、重排或重复检索。三次运行使用同一案例集与知识版本，只改变权重，阈值仍0.3、top_k仍64、page_size仍5：

@@ -47,7 +47,9 @@ class SupportQuery(BaseModel):
     order_id: str = Field(default="", max_length=100, description="用户已提供的本人订单号；可留空")
     is_question: bool = True
     new_issue: bool = False
-    attempted_solutions: list[str] = Field(default_factory=list)
+    attempted_solutions: list[str] = Field(
+        default_factory=list, description="兼容字段：已提供过的方案，不证明用户已尝试或反馈无效"
+    )
     task: Literal["quality", "return", "return_policy"] = "quality"
     reported_facts: list[dict] = Field(default_factory=list)
     original_statements: list[str] = Field(default_factory=list)
@@ -107,3 +109,4 @@ class SupportAgentState(DeepAgentState):
     active_support_topic: NotRequired[str]
     consultation_id: NotRequired[str]
     support_error_code: NotRequired[str]
+    tool_execution: NotRequired[dict]

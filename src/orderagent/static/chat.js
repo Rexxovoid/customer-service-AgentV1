@@ -202,9 +202,10 @@ document.querySelector("#chat-form").addEventListener("submit", async event => {
   input.style.height = "auto";
   const pending = addMessage("assistant", "", true);
   try {
-    await request("/api/chat", {message: text, message_id: crypto.randomUUID(), conversation_id: conversation.id});
+    const result = await request("/api/chat", {message: text, message_id: crypto.randomUUID(), conversation_id: conversation.id});
     pending.remove();
     await connect();
+    if (result.memory_status === "write_failed") showNotice("本次回复已完成，但部分历史记录暂未保存。请勿重复提交已执行的操作。");
   } catch (error) {
     if (error.status === 401) await connect();
     pending.remove();

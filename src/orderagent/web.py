@@ -27,6 +27,7 @@ from orderagent.evaluation.runner import Collector, flatten_runs
 from orderagent.integrations.handoff import HandoffResponse, MockHumanChatGateway
 from orderagent.observability import get_observability
 from orderagent.repositories.chat_repository import ChatConflict, ChatRepository
+from orderagent.repositories.issue_repository import IssueRepository
 from orderagent.schemas.order_schema import ToolContext
 from orderagent.settings import PROJECT_ROOT, Settings
 
@@ -87,6 +88,7 @@ def create_web_app(
         else ChatRepository(settings.after_sales_db_path.parent / "chat" / "chat.sqlite3")
     )
     human_gateway = MockHumanChatGateway(human_scenario, development)
+    issues = IssueRepository(chats.path)
     agent_threads = {}
     failures = {}
     auth_lock = Lock()
@@ -178,6 +180,40 @@ def create_web_app(
         return JSONResponse(
             {"detail": str(exc), "request_id": request.state.request_id}, status_code=409
         )
+
+    def memory_context(session, conversation):
+        try:
+            issue = issues.linked(session.user_id, conversation)
+            events = issues.get(session.user_id, issue)["events"] if issue else []
+            attempts = tuple(e["payload"]["text"] for e in events[-30:] if e["kind"] == "advice")[
+                -5:
+            ]
+            return ToolContext(
+                user_id=session.user_id,
+                conversation_id=conversation,
+                issue_id=issue,
+                historical_attempts=attempts,
+            )
+        except Exception:
+            return ToolContext(user_id=session.user_id, conversation_id=conversation)
+
+    def record_service_end(session, conversation, request_id):
+        try:
+            issue = issues.linked(session.user_id, conversation)
+            if issue:
+                issues.append(
+                    session.user_id,
+                    issue,
+                    "service_closed",
+                    {"text": "人工服务结束，不代表问题解决"},
+                    "service_result",
+                    f"closed:{conversation}",
+                    conversation,
+                    request_id,
+                )
+            return "saved"
+        except Exception:
+            return "write_failed"
 
     def new_conversation(session):
         """新咨询与登录分离；不删除历史或结束旧人工。"""
@@ -504,6 +540,8 @@ def create_web_app(
                     closed=response.event == "conversation_closed",
                     waiting_user=response.waiting_user,
                 )
+                if response.event == "conversation_closed":
+                    record_service_end(session, conversation, request.state.request_id)
                 return {
                     "answer": response.message,
                     "role": "simulated_agent",
@@ -521,13 +559,17 @@ def create_web_app(
             ):
                 try:
                     result = agent.invoke(
-                        {"messages": [{"role": "user", "content": body.message}]},
+                        {
+                            "messages": [
+                                {"role": "user", "content": body.message, "id": body.message_id}
+                            ]
+                        },
                         config={
                             **session.config,
                             **tracking,
                             "callbacks": [collector, *tracking.get("callbacks", [])],
                         },
-                        context=ToolContext(user_id=session.user_id),
+                        context=memory_context(session, conversation),
                     )
                 finally:
                     observability.diagnostics(collector.events, result, collector.traced_runs)
@@ -546,6 +588,36 @@ def create_web_app(
                 request.state.request_id,
                 handoff=handoff,
             )
+            try:
+                issue = issues.linked(session.user_id, conversation)
+                if issue:
+                    support = result.get("support_result", {})
+                    kind = (
+                        "handoff"
+                        if handoff and handoff.status == "connected"
+                        else support.get("action")
+                    )
+                    # advice已由质量工具统一保存，网页不再重复登记或补做失败写入。
+                    if kind in {"handoff", "clarification"}:
+                        issues.append(
+                            session.user_id,
+                            issue,
+                            kind,
+                            {
+                                "text": (support.get("message") or answer)[:1800],
+                                "handoff_id": handoff.request_id if handoff else None,
+                            },
+                            "tool_result",
+                            f"result:{conversation}:{body.message_id}",
+                            conversation,
+                            body.message_id,
+                        )
+            except Exception:
+                return {
+                    "answer": answer,
+                    "request_id": request.state.request_id,
+                    "memory_status": "write_failed",
+                }
             return {
                 "answer": answer,
                 "request_id": request.state.request_id,
@@ -648,6 +720,45 @@ def create_web_app(
                         "session_id": session.log_id,
                         "steps": steps,
                         "rag_diagnostics": rag,
+                        "memory_diagnostics": [
+                            {k: event["data"].get(k) for k in (
+                                "operation", "status", "seconds", "proposed_event_type",
+                                "validated_event_type", "saved_event_type", "classification_status",
+                                "validation_code", "request_id",
+                                "policy_version", "suggested_event_type",
+                                "classification_origin",
+                                "source_failure_reasons",
+                                "source_range_aligned",
+                            )}
+                            for event in collector.events
+                            if event["name"] == "memory_diagnostic"
+                        ],
+                        "model_output_diagnostics": [
+                            {k: event["data"].get(k) for k in (
+                                "stage", "error_code", "finish_reason", "usage",
+                            )}
+                            for event in collector.events
+                            if event["name"] == "model_output_diagnostic"
+                        ],
+                        "order_source_diagnostics": [
+                            {k: event["data"].get(k) for k in (
+                                "stage", "source", "error_code", "ownership_verified"
+                            )}
+                            for event in collector.events
+                            if event["name"] == "order_source_diagnostic"
+                        ],
+                        "tool_execution_diagnostics": [
+                            {k: event["data"].get(k) for k in (
+                                "stage", "policy_version", "scope_id", "batch_id", "tool_names",
+                                "allowed", "errors", "next_tools", "dependency_stage",
+                                "history_status", "memory_status", "memory_saved",
+                                "tool", "call_id",
+                                "executed", "outcome", "error_code", "error_type", "seconds",
+                                "policy_seconds",
+                            )}
+                            for event in collector.events
+                            if event["name"] == "tool_execution_diagnostic"
+                        ],
                         "state": {
                             k: result.get(k)
                             for k in (
@@ -725,7 +836,10 @@ def create_web_app(
         key: str, request: Request, session: BrowserSession = Depends(current_session)
     ):
         chats.close(session.user_id, key, request.state.request_id)
-        return view(session, key)
+        return {
+            **view(session, key),
+            "memory_status": record_service_end(session, key, request.state.request_id),
+        }
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     return app
