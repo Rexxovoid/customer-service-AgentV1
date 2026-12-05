@@ -55,6 +55,16 @@ class Settings(BaseModel):
     langfuse_content_enabled: bool = False
     langfuse_plan: Literal["unknown", "hobby", "core", "pro", "enterprise"] = "unknown"
 
+    def secret_values(self) -> list[str]:
+        """返回需在日志/诊断中脱敏的全部密钥明文（可能为空字符串）。"""
+        return [
+            self.api_key.get_secret_value(),
+            self.ragflow_api_key.get_secret_value(),
+            self.qiwen_api_key.get_secret_value(),
+            self.langfuse_secret_key.get_secret_value(),
+            self.langfuse_public_key.get_secret_value(),
+        ]
+
     @field_validator("base_url")
     @classmethod
     def validate_base_url(cls, value: str) -> str:

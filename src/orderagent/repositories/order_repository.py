@@ -5,6 +5,7 @@ from typing import Protocol
 from pydantic import ValidationError
 
 from orderagent.schemas.order_schema import StoredOrder
+from orderagent.schemas.return_schema import RETURN_COMPLETED_STATUSES
 
 
 class DataLoadError(ValueError):
@@ -47,7 +48,7 @@ class JsonOrderRepository:
         result.after_sales_progress = (
             self.after_sales.get_status(user_id, order_id) if self.after_sales else "未售后"
         )
-        completed = {"returned", "refunded", "已退货", "已退款", "退货完成", "退款完成"}
+        completed = RETURN_COMPLETED_STATUSES
         result.after_sales_status = (
             "已售后"
             if result.after_sales_progress.casefold() in completed

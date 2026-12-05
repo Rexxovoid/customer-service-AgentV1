@@ -6,11 +6,11 @@ import re
 import secrets
 import sqlite3
 import time
-from contextlib import contextmanager
 from pathlib import Path
 
 from pwdlib import PasswordHash
 
+from orderagent.repositories.sqlite import connect_sqlite
 from orderagent.settings import PROJECT_ROOT
 
 AUTH_DIR = PROJECT_ROOT / "runtime" / "auth"
@@ -33,15 +33,8 @@ class AccountStore:
                 version INTEGER NOT NULL DEFAULT 1, synthetic INTEGER NOT NULL DEFAULT 1,
                 created_at REAL NOT NULL, updated_at REAL NOT NULL)""")
 
-    @contextmanager
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
+        return connect_sqlite(self.path)
 
     def get(self, username):
         with self.connect() as db:

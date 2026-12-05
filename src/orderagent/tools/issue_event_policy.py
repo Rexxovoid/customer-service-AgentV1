@@ -5,9 +5,9 @@ import json
 import re
 import time
 
-from langchain_core.callbacks.manager import dispatch_custom_event
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from orderagent.diagnostics import emit_diagnostic
 from orderagent.schemas.order_schema import ToolContext
 
 RESOLUTION_PHRASES = frozenset(
@@ -23,6 +23,15 @@ RESOLUTION_PHRASES = frozenset(
     }
 )
 POLICY_VERSION = "issue-event-v1"
+# 仓储抛出的可公开写入失败码；其余ValueError统一为ISSUE_MEMORY_WRITE_FAILED。
+ISSUE_WRITE_ERROR_CODES = frozenset(
+    {"ISSUE_NOT_RESOLVED", "ISSUE_EVENT_KEY_CONFLICT", "ISSUE_ID_REQUIRED"}
+)
+
+
+def issue_write_error_code(exc: Exception) -> str:
+    """将问题记忆写入异常映射为稳定诊断码，不暴露异常正文。"""
+    return str(exc) if str(exc) in ISSUE_WRITE_ERROR_CODES else "ISSUE_MEMORY_WRITE_FAILED"
 
 
 def validate_issue_event(message, quote, event_type, relation, issue=None):
@@ -257,33 +266,26 @@ def save_resolution_before_end(repository, context, messages, *, config=None):
         return {"memory_status": status, "code": code}
     except ValueError as exc:
         status = "not_saved"
-        code = (
-            str(exc)
-            if str(exc) in {"ISSUE_NOT_RESOLVED", "ISSUE_EVENT_KEY_CONFLICT", "ISSUE_ID_REQUIRED"}
-            else "ISSUE_MEMORY_WRITE_FAILED"
-        )
+        code = issue_write_error_code(exc)
         return {"memory_status": status, "code": code}
     except Exception:
         status, code = "write_failed", "ISSUE_MEMORY_WRITE_FAILED"
         return {"memory_status": status, "code": code}
     finally:
-        try:
-            dispatch_custom_event(
-                "memory_diagnostic",
-                {
-                    "operation": "resolve_before_end",
-                    "policy_version": POLICY_VERSION,
-                    "status": status,
-                    "proposed_event_type": None,
-                    "classification_origin": "deterministic_end",
-                    "validated_event_type": validated_type,
-                    "saved_event_type": saved_type,
-                    "classification_status": "accepted" if validated_type else "uncertain",
-                    "validation_code": code,
-                    "request_id": request_id,
-                    "seconds": time.perf_counter() - started,
-                },
-                config=config,
-            )
-        except Exception:
-            pass
+        emit_diagnostic(
+            "memory_diagnostic",
+            {
+                "operation": "resolve_before_end",
+                "policy_version": POLICY_VERSION,
+                "status": status,
+                "proposed_event_type": None,
+                "classification_origin": "deterministic_end",
+                "validated_event_type": validated_type,
+                "saved_event_type": saved_type,
+                "classification_status": "accepted" if validated_type else "uncertain",
+                "validation_code": code,
+                "request_id": request_id,
+                "seconds": time.perf_counter() - started,
+            },
+            config=config,
+        )

@@ -19,6 +19,7 @@ from openai import (
 from pydantic import BaseModel, Field, ValidationError
 from ragflow_sdk import RAGFlow
 
+from orderagent.diagnostics import redact_json_text
 from orderagent.prompts.order_prompt import load_prompt
 from orderagent.schemas.support_schema import SupportKnowledge
 from orderagent.settings import PROJECT_ROOT, ConfigurationError
@@ -76,6 +77,11 @@ RAG_ERROR_MESSAGES = {
     "RAG_EVIDENCE_INVALID": "规则摘录、来源或澄清信息未通过校验",
     "RAG_REPLY_INVALID": "已取得知识，但未能形成可可靠展示的用户方案",
 }
+
+
+def rag_error_code(exc: Exception, default: str = "KNOWLEDGE_SERVICE_ERROR") -> str:
+    """仅ValueError携带已知RAG诊断码时原样返回，其余异常使用调用方默认码。"""
+    return str(exc) if isinstance(exc, ValueError) and str(exc) in RAG_ERROR_MESSAGES else default
 
 
 class TimeoutRAGFlow(RAGFlow):
@@ -186,9 +192,7 @@ class RagflowKnowledge:
             return self._find(query, retrieval_only=retrieval_only, vector_weight=vector_weight)
         except Exception as exc:
             selecting = "rag_stage=selection" in getattr(exc, "__notes__", [])
-            code = (
-                str(exc) if isinstance(exc, ValueError) and str(exc) in RAG_ERROR_MESSAGES else ""
-            )
+            code = rag_error_code(exc, default="")
             if not code:
                 if isinstance(exc, LengthFinishReasonError):
                     code = "RAG_SELECTION_TRUNCATED"
@@ -486,15 +490,7 @@ class RagflowKnowledge:
                 }:
                     capture["response_availability"] = "unavailable_from_exception"
             self._diagnostic({"stage": "selection_exception", "_local_capture": capture})
-            self._diagnostic(
-                {
-                    "stage": "selection_metrics",
-                    "seconds": capture["selection_seconds"],
-                    "usage": capture["token_usage"],
-                    "reasoning_effort": getattr(self, "selection_effort", None),
-                    "error_code": capture["error_code"],
-                }
-            )
+            self._selection_metrics(capture, error_code=capture["error_code"])
             exc.add_note("rag_stage=selection")
             raise
         capture.update(
@@ -506,14 +502,7 @@ class RagflowKnowledge:
         )
         capture["selection_seconds"] = time.perf_counter() - selection_started
         self._diagnostic({"stage": "selection_returned", "_local_capture": capture})
-        self._diagnostic(
-            {
-                "stage": "selection_metrics",
-                "seconds": capture["selection_seconds"],
-                "usage": capture["token_usage"],
-                "reasoning_effort": getattr(self, "selection_effort", None),
-            }
-        )
+        self._selection_metrics(capture)
         chosen = evidence.get(selection.chunk_id)
         self._diagnostic({"stage": "selected", "selection": selection.model_dump()})
         if (
@@ -663,6 +652,18 @@ class RagflowKnowledge:
             missing_information=selection.missing_information,
         )
 
+    def _selection_metrics(self, capture, **extra):
+        """规则选择耗时/用量摘要；异常路径额外附error_code。"""
+        self._diagnostic(
+            {
+                "stage": "selection_metrics",
+                "seconds": capture["selection_seconds"],
+                "usage": capture["token_usage"],
+                "reasoning_effort": getattr(self, "selection_effort", None),
+                **extra,
+            }
+        )
+
     def _diagnostic(self, data):
         """发出官方自定义事件；独立非Runnable调用无回调上下文时保持原行为。"""
         capture = data.pop("_local_capture", None)
@@ -676,12 +677,10 @@ class RagflowKnowledge:
                     if not target.exists() and len(list(debug_dir.glob("evidence-*.json"))) >= 20:
                         data["debug_status"] = "limit_reached"
                     else:
-                        body = json.dumps(capture, ensure_ascii=False, indent=2)
-                        for secret in getattr(self, "debug_secrets", []):
-                            if secret:
-                                body = body.replace(
-                                    json.dumps(secret, ensure_ascii=False)[1:-1], "[REDACTED]"
-                                )
+                        body = redact_json_text(
+                            json.dumps(capture, ensure_ascii=False, indent=2),
+                            getattr(self, "debug_secrets", []),
+                        )
                         with target.open("w", encoding="utf-8") as file:
                             file.write(body)
                         data.update(debug_status="saved", debug_record=capture["record_id"])

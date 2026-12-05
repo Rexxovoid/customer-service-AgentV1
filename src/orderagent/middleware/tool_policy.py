@@ -2,12 +2,12 @@ import time
 from uuid import uuid4
 
 from langchain.agents.middleware import AgentMiddleware, ModelResponse, hook_config
-from langchain_core.callbacks.manager import dispatch_custom_event
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.config import get_config
 from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict
 
+from orderagent.diagnostics import emit_diagnostic
 from orderagent.schemas.order_schema import OrderQuery, ToolResult
 from orderagent.schemas.product_schema import ProductQuery
 from orderagent.schemas.return_schema import ReturnAgentState, ReturnQuery
@@ -206,18 +206,15 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
         if isinstance(last, AIMessage) and not last.tool_calls and not last.text.strip():
             finish = last.response_metadata.get("finish_reason")
             code = "MODEL_OUTPUT_TRUNCATED" if finish == "length" else "MODEL_EMPTY_RESPONSE"
-            try:
-                dispatch_custom_event(
-                    "model_output_diagnostic",
-                    {
-                        "stage": "model_response_invalid",
-                        "error_code": code,
-                        "finish_reason": finish,
-                        "usage": last.usage_metadata,
-                    },
-                )
-            except Exception:
-                pass
+            emit_diagnostic(
+                "model_output_diagnostic",
+                {
+                    "stage": "model_response_invalid",
+                    "error_code": code,
+                    "finish_reason": finish,
+                    "usage": last.usage_metadata,
+                },
+            )
             # 不能把空白当成功回复，不自动重跑模型或补造未执行的记忆。
             raise RuntimeError(code)
         if isinstance(last, AIMessage) and last.tool_calls:
@@ -228,30 +225,27 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
                 get_config().get("configurable", {}).get("thread_id", ""),
                 self.argument_schemas,
             )
-            try:
-                dispatch_custom_event(
-                    "tool_execution_diagnostic",
-                    {
-                        "stage": "batch_preflight",
-                        "policy_version": decision["policy_version"],
-                        "scope_id": decision["scope_id"],
-                        "batch_id": decision["batch_id"],
-                        "tool_names": decision["tool_names"],
-                        "allowed": decision["allowed"],
-                        "errors": [
-                            {"call_id": key, "code": error["code"], "fields": error.get("fields")}
-                            for key, error in decision["errors"].items()
-                        ],
-                        "next_tools": decision["next_tools"],
-                        "dependency_stage": decision["stage"],
-                        "history_status": decision["history_status"],
-                        "memory_status": decision["memory_status"],
-                        "memory_saved": decision["memory_saved"],
-                        "policy_seconds": time.perf_counter() - started,
-                    },
-                )
-            except Exception:
-                pass
+            emit_diagnostic(
+                "tool_execution_diagnostic",
+                {
+                    "stage": "batch_preflight",
+                    "policy_version": decision["policy_version"],
+                    "scope_id": decision["scope_id"],
+                    "batch_id": decision["batch_id"],
+                    "tool_names": decision["tool_names"],
+                    "allowed": decision["allowed"],
+                    "errors": [
+                        {"call_id": key, "code": error["code"], "fields": error.get("fields")}
+                        for key, error in decision["errors"].items()
+                    ],
+                    "next_tools": decision["next_tools"],
+                    "dependency_stage": decision["stage"],
+                    "history_status": decision["history_status"],
+                    "memory_status": decision["memory_status"],
+                    "memory_saved": decision["memory_saved"],
+                    "policy_seconds": time.perf_counter() - started,
+                },
+            )
             return {"tool_execution": decision}
         latest = next((m for m in reversed(state["messages"]) if isinstance(m, HumanMessage)), None)
         topic = state.get("active_support_topic")
@@ -396,26 +390,23 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
                 error_type = type(exc).__name__
                 raise
             finally:
-                try:
-                    dispatch_custom_event(
-                        "tool_execution_diagnostic",
-                        {
-                            "stage": "tool_execution",
-                            "scope_id": decision["scope_id"],
-                            "batch_id": decision["batch_id"],
-                            "tool": request.tool_call["name"],
-                            "call_id": request.tool_call["id"],
-                            "executed": True,
-                            "outcome": outcome,
-                            "error_code": code,
-                            "error_type": error_type,
-                            "memory_status": memory_status,
-                            "seconds": time.perf_counter() - started,
-                        },
-                        config=request.runtime.config,
-                    )
-                except Exception:
-                    pass
+                emit_diagnostic(
+                    "tool_execution_diagnostic",
+                    {
+                        "stage": "tool_execution",
+                        "scope_id": decision["scope_id"],
+                        "batch_id": decision["batch_id"],
+                        "tool": request.tool_call["name"],
+                        "call_id": request.tool_call["id"],
+                        "executed": True,
+                        "outcome": outcome,
+                        "error_code": code,
+                        "error_type": error_type,
+                        "memory_status": memory_status,
+                        "seconds": time.perf_counter() - started,
+                    },
+                    config=request.runtime.config,
+                )
         error = error or {
             "code": "TOOL_BATCH_REJECTED",
             "message": "本批尚未执行，请按前置要求处理。",
@@ -423,23 +414,20 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
         result = ToolResult.failure(error["code"], error["message"])
         if error.get("fields"):
             result = result.model_copy(update={"data": {"validation_fields": error["fields"]}})
-        try:
-            dispatch_custom_event(
-                "tool_execution_diagnostic",
-                {
-                    "stage": "tool_rejected",
-                    "scope_id": decision["scope_id"],
-                    "batch_id": decision["batch_id"],
-                    "tool": request.tool_call["name"],
-                    "call_id": request.tool_call["id"],
-                    "executed": False,
-                    "error_code": error["code"],
-                    "seconds": None,
-                },
-                config=request.runtime.config,
-            )
-        except Exception:
-            pass
+        emit_diagnostic(
+            "tool_execution_diagnostic",
+            {
+                "stage": "tool_rejected",
+                "scope_id": decision["scope_id"],
+                "batch_id": decision["batch_id"],
+                "tool": request.tool_call["name"],
+                "call_id": request.tool_call["id"],
+                "executed": False,
+                "error_code": error["code"],
+                "seconds": None,
+            },
+            config=request.runtime.config,
+        )
         return ToolMessage(
             content=result.model_dump_json(),
             artifact=result.model_dump(mode="json"),

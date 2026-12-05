@@ -12,12 +12,14 @@ from langchain_core.tools import BaseTool
 from langgraph.types import Command
 
 from orderagent.integrations.handoff import HandoffGateway
-from orderagent.integrations.ragflow import RAG_ERROR_MESSAGES
+from orderagent.integrations.ragflow import RAG_ERROR_MESSAGES, rag_error_code
 from orderagent.integrations.returns import ReturnGateway
 from orderagent.repositories.after_sales_repository import AfterSalesRepository
 from orderagent.repositories.order_repository import OrderRepository
 from orderagent.schemas.order_schema import StoredOrder, ToolContext, ToolResult
 from orderagent.schemas.return_schema import (
+    RETURN_COMPLETED_STATUSES,
+    RETURN_PROCESSING_STATUSES,
     ReturnLinkRequest,
     ReturnLinkResponse,
     ReturnOperation,
@@ -78,19 +80,9 @@ def check_return_operation(
     }
     if operation:
         statuses.add(operation.status)
-    if statuses & {"returned", "refunded", "已退货", "已退款", "退货完成", "退款完成"}:
+    if statuses & RETURN_COMPLETED_STATUSES:
         return "blocked", "该订单已退货或已退款，拒绝重复办理退货。", operation
-    if statuses & {
-        "returning",
-        "return_processing",
-        "refund_processing",
-        "退货中",
-        "退款中",
-        "退货处理中",
-        "退款处理中",
-        "退货申请处理中",
-        "processing",
-    }:
+    if statuses & (RETURN_PROCESSING_STATUSES | {"processing"}):
         return "pending", "该订单已有退货/退款正在处理中，不重复发起。", operation
     if operation:
         if operation.status == "failed":
@@ -627,13 +619,18 @@ def create_return_tool(
             return handoff("退货记录无法核实，停止自动办理以防重复操作")
         if action == "blocked":
             return finish(explanation, "rejected", ok=False, code="RETURN_ALREADY_COMPLETED")
-        if action not in {"new", "reuse"}:
+
+        def not_actionable() -> Command:
+            """已有处理中或入口过期：说明原因并给自助入口，不创建新入口。"""
             return finish(
                 explanation + self_service_entry,
                 "guided",
                 ok=False,
                 code="RETURN_IN_PROGRESS" if action == "pending" else "RETURN_LINK_EXPIRED",
             )
+
+        if action not in {"new", "reuse"}:
+            return not_actionable()
         if invalid_fact:
             return finish(
                 "部分信息缺少可核对的用户原文，请重新说明相关条件。",
@@ -781,12 +778,7 @@ def create_return_tool(
             except Exception:
                 return handoff("已存退货入口响应无法验证，禁止重复创建")
         if action != "new":
-            return finish(
-                explanation + self_service_entry,
-                "guided",
-                ok=False,
-                code="RETURN_IN_PROGRESS" if action == "pending" else "RETURN_LINK_EXPIRED",
-            )
+            return not_actionable()
         business_facts = {
             key: {"value": fact["value"], "status": fact["status"]} for key, fact in facts.items()
         }
@@ -867,11 +859,7 @@ def create_return_tool(
                     )
                 )
             except Exception as exc:
-                code = (
-                    str(exc)
-                    if isinstance(exc, ValueError) and str(exc) in RAG_ERROR_MESSAGES
-                    else "KNOWLEDGE_SERVICE_ERROR"
-                )
+                code = rag_error_code(exc)
                 update["return_error_code"] = code
                 return handoff(f"{code}：{RAG_ERROR_MESSAGES.get(code, '售后规则知识服务异常')}")
             if rule and rule.source.get("handling") == "clarify" and rule.missing_information:

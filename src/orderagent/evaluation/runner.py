@@ -617,13 +617,7 @@ def _run_case(
     record["knowledge_misses"] = [d for d in record["diagnostics"] if d.get("error_code") in misses]
     record["model_calls"] = sum(r["type"] == "llm" for r in record["trace"])
     record["tool_calls"] = sum(r["type"] == "tool" for r in record["trace"])
-    secrets = [
-        settings.api_key.get_secret_value(),
-        settings.ragflow_api_key.get_secret_value(),
-        settings.qiwen_api_key.get_secret_value(),
-        settings.langfuse_secret_key.get_secret_value(),
-        settings.langfuse_public_key.get_secret_value(),
-    ]
+    secrets = settings.secret_values()
     record = sanitize(record, secrets)
     record["judge_input"] = build_judge_input(record, case.reference)
     if judge and record["turns"]:

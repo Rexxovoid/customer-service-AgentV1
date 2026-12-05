@@ -1,11 +1,11 @@
 """用户可见聊天与模拟人工路由；不保存或恢复Agent检查点。"""
 
 import json
-import sqlite3
 import time
-from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
+
+from orderagent.repositories.sqlite import connect_sqlite
 
 
 class ChatConflict(ValueError):
@@ -45,15 +45,8 @@ class ChatRepository:
             db.execute("UPDATE messages SET status='unknown' WHERE status='processing'")
             db.execute("UPDATE conversations SET busy=NULL WHERE busy IS NOT NULL")
 
-    @contextmanager
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
+        return connect_sqlite(self.path)
 
     def _owned(self, db, user, conversation):
         row = db.execute(

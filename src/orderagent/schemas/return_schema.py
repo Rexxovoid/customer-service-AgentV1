@@ -5,6 +5,24 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from orderagent.schemas.support_schema import ReportedFact, SupportAgentState
 
+# 退货/退款已完成的终态（统一按casefold比较）；订单、台账、幂等校验共用。
+RETURN_COMPLETED_STATUSES = frozenset(
+    {"returned", "refunded", "已退货", "已退款", "退货完成", "退款完成"}
+)
+# 退货/退款处理中的状态；处于此类状态时不重复发起。
+RETURN_PROCESSING_STATUSES = frozenset(
+    {
+        "returning",
+        "return_processing",
+        "refund_processing",
+        "退货中",
+        "退款中",
+        "退货处理中",
+        "退款处理中",
+        "退货申请处理中",
+    }
+)
+
 
 class ReturnQuery(BaseModel):
     """退货工具参数允许缺项，由业务流程提示补充；不接受用户自报资格或链接。"""

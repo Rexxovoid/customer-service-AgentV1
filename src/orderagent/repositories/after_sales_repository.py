@@ -3,7 +3,33 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from orderagent.schemas.return_schema import ReturnOperation
+from orderagent.schemas.return_schema import (
+    RETURN_COMPLETED_STATUSES,
+    RETURN_PROCESSING_STATUSES,
+    ReturnOperation,
+)
+
+# 已完成或处理中的可信售后状态；存在其一时不再从普通事件推断或重复占用。
+ACTIVE_RETURN_STATUSES = RETURN_COMPLETED_STATUSES | RETURN_PROCESSING_STATUSES
+# 已提供入口或待核查时同样禁止重新占用。
+CLAIM_BLOCKING_STATUSES = ACTIVE_RETURN_STATUSES | {
+    "已提供退货测试入口",
+    "已提供退货入口",
+    "退货操作待核查",
+}
+
+
+def _sql_list(values) -> str:
+    """将固定状态常量转为SQL IN列表；仅用于本模块常量，不接受用户输入。"""
+    return ",".join(f"'{value}'" for value in sorted(values))
+
+
+# 终态不可回退；处理中只能被终态或处理中状态覆盖。
+_STATUS_UPSERT_GUARD = (
+    f"WHERE lower(after_sales.status) NOT IN ({_sql_list(RETURN_COMPLETED_STATUSES)}) AND "
+    f"(lower(after_sales.status) NOT IN ({_sql_list(RETURN_PROCESSING_STATUSES)}) "
+    f"OR lower(excluded.status) IN ({_sql_list(ACTIVE_RETURN_STATUSES)}))"
+)
 
 
 class AfterSalesRepository:
@@ -45,22 +71,7 @@ class AfterSalesRepository:
                 "SELECT status FROM after_sales WHERE user_id=? AND order_id=?",
                 (user_id, order_id),
             ).fetchone()
-        if row and row[0].casefold() in {
-            "returned",
-            "refunded",
-            "已退货",
-            "已退款",
-            "退货完成",
-            "退款完成",
-            "returning",
-            "return_processing",
-            "refund_processing",
-            "退货中",
-            "退款中",
-            "退货处理中",
-            "退款处理中",
-            "退货申请处理中",
-        }:
+        if row and row[0].casefold() in ACTIVE_RETURN_STATUSES:
             return row[0]
         if operation:
             record = ReturnOperation.model_validate_json(operation[0])
@@ -91,14 +102,7 @@ class AfterSalesRepository:
                     "INSERT INTO after_sales VALUES (?, ?, ?, ?) "
                     "ON CONFLICT(user_id, order_id) DO UPDATE SET "
                     "status=excluded.status, updated_at=excluded.updated_at "
-                    "WHERE lower(after_sales.status) NOT IN "
-                    "('returned','refunded','已退货','已退款','退货完成','退款完成') AND "
-                    "(lower(after_sales.status) NOT IN "
-                    "('returning','return_processing','refund_processing','退货中','退款中',"
-                    "'退货处理中','退款处理中','退货申请处理中') OR lower(excluded.status) IN "
-                    "('returned','refunded','已退货','已退款','退货完成','退款完成',"
-                    "'returning','return_processing','refund_processing','退货中','退款中',"
-                    "'退货处理中','退款处理中','退货申请处理中'))",
+                    + _STATUS_UPSERT_GUARD,
                     (user_id, order_id, status, timestamp),
                 )
 
@@ -122,25 +126,7 @@ class AfterSalesRepository:
                 "SELECT status FROM after_sales WHERE user_id=? AND order_id=?",
                 (operation.user_id, operation.order_id),
             ).fetchone()
-            if row and row[0].casefold() in {
-                "returned",
-                "refunded",
-                "已退货",
-                "已退款",
-                "退货完成",
-                "退款完成",
-                "returning",
-                "return_processing",
-                "refund_processing",
-                "退货处理中",
-                "退货中",
-                "退款中",
-                "退款处理中",
-                "退货申请处理中",
-                "已提供退货测试入口",
-                "已提供退货入口",
-                "退货操作待核查",
-            }:
+            if row and row[0].casefold() in CLAIM_BLOCKING_STATUSES:
                 return False
             return bool(
                 connection.execute(

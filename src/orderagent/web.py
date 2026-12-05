@@ -24,6 +24,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from orderagent.accounts import DEFAULT_DB, AccountStore
 from orderagent.agents.agent_factory import create_order_agent
+from orderagent.diagnostics import redact_json_text
 from orderagent.evaluation.runner import Collector, flatten_runs
 from orderagent.integrations.handoff import HandoffResponse, MockHumanChatGateway
 from orderagent.observability import get_observability
@@ -70,6 +71,45 @@ def load_catalog(path: Path) -> list[dict] | None:
         return items
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return None
+
+
+# 本轮agent日志各类诊断事件的白名单字段；只记录摘要，不含原文或参数。
+MEMORY_DIAGNOSTIC_FIELDS = (
+    "operation", "status", "seconds", "proposed_event_type",
+    "validated_event_type", "saved_event_type", "classification_status",
+    "validation_code", "request_id", "policy_version", "suggested_event_type",
+    "classification_origin", "source_failure_reasons", "source_range_aligned",
+)
+MODEL_OUTPUT_FIELDS = ("stage", "error_code", "finish_reason", "usage")
+ORDER_SOURCE_FIELDS = ("stage", "source", "error_code", "ownership_verified")
+TOOL_EXECUTION_FIELDS = (
+    "stage", "policy_version", "scope_id", "batch_id", "tool_names",
+    "allowed", "errors", "next_tools", "dependency_stage",
+    "history_status", "memory_status", "memory_saved", "tool", "call_id",
+    "executed", "outcome", "error_code", "error_type", "seconds", "policy_seconds",
+)
+
+
+def event_fields(events, name: str, keys) -> list[dict]:
+    """按事件名筛选官方自定义事件，仅保留白名单字段，缺失字段记为None。"""
+    return [{k: e["data"].get(k) for k in keys} for e in events if e["name"] == name]
+
+
+def is_cross_site(request: Request) -> bool:
+    """浏览器声明跨站发起的请求一律拒绝。"""
+    return request.headers.get("sec-fetch-site") == "cross-site"
+
+
+def origin_mismatch(request: Request) -> bool:
+    """带Origin且与本服务地址不一致时视为来源不匹配。"""
+    origin = request.headers.get("origin")
+    return bool(origin) and origin != str(request.base_url).rstrip("/")
+
+
+def acquire_or_conflict(lock: Lock, message: str) -> None:
+    """非阻塞获取会话锁；处理中返回409，调用方负责在finally中释放。"""
+    if not lock.acquire(blocking=False):
+        raise HTTPException(409, message)
 
 
 def turn_cards(messages, message_id: str) -> list[dict]:
@@ -211,20 +251,26 @@ def create_web_app(
     registry_lock = Lock()
     log_dir = Path(log_dir) if log_dir is not None else PROJECT_ROOT / "runtime" / "logs"
     log_lock = Lock()
-    log_secrets = [
-        settings.api_key.get_secret_value(),
-        settings.ragflow_api_key.get_secret_value(),
-        settings.qiwen_api_key.get_secret_value(),
-    ]
+    log_secrets = settings.secret_values()
+
+    def set_session_cookie(response, token, max_age):
+        """会话Cookie统一HttpOnly/SameSite=Strict，HTTPS部署由--secure-cookie开启Secure。"""
+        response.set_cookie(
+            COOKIE_NAME,
+            token,
+            httponly=True,
+            samesite="strict",
+            secure=secure_cookie,
+            max_age=max_age,
+        )
 
     def write_record(name, record):
         """每请求一份格式化JSON，原子替换；保留每类20MiB额度，失败不改变业务。"""
         temporary = None
         try:
-            text = json.dumps(record, ensure_ascii=False, indent=2) + "\n"
-            for secret in log_secrets:
-                if secret:
-                    text = text.replace(json.dumps(secret, ensure_ascii=False)[1:-1], "[REDACTED]")
+            text = redact_json_text(
+                json.dumps(record, ensure_ascii=False, indent=2) + "\n", log_secrets
+            )
             with log_lock:
                 directory = log_dir / name
                 directory.mkdir(parents=True, exist_ok=True)
@@ -460,10 +506,9 @@ def create_web_app(
         if session is None or session.expires_at <= time.time():
             raise HTTPException(401, "会话已失效，请重新登录。")
         request.state.log_session = session.log_id
-        if request.headers.get("sec-fetch-site") == "cross-site":
+        if is_cross_site(request):
             raise HTTPException(403, "请从本地聊天页面发起请求。")
-        origin = request.headers.get("origin")
-        if origin and origin != str(request.base_url).rstrip("/"):
+        if origin_mismatch(request):
             raise HTTPException(403, "请求来源不匹配。")
         if not secrets.compare_digest(request.headers.get("x-csrf-token", ""), session.csrf):
             raise HTTPException(403, "会话校验失败，请刷新页面。")
@@ -479,7 +524,7 @@ def create_web_app(
     @app.get("/api/catalog")
     def catalog_list(request: Request):
         """商城浏览无需登录；只读目录，店铺由前端按品牌分组，客服均接同一Agent。"""
-        if request.headers.get("sec-fetch-site") == "cross-site":
+        if is_cross_site(request):
             raise HTTPException(403, "请从本地商城页面发起请求。")
         if catalog is None:
             raise HTTPException(503, "商品目录暂时无法加载，请检查商品数据文件。")
@@ -487,7 +532,7 @@ def create_web_app(
 
     @app.get("/api/session")
     def session_info(request: Request, response: Response):
-        if request.headers.get("sec-fetch-site") == "cross-site":
+        if is_cross_site(request):
             raise HTTPException(403, "请从本地聊天页面发起请求。")
         with registry_lock:
             token = request.cookies.get(COOKIE_NAME, "")
@@ -504,8 +549,7 @@ def create_web_app(
                 session = BrowserSession()
                 sessions[token] = session
         request.state.log_session = session.log_id
-        if not session.lock.acquire(blocking=False):
-            raise HTTPException(409, "该会话仍在处理中，请稍后刷新。")
+        acquire_or_conflict(session.lock, "该会话仍在处理中，请稍后刷新。")
         try:
             account = accounts.get(session.username) if session.username else None
             authenticated = bool(
@@ -514,14 +558,7 @@ def create_web_app(
             if authenticated and not session.conversation_id:
                 new_conversation(session)
             snapshot = view(session, session.conversation_id) if authenticated else {"messages": []}
-            response.set_cookie(
-                COOKIE_NAME,
-                token,
-                httponly=True,
-                samesite="strict",
-                secure=secure_cookie,
-                max_age=max(0, int(session.expires_at - time.time())),
-            )
+            set_session_cookie(response, token, max(0, int(session.expires_at - time.time())))
             return {
                 "authenticated": authenticated,
                 "username": session.username if authenticated else None,
@@ -540,11 +577,8 @@ def create_web_app(
         if not previous or previous.expires_at <= time.time():
             raise HTTPException(401, "请刷新登录页面。")
         if (
-            request.headers.get("sec-fetch-site") == "cross-site"
-            or (
-                request.headers.get("origin")
-                and request.headers["origin"] != str(request.base_url).rstrip("/")
-            )
+            is_cross_site(request)
+            or origin_mismatch(request)
             or not secrets.compare_digest(request.headers.get("x-csrf-token", ""), previous.csrf)
         ):
             raise HTTPException(403, "请求来源或会话校验失败。")
@@ -569,8 +603,7 @@ def create_web_app(
                     failures[k] = (count + 1, until)
                 raise HTTPException(401, "账号或密码错误，或账号不可用。")
             failures.pop(keys[0], None)
-        if not previous.lock.acquire(blocking=False):
-            raise HTTPException(409, "消息仍在处理中，请稍后登录。")
+        acquire_or_conflict(previous.lock, "消息仍在处理中，请稍后登录。")
         try:
             with registry_lock:
                 if sessions.get(token) is not previous:
@@ -583,14 +616,7 @@ def create_web_app(
                 )
                 new_token = secrets.token_urlsafe(32)
                 sessions[new_token] = fresh
-            response.set_cookie(
-                COOKIE_NAME,
-                new_token,
-                httponly=True,
-                samesite="strict",
-                secure=secure_cookie,
-                max_age=3600,
-            )
+            set_session_cookie(response, new_token, 3600)
             return {"ok": True}
         finally:
             previous.lock.release()
@@ -599,8 +625,7 @@ def create_web_app(
     def logout(
         request: Request, response: Response, session: BrowserSession = Depends(current_session)
     ):
-        if not session.lock.acquire(blocking=False):
-            raise HTTPException(409, "消息仍在处理中，请稍后退出。")
+        acquire_or_conflict(session.lock, "消息仍在处理中，请稍后退出。")
         try:
             with registry_lock:
                 sessions.pop(request.cookies.get(COOKIE_NAME, ""), None)
@@ -615,8 +640,7 @@ def create_web_app(
     def chat(
         body: ChatRequest, request: Request, session: BrowserSession = Depends(current_session)
     ):
-        if not session.lock.acquire(blocking=False):
-            raise HTTPException(409, "上一条消息仍在处理中，请勿重复发送。")
+        acquire_or_conflict(session.lock, "上一条消息仍在处理中，请勿重复发送。")
         with registry_lock:
             active = sessions.get(request.cookies.get(COOKIE_NAME, "")) is session
         if not active:
@@ -846,45 +870,18 @@ def create_web_app(
                         "session_id": session.log_id,
                         "steps": steps,
                         "rag_diagnostics": rag,
-                        "memory_diagnostics": [
-                            {k: event["data"].get(k) for k in (
-                                "operation", "status", "seconds", "proposed_event_type",
-                                "validated_event_type", "saved_event_type", "classification_status",
-                                "validation_code", "request_id",
-                                "policy_version", "suggested_event_type",
-                                "classification_origin",
-                                "source_failure_reasons",
-                                "source_range_aligned",
-                            )}
-                            for event in collector.events
-                            if event["name"] == "memory_diagnostic"
-                        ],
-                        "model_output_diagnostics": [
-                            {k: event["data"].get(k) for k in (
-                                "stage", "error_code", "finish_reason", "usage",
-                            )}
-                            for event in collector.events
-                            if event["name"] == "model_output_diagnostic"
-                        ],
-                        "order_source_diagnostics": [
-                            {k: event["data"].get(k) for k in (
-                                "stage", "source", "error_code", "ownership_verified"
-                            )}
-                            for event in collector.events
-                            if event["name"] == "order_source_diagnostic"
-                        ],
-                        "tool_execution_diagnostics": [
-                            {k: event["data"].get(k) for k in (
-                                "stage", "policy_version", "scope_id", "batch_id", "tool_names",
-                                "allowed", "errors", "next_tools", "dependency_stage",
-                                "history_status", "memory_status", "memory_saved",
-                                "tool", "call_id",
-                                "executed", "outcome", "error_code", "error_type", "seconds",
-                                "policy_seconds",
-                            )}
-                            for event in collector.events
-                            if event["name"] == "tool_execution_diagnostic"
-                        ],
+                        "memory_diagnostics": event_fields(
+                            collector.events, "memory_diagnostic", MEMORY_DIAGNOSTIC_FIELDS
+                        ),
+                        "model_output_diagnostics": event_fields(
+                            collector.events, "model_output_diagnostic", MODEL_OUTPUT_FIELDS
+                        ),
+                        "order_source_diagnostics": event_fields(
+                            collector.events, "order_source_diagnostic", ORDER_SOURCE_FIELDS
+                        ),
+                        "tool_execution_diagnostics": event_fields(
+                            collector.events, "tool_execution_diagnostic", TOOL_EXECUTION_FIELDS
+                        ),
                         "state": {
                             k: result.get(k)
                             for k in (
@@ -912,8 +909,7 @@ def create_web_app(
 
     @app.post("/api/reset")
     def reset(request: Request, session: BrowserSession = Depends(current_session)):
-        if not session.lock.acquire(blocking=False):
-            raise HTTPException(409, "消息仍在处理中，暂时不能新建会话。")
+        acquire_or_conflict(session.lock, "消息仍在处理中，暂时不能新建会话。")
         try:
             with registry_lock:
                 if sessions.get(request.cookies.get(COOKIE_NAME, "")) is not session:

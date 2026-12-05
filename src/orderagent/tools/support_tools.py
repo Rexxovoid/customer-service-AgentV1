@@ -5,13 +5,13 @@ import time
 from uuid import NAMESPACE_URL, uuid5
 
 from langchain.tools import ToolRuntime, tool
-from langchain_core.callbacks.manager import dispatch_custom_event
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from langgraph.types import Command
 
+from orderagent.diagnostics import emit_diagnostic
 from orderagent.integrations.handoff import HandoffGateway, HandoffRequest, HandoffResponse
-from orderagent.integrations.ragflow import RAG_ERROR_MESSAGES
+from orderagent.integrations.ragflow import RAG_ERROR_MESSAGES, rag_error_code
 from orderagent.schemas.order_schema import ToolContext, ToolResult
 from orderagent.schemas.support_schema import HandoffQuery, SupportQuery
 from orderagent.tools.issue_event_policy import save_resolution_before_end
@@ -146,18 +146,15 @@ def create_support_tools(
             except Exception:
                 memory_status = "write_failed"
             finally:
-                try:
-                    dispatch_custom_event(
-                        "memory_diagnostic",
-                        {
-                            "operation": "provided_advice",
-                            "status": memory_status,
-                            "seconds": time.perf_counter() - started,
-                        },
-                        config=runtime.config,
-                    )
-                except Exception:
-                    pass
+                emit_diagnostic(
+                    "memory_diagnostic",
+                    {
+                        "operation": "provided_advice",
+                        "status": memory_status,
+                        "seconds": time.perf_counter() - started,
+                    },
+                    config=runtime.config,
+                )
         visible_result = result
         if result.data and result.data.get("action") in {"advice", "clarification"}:
             visible_result = result.model_copy(
@@ -357,19 +354,16 @@ def create_support_tools(
             owned = order_repository.find_owned(binding, user) if source and user else None
             if source and user and owned is None:
                 error_code = "ORDER_NOT_FOUND"
-            try:
-                dispatch_custom_event(
-                    "order_source_diagnostic",
-                    {
-                        "stage": "order_source_validation",
-                        "source": source,
-                        "error_code": None if owned is not None else error_code,
-                        "ownership_verified": owned is not None,
-                    },
-                    config=runtime.config,
-                )
-            except Exception:
-                pass
+            emit_diagnostic(
+                "order_source_diagnostic",
+                {
+                    "stage": "order_source_validation",
+                    "source": source,
+                    "error_code": None if owned is not None else error_code,
+                    "ownership_verified": owned is not None,
+                },
+                config=runtime.config,
+            )
             if owned is None:
                 message = {
                     "ORDER_SOURCE_REQUIRED": "暂时无法确认订单来源，请提供订单号或核对之前的订单。",
@@ -435,11 +429,7 @@ def create_support_tools(
         try:
             knowledge = repository.find(query)
         except Exception as exc:
-            code = (
-                str(exc)
-                if isinstance(exc, ValueError) and str(exc) in RAG_ERROR_MESSAGES
-                else "KNOWLEDGE_SERVICE_ERROR"
-            )
+            code = rag_error_code(exc)
             state["support_error_code"] = code
             reason = RAG_ERROR_MESSAGES.get(code, "知识服务异常，无法核实适用规则")
             return handoff(runtime, state, f"{code}：{reason}")

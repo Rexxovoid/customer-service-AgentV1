@@ -6,12 +6,16 @@ import time
 from typing import Literal
 
 from langchain.tools import ToolRuntime, tool
-from langchain_core.callbacks.manager import dispatch_custom_event
 from langchain_core.messages import HumanMessage
 from pydantic import BaseModel, ConfigDict, Field
 
+from orderagent.diagnostics import emit_diagnostic
 from orderagent.schemas.order_schema import ToolContext
-from orderagent.tools.issue_event_policy import POLICY_VERSION, validate_issue_event
+from orderagent.tools.issue_event_policy import (
+    POLICY_VERSION,
+    issue_write_error_code,
+    validate_issue_event,
+)
 
 MemoryEventType = Literal[
     "statement", "supplement", "correction", "feedback", "signal", "resolved", "reopen", "skip"
@@ -88,17 +92,14 @@ def create_issue_tools(repository):
             status = "ISSUE_MEMORY_UNAVAILABLE"
             return {"ok": False, "code": status, "memory_status": "not_saved"}
         finally:
-            try:
-                dispatch_custom_event(
-                    "memory_diagnostic",
-                    {
-                        "operation": "read",
-                        "status": status,
-                        "seconds": time.perf_counter() - started,
-                    },
-                )
-            except Exception:
-                pass
+            emit_diagnostic(
+                "memory_diagnostic",
+                {
+                    "operation": "read",
+                    "status": status,
+                    "seconds": time.perf_counter() - started,
+                },
+            )
 
     @tool
     def record_issue_memory(
@@ -305,34 +306,26 @@ def create_issue_tools(repository):
             status = "ISSUE_NOT_FOUND"
             return {"ok": False, "code": status, "memory_status": "not_saved"}
         except ValueError as exc:
-            status = (
-                str(exc)
-                if str(exc)
-                in {"ISSUE_NOT_RESOLVED", "ISSUE_EVENT_KEY_CONFLICT", "ISSUE_ID_REQUIRED"}
-                else "ISSUE_MEMORY_WRITE_FAILED"
-            )
+            status = issue_write_error_code(exc)
             return {"ok": False, "code": status, "memory_status": "not_saved"}
         except Exception:
             status = "ISSUE_MEMORY_WRITE_FAILED"
             return {"ok": False, "code": status, "memory_status": "write_failed"}
         finally:
-            try:
-                dispatch_custom_event(
-                    "memory_diagnostic",
-                    {
-                        "operation": "write",
-                        "status": status,
-                        **audit,
-                        "validation_code": audit["validation_code"]
-                        or (
-                            status if status not in {"saved", "already_saved", "skipped"} else None
-                        ),
-                        "request_id": request_id,
-                        "seconds": time.perf_counter() - started,
-                    },
-                    config=config,
-                )
-            except Exception:
-                pass
+            emit_diagnostic(
+                "memory_diagnostic",
+                {
+                    "operation": "write",
+                    "status": status,
+                    **audit,
+                    "validation_code": audit["validation_code"]
+                    or (
+                        status if status not in {"saved", "already_saved", "skipped"} else None
+                    ),
+                    "request_id": request_id,
+                    "seconds": time.perf_counter() - started,
+                },
+                config=config,
+            )
 
     return [recall_issue_memory, record_issue_memory]

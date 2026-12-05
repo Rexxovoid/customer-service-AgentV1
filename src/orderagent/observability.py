@@ -11,6 +11,7 @@ from functools import lru_cache
 from threading import Lock, Thread
 from uuid import uuid4
 
+from orderagent.diagnostics import redact_json_text
 from orderagent.settings import Settings
 
 # 仅项目生成的关联字段；自动回调附带的配置和身份不属于白名单。
@@ -116,13 +117,7 @@ class Observability:
         self.initialization_status = "disabled"
         self.initialization_error_type = None
         self.settings = settings
-        self.secrets = [
-            settings.api_key.get_secret_value(),
-            settings.ragflow_api_key.get_secret_value(),
-            settings.qiwen_api_key.get_secret_value(),
-            settings.langfuse_secret_key.get_secret_value(),
-            settings.langfuse_public_key.get_secret_value(),
-        ]
+        self.secrets = settings.secret_values()
         if not settings.langfuse_enabled:
             return
         if not all(self.secrets[-2:]):
@@ -159,10 +154,7 @@ class Observability:
     def clean(self, data):
         """仅接受受控摘要；错误文本及任意正文不经过此接口。"""
         result = {k: v for k, v in data.items() if k in META}
-        text = json.dumps(result, ensure_ascii=False, default=str)
-        for secret in self.secrets:
-            if secret:
-                text = text.replace(json.dumps(secret, ensure_ascii=False)[1:-1], "[REDACTED]")
+        text = redact_json_text(json.dumps(result, ensure_ascii=False, default=str), self.secrets)
         return json.loads(text)
 
     def mask_data(self, *, data, **kwargs):

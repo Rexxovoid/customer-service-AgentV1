@@ -1,11 +1,11 @@
 """结构化问题事件记忆；不维护订单终态或人工路由副本。"""
 
 import json
-import sqlite3
 import time
-from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
+
+from orderagent.repositories.sqlite import connect_sqlite
 
 
 class IssueRepository:
@@ -31,15 +31,8 @@ class IssueRepository:
               source_id TEXT,updated_at REAL NOT NULL,PRIMARY KEY(user_id,order_id));
             """)
 
-    @contextmanager
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
+        return connect_sqlite(self.path)
 
     def list(self, user, limit=10):
         with self.connect() as db:
