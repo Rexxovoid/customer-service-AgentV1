@@ -4,72 +4,245 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light">
-  <title>OrderAgent · 数码服务助手</title>
+  <title>极物 GEEKMART · 数码好物商城</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/static/chat.css">
   <script src="/static/chat.js" defer></script>
 </head>
 <body>
-  <section id="login-panel" class="login-panel">
-    <form id="login-form" class="login-card">
-      <h1>登录 OrderAgent</h1>
-      <p>模拟账号测试环境。密码见本地演示账号清单。</p>
+  <!-- 图标集：内联symbol，满足CSP且不依赖外部资源 -->
+  <svg class="sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-headphones" viewBox="0 0 64 64"><path d="M10 38v-6a22 22 0 0 1 44 0v6" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round"/><rect x="6" y="36" width="14" height="20" rx="6" fill="currentColor"/><rect x="44" y="36" width="14" height="20" rx="6" fill="currentColor"/></symbol>
+    <symbol id="i-mice" viewBox="0 0 64 64"><rect x="16" y="6" width="32" height="52" rx="16" fill="none" stroke="currentColor" stroke-width="4"/><path d="M32 8v16M16 26h32" stroke="currentColor" stroke-width="4"/><rect x="29" y="13" width="6" height="8" rx="3" fill="currentColor"/></symbol>
+    <symbol id="i-keyboards" viewBox="0 0 64 64"><rect x="4" y="16" width="56" height="32" rx="6" fill="none" stroke="currentColor" stroke-width="4"/><g fill="currentColor"><rect x="11" y="23" width="6" height="5" rx="1.5"/><rect x="21" y="23" width="6" height="5" rx="1.5"/><rect x="31" y="23" width="6" height="5" rx="1.5"/><rect x="41" y="23" width="6" height="5" rx="1.5"/><rect x="11" y="31" width="6" height="5" rx="1.5"/><rect x="21" y="31" width="6" height="5" rx="1.5"/><rect x="31" y="31" width="6" height="5" rx="1.5"/><rect x="41" y="31" width="12" height="5" rx="1.5"/><rect x="18" y="39" width="28" height="4" rx="2"/></g></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M8 10h8M8 13h5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="m16 16 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M4 21c1-4 4-6 8-6s7 2 8 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-store" viewBox="0 0 24 24"><path d="M4 9 5.5 4h13L20 9M4 9v11h16V9M4 9h16M9 20v-6h6v6" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M4 12 20 4l-6 16-3-7z" fill="currentColor"/></symbol>
+    <symbol id="i-history" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v4h4M12 8v4l3 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-box" viewBox="0 0 24 24"><path d="M3 7l9-4 9 4v10l-9 4-9-4zM3 7l9 4 9-4M12 11v10" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2z" fill="currentColor"/></symbol>
+  </svg>
+
+  <div class="topline">本地演示商城 · 价格为历史参考价，非当前售价 · 所有店铺客服均由 OrderAgent 智能体接待，人工与退货为模拟</div>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="logo" href="#" id="logo" aria-label="极物首页"><span class="logo-mark">极</span><span class="logo-text">极物<small>GEEKMART</small></span></a>
+      <nav class="main-nav" aria-label="商品分类">
+        <button type="button" class="nav-link active" data-category="">全部</button>
+        <button type="button" class="nav-link" data-category="headphones">耳机</button>
+        <button type="button" class="nav-link" data-category="mice">鼠标</button>
+        <button type="button" class="nav-link" data-category="keyboards">键盘</button>
+        <button type="button" class="nav-link" data-jump="stores">品牌店铺</button>
+      </nav>
+      <form class="search" id="search-form" role="search">
+        <svg class="ic"><use href="#i-search"/></svg>
+        <label class="sr-only" for="search-input">搜索商品</label>
+        <input id="search-input" type="search" maxlength="80" placeholder="搜索品牌、型号，如 罗技 M185">
+      </form>
+      <div class="header-actions">
+        <button type="button" class="icon-action" id="open-service" aria-label="我的客服消息">
+          <svg class="ic"><use href="#i-chat"/></svg><span>客服消息</span>
+        </button>
+        <button type="button" class="login-trigger" id="login-trigger"><svg class="ic"><use href="#i-user"/></svg>登录</button>
+        <div class="user-menu" id="user-menu" hidden>
+          <button type="button" class="user-chip" id="user-chip" aria-haspopup="true" aria-expanded="false"><span class="avatar" id="avatar">U</span><span id="profile-name">用户</span></button>
+          <div class="user-dropdown" id="user-dropdown" hidden>
+            <small>本地模拟账号</small>
+            <button type="button" id="my-orders"><svg class="ic"><use href="#i-box"/></svg>咨询我的订单</button>
+            <button type="button" id="logout">退出登录</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="shop">
+    <section class="wrap hero" id="hero">
+      <div class="hero-main">
+        <span class="eyebrow"><svg class="ic"><use href="#i-spark"/></svg>每一家店，都有懂行的客服</span>
+        <h1>挑数码好物，<br>有问题<em>随时问</em>。</h1>
+        <p>耳机、鼠标、键盘，来自 <strong id="hero-brand-count">—</strong> 个品牌店铺。参数看不懂、订单到哪了、用着出了小毛病，进店点「联系客服」就能聊。</p>
+        <div class="hero-cta">
+          <button type="button" class="btn primary" data-category="headphones">逛耳机</button>
+          <button type="button" class="btn ghost" id="hero-service">咨询我的订单</button>
+        </div>
+        <ul class="hero-stats">
+          <li><strong id="stat-products">—</strong><span>款在架商品</span></li>
+          <li><strong id="stat-stores">—</strong><span>家品牌店铺</span></li>
+          <li><strong>24h</strong><span>智能客服在线</span></li>
+        </ul>
+      </div>
+      <button type="button" class="hero-tile tile-mice" data-category="mice">
+        <span><small>指尖精准</small><strong>鼠标专区</strong><em id="count-mice">—</em></span>
+        <svg class="tile-art"><use href="#i-mice"/></svg>
+      </button>
+      <button type="button" class="hero-tile tile-keys" data-category="keyboards">
+        <span><small>敲出节奏</small><strong>键盘专区</strong><em id="count-keyboards">—</em></span>
+        <svg class="tile-art"><use href="#i-keyboards"/></svg>
+      </button>
+    </section>
+
+    <section class="wrap store-banner" id="store-banner" hidden>
+      <div class="store-banner-id">
+        <span class="store-logo big" id="store-banner-logo">L</span>
+        <div><small>品牌店铺</small><h2 id="store-banner-name">店铺</h2><p id="store-banner-meta"></p></div>
+      </div>
+      <div class="store-banner-actions">
+        <button type="button" class="btn primary" id="store-banner-contact"><svg class="ic"><use href="#i-chat"/></svg>联系店铺客服</button>
+        <button type="button" class="btn ghost" id="store-banner-leave">返回全部商品</button>
+      </div>
+    </section>
+
+    <section class="wrap catalog" id="catalog">
+      <div class="section-head">
+        <div><h2 id="catalog-title">为你推荐</h2><p id="catalog-meta">正在加载商品…</p></div>
+        <div class="toolbar">
+          <div class="chips" id="category-chips">
+            <button type="button" class="chip active" data-category="">全部</button>
+            <button type="button" class="chip" data-category="headphones">耳机</button>
+            <button type="button" class="chip" data-category="mice">鼠标</button>
+            <button type="button" class="chip" data-category="keyboards">键盘</button>
+          </div>
+          <label class="sr-only" for="sort-select">排序</label>
+          <select id="sort-select">
+            <option value="default">综合排序</option>
+            <option value="price-asc">参考价从低到高</option>
+            <option value="price-desc">参考价从高到低</option>
+          </select>
+        </div>
+      </div>
+      <div class="product-grid" id="product-grid" aria-live="polite"></div>
+      <div class="grid-foot">
+        <button type="button" class="btn ghost" id="load-more" hidden>加载更多商品</button>
+        <p class="empty" id="grid-empty" hidden>没有找到匹配的商品，换个关键词试试，或者直接问问客服。</p>
+      </div>
+    </section>
+
+    <section class="wrap stores" id="stores">
+      <div class="section-head">
+        <div><h2>品牌店铺</h2><p>每家店铺的客服都由同一个 OrderAgent 智能体接待，可查订单、问参数、排查故障。</p></div>
+      </div>
+      <div class="store-grid" id="store-grid"></div>
+    </section>
+
+    <section class="wrap promises">
+      <div><svg class="ic"><use href="#i-chat"/></svg><strong>店铺智能客服</strong><span>登录后直接与店铺对话</span></div>
+      <div><svg class="ic"><use href="#i-box"/></svg><strong>订单随时查</strong><span>告诉客服订单号即可查询</span></div>
+      <div><svg class="ic"><use href="#i-spark"/></svg><strong>有据可依</strong><span>回答基于商品资料与知识库</span></div>
+      <div><svg class="ic"><use href="#i-store"/></svg><strong>模拟售后</strong><span>人工与退货入口为本地模拟</span></div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <span class="logo small"><span class="logo-mark">极</span><span class="logo-text">极物<small>GEEKMART</small></span></span>
+      <p>本站为 OrderAgent 本地演示环境。商品资料来自开放历史目录，价格为历史标价，库存与当前售价未知；不支持真实下单、支付或退款。</p>
+    </div>
+  </footer>
+
+  <!-- 商品详情 -->
+  <div class="modal" id="product-modal" hidden>
+    <div class="modal-backdrop" data-close></div>
+    <article class="modal-card product-detail" role="dialog" aria-modal="true" aria-labelledby="detail-name">
+      <button type="button" class="modal-close" data-close aria-label="关闭"><svg class="ic"><use href="#i-close"/></svg></button>
+      <div class="detail-visual" id="detail-visual"><svg class="detail-art" id="detail-art"><use href="#i-headphones"/></svg></div>
+      <div class="detail-info">
+        <button type="button" class="detail-store" id="detail-store"><span class="store-logo" id="detail-store-logo">L</span><span id="detail-store-name">店铺</span><svg class="ic"><use href="#i-store"/></svg></button>
+        <h2 id="detail-name">商品</h2>
+        <p class="detail-model" id="detail-model"></p>
+        <div class="detail-price"><strong id="detail-price">—</strong><small>历史参考价 · 非当前售价 · 库存未知</small></div>
+        <div class="detail-specs" id="detail-specs"></div>
+        <p class="detail-desc" id="detail-desc"></p>
+        <div class="detail-actions">
+          <button type="button" class="btn primary" id="detail-contact"><svg class="ic"><use href="#i-chat"/></svg>咨询店铺客服</button>
+          <button type="button" class="btn ghost" id="detail-visit">进店逛逛</button>
+        </div>
+      </div>
+    </article>
+  </div>
+
+  <!-- 登录 -->
+  <div class="modal" id="login-panel" hidden>
+    <div class="modal-backdrop" data-close></div>
+    <form class="modal-card login-card" id="login-form" role="dialog" aria-modal="true" aria-labelledby="login-title">
+      <button type="button" class="modal-close" data-close aria-label="关闭"><svg class="ic"><use href="#i-close"/></svg></button>
+      <span class="logo-mark large">极</span>
+      <h2 id="login-title">登录极物</h2>
+      <p id="login-reason">登录后即可联系店铺客服、查询你的订单。</p>
       <label for="username">账号</label>
-      <input id="username" name="username" autocomplete="username" maxlength="120" required>
+      <input id="username" name="username" autocomplete="username" maxlength="120" required placeholder="例如 demo_demo-u-001">
       <label for="password">密码</label>
       <input id="password" name="password" type="password" autocomplete="current-password" maxlength="256" required>
-      <button id="login-button" type="submit">登录</button>
-      <p id="login-error" role="status"></p>
-      <small>本阶段不恢复退出前的聊天历史；人工与退货均为模拟。</small>
+      <button id="login-button" class="btn primary block" type="submit">登录</button>
+      <p id="login-error" class="login-error" role="status"></p>
+      <small class="login-note">本地模拟账号，密码见本地演示账号清单；不开放注册。</small>
     </form>
-  </section>
-  <aside class="sidebar">
-    <a class="brand" href="/" aria-label="OrderAgent首页"><span class="brand-icon">o<span>•</span></span><span>OrderAgent<small>数码服务助手</small></span></a>
-    <button id="new-chat" class="new-chat" type="button"><span>＋</span> 新建对话 <span class="shortcut">↗</span></button>
-    <div class="nav-label">服务中心</div>
-    <div class="nav-item active"><span>◌</span> 智能咨询 <span class="live-dot"></span></div>
-    <div class="nav-label secondary-label">在这里，你可以</div>
-    <div class="capability"><span>01</span><div>查询订单<small>查看商品与物流状态</small></div></div>
-    <div class="capability"><span>02</span><div>了解商品<small>耳机、鼠标与键盘参数</small></div></div>
-    <div class="capability"><span>03</span><div>排查问题<small>根据知识提供处理建议</small></div></div>
-    <div class="history-section">
-      <div class="nav-label">历史会话</div>
+  </div>
+
+  <!-- 客服会话抽屉 -->
+  <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+  <aside class="chat-drawer" id="chat-drawer" aria-label="店铺客服" aria-hidden="true">
+    <header class="chat-head">
+      <span class="store-logo" id="chat-store-logo">客</span>
+      <div class="chat-head-title">
+        <strong id="chat-store-name">商城客服</strong>
+        <small><i class="online-dot"></i><span id="conversation-label">智能客服在线</span><span id="conversation-status" class="status-badge" hidden></span></small>
+      </div>
+      <button type="button" class="icon-btn" id="history-toggle" aria-label="历史会话" title="历史会话"><svg class="ic"><use href="#i-history"/></svg></button>
+      <button type="button" class="icon-btn" id="new-chat" aria-label="新咨询" title="新咨询"><svg class="ic"><use href="#i-plus"/></svg></button>
+      <button type="button" class="icon-btn" id="chat-close" aria-label="关闭客服窗口" title="关闭"><svg class="ic"><use href="#i-close"/></svg></button>
+    </header>
+
+    <section class="history-panel" id="history-panel" hidden>
+      <div class="history-head"><strong>历史会话</strong><small>按最近更新排序</small></div>
       <div id="history-list" class="history-list"></div>
-      <button id="history-more" type="button" hidden>加载更多会话</button>
-    </div>
-    <div class="sidebar-bottom">
-      <div class="demo-card"><span class="demo-label">本地演示</span><p>人工交接与退货入口为模拟，<br>不执行真实平台退款。</p></div>
-      <div class="profile"><span class="avatar">U</span><div><strong>演示用户</strong><small id="user-id">正在连接…</small></div><span class="profile-dot"></span></div>
-      <button id="logout" type="button" hidden>退出登录</button>
-    </div>
-  </aside>
-  <main>
-    <header class="topbar"><div><span class="breadcrumb">服务中心</span><span class="slash">/</span><strong id="conversation-label">智能咨询</strong></div><button id="end-service" type="button" hidden>结束本次人工服务</button><span class="environment"><i></i> 本地演示环境</span></header>
-    <div class="conversation-area" id="scroll-area">
-      <section id="welcome" class="welcome">
-        <div class="eyebrow"><span></span> YOUR DIGITAL SUPPORT</div>
-        <div class="hero-mark" aria-hidden="true"><span>✳</span></div>
-        <h1>数码小问题，<br><span>我们一起解决。</span></h1>
-        <p class="intro">从了解商品到订单查询，再到使用中的小困扰。<br>告诉我你的问题，我会帮你找到下一步。</p>
-        <div class="topic-chips"><span>耳机</span><span>鼠标</span><span>键盘</span></div>
-        <div class="suggestion-grid">
-          <button class="suggestion" type="button" data-prompt="我想查询订单，请告诉我需要提供什么信息。"><span class="card-icon">▤</span><strong>我的订单到哪了？</strong><small>查询订单与发货状态</small><span class="card-arrow">↗</span></button>
-          <button class="suggestion" type="button" data-prompt="请介绍罗技 M185 鼠标的已有参数。"><span class="card-icon">⌘</span><strong>了解一款数码产品</strong><small>查看已有参数与功能信息</small><span class="card-arrow">↗</span></button>
-          <button class="suggestion" type="button" data-prompt="我的耳机左耳没有声音，应该怎么排查？"><span class="card-icon">♧</span><strong>使用中遇到了问题</strong><small>获取有依据的故障排查建议</small><span class="card-arrow">↗</span></button>
+      <button id="history-more" class="text-button" type="button" hidden>加载更多会话</button>
+    </section>
+
+    <div class="chat-scroll" id="scroll-area">
+      <section class="chat-welcome" id="welcome">
+        <span class="store-logo big" id="welcome-logo">客</span>
+        <h3 id="welcome-title">你好，我是店铺智能客服</h3>
+        <p>可以帮你查订单、讲参数、排查使用中的小问题。直接说就行～</p>
+        <div class="quick-asks">
+          <button class="suggestion" type="button" data-prompt="我买的东西发货了没？">我买的东西发货了没？</button>
+          <button class="suggestion" type="button" data-prompt="我的耳机左耳突然没声音了，怎么办？">耳机一边没声音了</button>
+          <button class="suggestion" type="button" data-prompt="鼠标用着用着就断连，咋回事？">鼠标老是断连</button>
         </div>
       </section>
+      <button id="messages-more" class="text-button messages-more" type="button" hidden>加载更早消息</button>
       <section id="messages" class="messages" aria-label="聊天记录" aria-live="polite" aria-relevant="additions"></section>
-      <button id="messages-more" type="button" hidden>加载更早消息</button>
     </div>
-    <div class="composer-wrap">
+
+    <div class="chat-foot">
+      <div class="context-bar" id="context-bar" hidden>
+        <span class="context-art" id="context-art"><svg class="ic"><use href="#i-headphones"/></svg></span>
+        <div><small>正在浏览</small><strong id="context-name">商品</strong></div>
+        <button type="button" id="context-send">发送给客服</button>
+        <button type="button" class="context-dismiss" id="context-dismiss" aria-label="移除商品"><svg class="ic"><use href="#i-close"/></svg></button>
+      </div>
+      <div id="service-banner" class="service-banner" hidden>
+        <span class="service-dot"></span>
+        <span id="service-text">模拟人工客服正在为你服务</span>
+        <button id="end-service" type="button" hidden>结束人工服务</button>
+      </div>
       <div id="notice" class="notice" role="status" hidden></div>
       <form id="chat-form" class="composer">
-        <label class="sr-only" for="message-input">向数码服务助手提问</label>
-        <textarea id="message-input" rows="1" maxlength="4000" placeholder="描述你的问题，或提供订单号开始查询…" disabled></textarea>
-        <div class="composer-footer"><span id="input-hint"><span class="tiny-spark">✳</span> 支持连续对话，补充信息无需重新开始</span><button id="send-button" type="submit" disabled aria-label="发送消息"><span>↑</span></button></div>
+        <label class="sr-only" for="message-input">给店铺客服发消息</label>
+        <textarea id="message-input" rows="1" maxlength="4000" placeholder="说说你的问题，或者告诉我订单号…" disabled></textarea>
+        <span id="char-count" class="char-count" hidden></span>
+        <button id="send-button" type="submit" disabled aria-label="发送消息"><svg class="ic"><use href="#i-send"/></svg></button>
       </form>
-      <p class="footnote">回答基于现有商品资料与知识库，请核对重要信息。<span>Enter 发送 · Shift + Enter 换行</span></p>
+      <p class="footnote">回答基于商品资料与知识库，请核对重要信息 · Enter 发送，Shift+Enter 换行</p>
     </div>
-  </main>
+  </aside>
+
+  <button type="button" class="float-service" id="float-service" aria-label="打开客服"><svg class="ic"><use href="#i-chat"/></svg><span>客服</span></button>
+  <div class="toast" id="toast" role="status" hidden></div>
 </body>
 </html>

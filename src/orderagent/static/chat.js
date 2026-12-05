@@ -1,12 +1,34 @@
 "use strict";
 
-const input = document.querySelector("#message-input");
-const sendButton = document.querySelector("#send-button");
-const newChat = document.querySelector("#new-chat");
-const messages = document.querySelector("#messages");
-const welcome = document.querySelector("#welcome");
-const notice = document.querySelector("#notice");
-const scrollArea = document.querySelector("#scroll-area");
+/*
+ * 极物 GEEKMART 前端：商城浏览 + 店铺客服抽屉。
+ * - 商品目录来自只读 GET /api/catalog（历史参考价，非当前售价）。
+ * - 店铺按品牌在前端分组；所有店铺客服都调用同一个 /api/chat（同一个 OrderAgent），
+ *   请求体仍只有 message/message_id/conversation_id，不向 Agent 传店铺身份。
+ * - 会话与店铺的对应关系仅存浏览器 localStorage，用于显示，不影响服务端权限。
+ * - 所有模型、用户、商品字段只经 textContent 写入，禁止 HTML 注入。
+ */
+
+const $ = selector => document.querySelector(selector);
+const input = $("#message-input");
+const sendButton = $("#send-button");
+const newChat = $("#new-chat");
+const messages = $("#messages");
+const welcome = $("#welcome");
+const notice = $("#notice");
+const scrollArea = $("#scroll-area");
+const historyList = $("#history-list");
+const grid = $("#product-grid");
+
+const MAX_LENGTH = 4000;
+const PAGE_SIZE = 24;
+const STORE_KEY = "geekmart.conversationStores";
+const PLATFORM = "";
+const statuses = {agent_consulting: "智能咨询", human_active: "模拟人工处理中", waiting_human: "等待人工", transfer_failed: "交接失败", closed: "已结束"};
+const roleLabels = {user: "你", simulated_agent: "模拟人工客服", system: "系统通知"};
+const categoryNames = {headphones: "耳机", mice: "鼠标", keyboards: "键盘"};
+const searchAliases = {"罗技": "logitech", "雷蛇": "razer", "海盗船": "corsair", "索尼": "sony", "微软": "microsoft", "森海塞尔": "sennheiser", "铁三角": "audio-technica", "三星": "samsung", "联想": "lenovo", "惠普": "hp", "耳机": "耳机", "鼠标": "鼠标", "键盘": "键盘"};
+
 let csrf = "";
 let busy = true;
 let authenticated = false;
@@ -14,58 +36,99 @@ let conversation = null;
 let writable = false;
 let historyOffset = 0;
 let storedMessages = [];
-const statuses = {agent_consulting: "Agent咨询", human_active: "模拟人工处理中", waiting_human: "等待人工", transfer_failed: "交接失败", closed: "已结束"};
+let waitTimer = null;
+let pendingChat = null;
+let activeStore = PLATFORM;
+let contextProduct = null;
+let catalog = [];
+let stores = new Map();
+let filter = {category: "", brand: "", query: "", sort: "default"};
+let visibleCount = PAGE_SIZE;
+let showAllStores = false;
 
-function setBusy(value) {
-  busy = value;
-  input.disabled = value || !writable;
-  sendButton.disabled = value || !writable || !input.value.trim();
-  newChat.disabled = value;
-  document.querySelector("#end-service").disabled = value;
-  document.querySelectorAll(".suggestion").forEach(button => { button.disabled = value; });
-  messages.setAttribute("aria-busy", String(value));
+// ---------- 通用 ----------
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
 }
 
-function showNotice(text, reconnect = false) {
-  notice.textContent = text;
-  notice.hidden = !text;
-  if (reconnect) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.textContent = "重新连接";
-    button.addEventListener("click", connect);
-    notice.append(button);
-  }
+function icon(name, className = "ic") {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", className);
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(ns, "use");
+  use.setAttribute("href", `#i-${name}`);
+  svg.append(use);
+  return svg;
 }
 
-function addMessage(role, text, loading = false) {
-  welcome.hidden = true;
-  const article = document.createElement("article");
-  article.className = `message ${role}`;
-  const avatar = document.createElement("div");
-  avatar.className = "message-avatar";
-  avatar.textContent = role === "user" ? "U" : "✳";
-  avatar.setAttribute("aria-hidden", "true");
-  const body = document.createElement("div");
-  body.className = "message-body";
-  const label = document.createElement("div");
-  label.className = "message-label";
-  label.textContent = ({user: "你", simulated_agent: "模拟人工客服", system: "系统通知"})[role] || "OrderAgent";
-  const content = document.createElement("div");
-  content.className = "message-text";
-  if (loading) {
-    content.classList.add("loading-dots");
-    content.setAttribute("aria-label", "正在查询，请稍候");
-    for (let i = 0; i < 3; i++) content.append(document.createElement("span"));
-  } else {
-    // 对模型和用户正文一律使用textContent，禁止HTML注入。
-    content.textContent = text;
-  }
-  body.append(label, content);
-  article.append(avatar, body);
-  messages.append(article);
-  scrollArea.scrollTop = scrollArea.scrollHeight;
-  return article;
+function setIcon(svg, name) {
+  svg.querySelector("use").setAttribute("href", `#i-${name}`);
+}
+
+function palette(brand) {
+  let hash = 0;
+  for (const ch of String(brand || "")) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
+  return `pal-${brand ? hash % 8 : 7}`;
+}
+
+function storeName(brand) {
+  return brand ? `${brand} 官方店` : "极物官方客服";
+}
+
+function storeInitial(brand) {
+  const clean = String(brand || "").replace(/[™®]/g, "").trim();
+  return clean ? clean.slice(0, 1).toUpperCase() : "极";
+}
+
+function storeLogo(node, brand) {
+  node.className = node.className.replace(/\bpal-\d\b/g, "").trim();
+  node.classList.add(palette(brand));
+  node.textContent = storeInitial(brand);
+}
+
+function formatPrice(product) {
+  if (typeof product.historical_price !== "number") return "暂无参考价";
+  const symbol = product.currency === "USD" ? "US$" : `${product.currency || ""} `;
+  return `${symbol}${product.historical_price.toFixed(2)}`;
+}
+
+function formatTime(seconds) {
+  if (!seconds) return "";
+  const date = new Date(seconds * 1000);
+  const pad = n => String(n).padStart(2, "0");
+  const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return date.toDateString() === new Date().toDateString() ? time : `${date.getMonth() + 1}-${date.getDate()} ${time}`;
+}
+
+function toast(text) {
+  const node = $("#toast");
+  node.textContent = text;
+  node.hidden = false;
+  window.clearTimeout(toast.timer);
+  toast.timer = window.setTimeout(() => { node.hidden = true; }, 2600);
+}
+
+function readStoreMap() {
+  try { return JSON.parse(window.localStorage.getItem(STORE_KEY) || "{}") || {}; }
+  catch { return {}; }
+}
+
+function storeOf(id) {
+  const value = readStoreMap()[id];
+  return typeof value === "string" ? value : PLATFORM;
+}
+
+function bindStore(id, brand) {
+  if (!id) return;
+  const map = readStoreMap();
+  map[id] = brand || PLATFORM;
+  const keys = Object.keys(map);
+  if (keys.length > 300) keys.slice(0, keys.length - 300).forEach(k => delete map[k]);
+  try { window.localStorage.setItem(STORE_KEY, JSON.stringify(map)); } catch { /* 仅影响显示 */ }
 }
 
 async function request(path, body) {
@@ -75,7 +138,8 @@ async function request(path, body) {
     headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
     ...(body === undefined ? {} : {body: JSON.stringify(body)}),
   });
-  const data = await response.json();
+  let data = {};
+  try { data = await response.json(); } catch { /* 非JSON错误 */ }
   if (!response.ok) {
     const id = data.request_id || response.headers.get("X-Request-ID");
     const message = typeof data.detail === "string" ? data.detail : "请求未完成，请稍后再试。";
@@ -86,35 +150,415 @@ async function request(path, body) {
   return data;
 }
 
+// ---------- 商城 ----------
+function matchesQuery(product, query) {
+  if (!query) return true;
+  let text = query.toLowerCase();
+  Object.entries(searchAliases).forEach(([alias, value]) => { text = text.split(alias).join(` ${value} `); });
+  const haystack = `${product.name} ${product.brand} ${product.model} ${product.category_name} ${product.id}`.toLowerCase();
+  return text.split(/\s+/).filter(Boolean).every(term => haystack.includes(term));
+}
+
+function filteredProducts() {
+  const list = catalog.filter(p =>
+    (!filter.category || p.category === filter.category) &&
+    (!filter.brand || p.brand === filter.brand) &&
+    matchesQuery(p, filter.query));
+  const price = p => (typeof p.historical_price === "number" ? p.historical_price : null);
+  if (filter.sort === "price-asc") list.sort((a, b) => (price(a) ?? Infinity) - (price(b) ?? Infinity));
+  if (filter.sort === "price-desc") list.sort((a, b) => (price(b) ?? -Infinity) - (price(a) ?? -Infinity));
+  return list;
+}
+
+function productPoints(product) {
+  return [...new Set(Object.values(product.specs || {}).flat().filter(Boolean))].slice(0, 3);
+}
+
+function productTile(product) {
+  const card = el("article", "product");
+  card.tabIndex = 0;
+  card.setAttribute("role", "button");
+  card.setAttribute("aria-label", `${product.brand} ${product.name}`);
+  const visual = el("div", `product-visual ${palette(product.brand)}`);
+  visual.append(icon(product.category, "art"), el("span", "product-tag", product.category_name));
+  const body = el("div", "product-body");
+  const brand = el("span", "product-brand");
+  brand.append(icon("store", "ic tiny"), document.createTextNode(storeName(product.brand)));
+  const points = el("div", "product-points");
+  productPoints(product).forEach(point => points.append(el("span", "", point)));
+  const foot = el("div", "product-foot");
+  const price = el("div", "price", formatPrice(product));
+  price.append(el("span", "price-note", "历史参考价"));
+  const ask = el("button", "product-ask");
+  ask.type = "button";
+  ask.title = "咨询店铺客服";
+  ask.append(icon("chat"), el("span", "", "问客服"));
+  ask.addEventListener("click", event => { event.stopPropagation(); openChat({brand: product.brand, product}); });
+  foot.append(price, ask);
+  body.append(brand, el("div", "product-name", product.name), points, foot);
+  card.append(visual, body);
+  card.addEventListener("click", () => openProduct(product));
+  card.addEventListener("keydown", event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openProduct(product); } });
+  return card;
+}
+
+function renderCatalog() {
+  const list = filteredProducts();
+  grid.replaceChildren(...list.slice(0, visibleCount).map(productTile));
+  $("#grid-empty").hidden = list.length > 0;
+  $("#load-more").hidden = list.length <= visibleCount;
+  const parts = [];
+  if (filter.brand) parts.push(storeName(filter.brand));
+  if (filter.category) parts.push(categoryNames[filter.category]);
+  if (filter.query) parts.push(`“${filter.query}”`);
+  $("#catalog-title").textContent = filter.query ? "搜索结果" : filter.brand ? "店铺商品" : filter.category ? `${categoryNames[filter.category]}精选` : "为你推荐";
+  $("#catalog-meta").textContent = `${parts.length ? `${parts.join(" · ")} · ` : ""}共 ${list.length} 款 · 价格为历史参考价，非当前售价`;
+  document.querySelectorAll("[data-category]").forEach(button => {
+    if (button.classList.contains("nav-link") || button.classList.contains("chip")) {
+      button.classList.toggle("active", button.dataset.category === filter.category);
+    }
+  });
+  const store = filter.brand ? stores.get(filter.brand) : null;
+  $("#store-banner").hidden = !store;
+  $("#hero").hidden = Boolean(store || filter.query);
+  if (store) {
+    storeLogo($("#store-banner-logo"), store.brand);
+    $("#store-banner-name").textContent = storeName(store.brand);
+    $("#store-banner-meta").textContent = `${store.count} 款商品 · ${[...store.categories].map(c => categoryNames[c]).join(" / ")} · 智能客服在线`;
+  }
+}
+
+function setFilter(patch, scroll = true) {
+  filter = {...filter, ...patch};
+  visibleCount = PAGE_SIZE;
+  renderCatalog();
+  if (scroll) window.requestAnimationFrame(() => $(filter.brand ? "#store-banner" : "#catalog").scrollIntoView({behavior: "smooth", block: "start"}));
+}
+
+function renderStores() {
+  const list = [...stores.values()].sort((a, b) => b.count - a.count);
+  const shown = showAllStores ? list : list.slice(0, 12);
+  const cards = shown.map(store => {
+    const card = el("article", "store-card");
+    const top = el("div", "store-top");
+    const logo = el("span", "store-logo");
+    storeLogo(logo, store.brand);
+    const name = el("div");
+    name.append(el("strong", "", storeName(store.brand)), el("small", "", `${store.count} 款商品 · 智能客服在线`));
+    top.append(logo, name);
+    const cats = el("div", "store-cats");
+    [...store.categories].forEach(c => cats.append(el("span", "", categoryNames[c])));
+    const actions = el("div", "store-actions");
+    const visit = el("button", "", "进店");
+    visit.type = "button";
+    visit.prepend(icon("store"));
+    visit.addEventListener("click", () => setFilter({brand: store.brand, category: "", query: ""}));
+    const contact = el("button", "store-contact", "联系客服");
+    contact.type = "button";
+    contact.prepend(icon("chat"));
+    contact.addEventListener("click", () => openChat({brand: store.brand}));
+    actions.append(visit, contact);
+    card.append(top, cats, actions);
+    return card;
+  });
+  if (list.length > 12) {
+    const more = el("button", "btn ghost", showAllStores ? "收起店铺" : `查看全部 ${list.length} 家店铺`);
+    more.type = "button";
+    more.addEventListener("click", () => { showAllStores = !showAllStores; renderStores(); });
+    const holder = el("div", "store-more");
+    holder.append(more);
+    $("#store-grid").replaceChildren(...cards);
+    $("#store-grid").after(holder);
+    document.querySelectorAll(".store-more").forEach(node => { if (node !== holder) node.remove(); });
+    return;
+  }
+  $("#store-grid").replaceChildren(...cards);
+}
+
+async function loadCatalog() {
+  grid.replaceChildren(...Array.from({length: 8}, () => el("div", "skeleton")));
+  try {
+    const data = await request("/api/catalog");
+    // 默认推荐按品类轮转，避免首页全部是同一品类。
+    const buckets = {};
+    data.items.forEach(item => { (buckets[item.category] ||= []).push(item); });
+    const counts = Object.fromEntries(Object.entries(buckets).map(([k, v]) => [k, v.length]));
+    const queues = Object.values(buckets).map(list => [...list]);
+    catalog = [];
+    while (queues.some(q => q.length)) queues.forEach(q => { if (q.length) catalog.push(q.shift()); });
+    stores = new Map();
+    catalog.forEach(p => {
+      const store = stores.get(p.brand) || {brand: p.brand, count: 0, categories: new Set()};
+      store.count += 1;
+      store.categories.add(p.category);
+      stores.set(p.brand, store);
+    });
+    $("#stat-products").textContent = catalog.length;
+    $("#stat-stores").textContent = stores.size;
+    $("#hero-brand-count").textContent = stores.size;
+    ["mice", "keyboards"].forEach(c => { $(`#count-${c}`).textContent = `${counts[c] || 0} 款在架 →`; });
+    renderCatalog();
+    renderStores();
+  } catch (error) {
+    grid.replaceChildren();
+    $("#catalog-meta").textContent = error.message || "商品目录加载失败。";
+  }
+}
+
+function openModal(id) {
+  $(id).hidden = false;
+  document.body.classList.add("lock");
+}
+
+function closeModal(id) {
+  $(id).hidden = true;
+  if ($("#product-modal").hidden && $("#login-panel").hidden && !document.body.classList.contains("chat-open")) {
+    document.body.classList.remove("lock");
+  }
+}
+
+let detailProduct = null;
+function openProduct(product) {
+  detailProduct = product;
+  const visual = $("#detail-visual");
+  visual.className = `detail-visual ${palette(product.brand)}`;
+  setIcon($("#detail-art"), product.category);
+  storeLogo($("#detail-store-logo"), product.brand);
+  $("#detail-store-name").textContent = storeName(product.brand);
+  $("#detail-name").textContent = product.name;
+  $("#detail-model").textContent = `型号 ${product.model} · 商品编号 ${product.id} · ${product.category_name}`;
+  $("#detail-price").textContent = formatPrice(product);
+  const specs = $("#detail-specs");
+  specs.replaceChildren();
+  Object.entries(product.specs || {}).forEach(([name, values]) => {
+    const row = el("dl", "spec");
+    const dd = el("dd");
+    values.forEach(v => dd.append(el("span", "", v)));
+    row.append(el("dt", "", name), dd);
+    specs.append(row);
+  });
+  if (!specs.children.length) specs.append(el("p", "detail-model", "暂无已归类参数，可以直接问客服。"));
+  $("#detail-desc").textContent = product.description || "";
+  openModal("#product-modal");
+}
+
+// ---------- 登录状态 ----------
+function renderAuth(session) {
+  authenticated = session.authenticated;
+  $("#login-trigger").hidden = authenticated;
+  $("#user-menu").hidden = !authenticated;
+  $("#profile-name").textContent = authenticated ? session.username : "用户";
+  $("#avatar").textContent = authenticated ? (session.username || "U").replace(/^demo_/, "").slice(0, 1).toUpperCase() : "U";
+}
+
+function openLogin(reason) {
+  $("#login-reason").textContent = reason || "登录后即可联系店铺客服、查询你的订单。";
+  $("#login-error").textContent = "";
+  openModal("#login-panel");
+  window.setTimeout(() => $("#username").focus(), 50);
+}
+
+// ---------- 客服抽屉 ----------
+function setBusy(value) {
+  busy = value;
+  input.disabled = value || !writable;
+  sendButton.disabled = value || !writable || !input.value.trim() || input.value.length > MAX_LENGTH;
+  newChat.disabled = value || !authenticated;
+  $("#end-service").disabled = value;
+  $("#context-send").disabled = value || !writable;
+  document.querySelectorAll(".suggestion, .candidate").forEach(button => { button.disabled = value || !writable; });
+  messages.setAttribute("aria-busy", String(value));
+}
+
+function showNotice(text, reconnect = false) {
+  notice.textContent = text;
+  notice.hidden = !text;
+  if (reconnect) {
+    const button = el("button", "", "重新连接");
+    button.type = "button";
+    button.addEventListener("click", connect);
+    notice.append(button);
+  }
+}
+
+function setDrawer(open) {
+  document.body.classList.toggle("chat-open", open);
+  document.body.classList.toggle("lock", open);
+  $("#drawer-backdrop").hidden = !open;
+  $("#chat-drawer").setAttribute("aria-hidden", String(!open));
+  if (!open) setHistoryPanel(false);
+  if (open && !input.disabled) window.setTimeout(() => input.focus(), 320);
+}
+
+function setHistoryPanel(open) {
+  $("#history-panel").hidden = !open;
+  $("#history-toggle").classList.toggle("active", open);
+}
+
+function renderStoreHeader() {
+  storeLogo($("#chat-store-logo"), activeStore);
+  storeLogo($("#welcome-logo"), activeStore);
+  $("#chat-store-name").textContent = storeName(activeStore);
+  $("#welcome-title").textContent = `你好，我是${storeName(activeStore)}的智能客服`;
+  const bar = $("#context-bar");
+  bar.hidden = !contextProduct;
+  if (contextProduct) {
+    const art = $("#context-art");
+    art.className = `context-art ${palette(contextProduct.brand)}`;
+    setIcon(art.querySelector("svg"), contextProduct.category);
+    $("#context-name").textContent = contextProduct.name;
+  }
+}
+
+function fillPrompt(text) {
+  if (busy || !writable) return;
+  input.value = text;
+  input.dispatchEvent(new Event("input"));
+  input.focus();
+}
+
+/*
+ * 打开店铺客服：未登录先登录；同店铺且当前会话可写则继续，
+ * 否则调用既有 /api/reset 开新咨询（历史与人工服务保留）。
+ */
+async function openChat({brand = PLATFORM, product = null, keep = false} = {}) {
+  if (!authenticated) {
+    pendingChat = {brand, product, keep};
+    openLogin(brand ? `登录后即可联系 ${storeName(brand)} 的客服。` : "登录后即可联系客服、查询你的订单。");
+    return;
+  }
+  closeModal("#product-modal");
+  setDrawer(true);
+  if (keep) return;
+  if (busy) { toast("上一条消息还在处理，请稍候"); return; }
+  const sameStore = conversation && storeOf(conversation.id) === brand;
+  const empty = conversation && storedMessages.length === 0;
+  if (conversation && writable && (empty || sameStore)) {
+    activeStore = brand;
+    contextProduct = product;
+    bindStore(conversation.id, brand);
+    renderStoreHeader();
+    markActiveHistory();
+    return;
+  }
+  setBusy(true);
+  try {
+    await request("/api/reset", {});
+    activeStore = brand;
+    contextProduct = product;
+    await connect();
+    bindStore(conversation && conversation.id, brand);
+    renderStoreHeader();
+    await loadHistory(true);
+  } catch (error) {
+    showNotice(error.message, true);
+  } finally {
+    setBusy(!authenticated);
+  }
+}
+
+function orderCard(card) {
+  const box = el("section", "info-card order-card");
+  box.setAttribute("aria-label", `订单 ${card.order_id}`);
+  const head = el("div", "card-head");
+  const title = el("div", "card-title");
+  title.append(el("small", "", "订单"), el("strong", "", card.order_id));
+  head.append(title, el("span", "pill", card.order_status_label || "状态未知"));
+  const rows = el("dl", "card-rows");
+  [["发货", card.shipping_status], ["物流", card.logistics_status], ["运单号", card.tracking_number || "暂无"], ["售后", card.after_sales_progress]]
+    .filter(([, value]) => value)
+    .forEach(([key, value]) => rows.append(el("dt", "", key), el("dd", "", value)));
+  const items = el("ul", "card-items");
+  (card.items || []).forEach(item => {
+    const li = el("li");
+    li.append(el("span", "", item.name || item.model), el("small", "", `${item.model || ""} × ${item.quantity || 1}`));
+    items.append(li);
+  });
+  const foot = el("p", "card-foot", `${card.synthetic ? "模拟订单 · " : ""}快照时间 ${card.snapshot_at ? new Date(card.snapshot_at).toLocaleString("zh-CN", {hour12: false}) : "未知"}，非平台实时数据`);
+  box.append(head, rows, items, foot);
+  return box;
+}
+
+function productCard(card) {
+  const box = el("section", "info-card product-card");
+  const head = el("div", "card-head");
+  const title = el("div", "card-title");
+  const count = card.total_matches > (card.products || []).length ? `共 ${card.total_matches} 款，展示前 ${card.products.length} 款` : `${(card.products || []).length} 款`;
+  title.append(el("small", "", card.needs_clarification ? "找到多款商品，请确认型号" : "商品资料"), el("strong", "", count));
+  head.append(title);
+  const list = el("div", "candidate-list");
+  (card.products || []).forEach(product => {
+    const button = el("button", "candidate");
+    button.type = "button";
+    button.title = "点击填入输入框，确认后再发送";
+    button.append(el("strong", "", product.name || product.model), el("small", "", [product.brand, product.model, product.category_name].filter(Boolean).join(" · ")));
+    button.disabled = busy || !writable;
+    button.addEventListener("click", () => fillPrompt(`我想了解 ${product.brand || ""} ${product.model || product.name} 的参数`.replace(/\s+/g, " ")));
+    list.append(button);
+  });
+  box.append(head, list, el("p", "card-foot", card.notice || "历史目录资料，当前售价和库存未知。"));
+  return box;
+}
+
+function addMessage(role, text, options = {}) {
+  welcome.hidden = true;
+  const article = el("article", `message ${role}`);
+  const avatarText = role === "user" ? ($("#avatar").textContent || "U") : role === "system" ? "i" : role === "simulated_agent" ? "人" : storeInitial(activeStore);
+  const avatar = el("div", "message-avatar", avatarText);
+  avatar.setAttribute("aria-hidden", "true");
+  const body = el("div", "message-body");
+  const label = el("div", "message-label");
+  label.append(el("span", "", roleLabels[role] || `${storeName(activeStore)} · 智能客服`));
+  if (options.time) label.append(el("time", "", formatTime(options.time)));
+  if (options.status === "unknown") label.append(el("span", "msg-flag warn", "结果待核查，不自动重试"));
+  if (options.status === "processing") label.append(el("span", "msg-flag", "处理中"));
+  const content = el("div", "message-text");
+  if (options.loading) {
+    content.classList.add("loading");
+    content.setAttribute("aria-label", "客服正在输入");
+    const dots = el("span", "loading-dots");
+    for (let i = 0; i < 3; i++) dots.append(el("span"));
+    content.append(dots, el("span", "wait-text", "客服正在查询…"));
+  } else {
+    content.textContent = text;
+  }
+  body.append(label, content);
+  (options.cards || []).forEach(card => {
+    if (card.type === "order") body.append(orderCard(card));
+    if (card.type === "products") body.append(productCard(card));
+  });
+  article.append(avatar, body);
+  messages.append(article);
+  scrollArea.scrollTop = scrollArea.scrollHeight;
+  return article;
+}
+
 async function connect() {
   setBusy(true);
   showNotice("");
   try {
     const session = await request("/api/session");
     csrf = session.csrf_token;
-    authenticated = session.authenticated;
-    document.querySelector("#login-panel").hidden = authenticated;
-    document.querySelector("#logout").hidden = !authenticated;
-    document.querySelector("#user-id").textContent = authenticated ? session.username : "未登录";
+    renderAuth(session);
     messages.replaceChildren();
     if (!authenticated) {
       conversation = null;
       writable = false;
       storedMessages = [];
-      document.querySelector("#history-list").replaceChildren();
-      document.querySelector("#history-more").hidden = true;
-      document.querySelector("#messages-more").hidden = true;
-      document.querySelector("#end-service").hidden = true;
+      historyList.replaceChildren();
+      $("#history-more").hidden = true;
+      $("#messages-more").hidden = true;
+      $("#service-banner").hidden = true;
+      $("#conversation-status").hidden = true;
       welcome.hidden = false;
-      document.querySelector("#username").focus();
       return;
     }
     renderConversation(session);
     await loadHistory(true);
     setBusy(false);
-    input.focus();
   } catch (error) {
     showNotice(error.message || "连接失败，请确认本地服务仍在运行。", true);
+    toast(error.message || "连接失败，请确认本地服务仍在运行。");
   }
 }
 
@@ -122,54 +566,199 @@ function renderConversation(snapshot) {
   conversation = snapshot.conversation;
   writable = snapshot.writable;
   storedMessages = snapshot.messages;
+  if (storedMessages.length) activeStore = storeOf(conversation.id);
+  renderStoreHeader();
   renderMessages();
-  document.querySelector("#conversation-label").textContent =
-    `${statuses[conversation.status] || conversation.status}${writable ? "" : " · 历史记录，仅供查看"}`;
-  document.querySelector("#end-service").hidden = conversation.channel !== "human" || conversation.status === "closed";
-  showNotice(writable ? "" : "此会话仅供查看。需要继续咨询时，请新建对话。");
+  const human = conversation.channel === "human" && conversation.status !== "closed";
+  $("#conversation-label").textContent = human ? "模拟人工客服接待中" : conversation.title === "新咨询" ? "智能客服在线" : conversation.title;
+  const badge = $("#conversation-status");
+  badge.className = `status-badge status-${conversation.status}`;
+  badge.textContent = `${statuses[conversation.status] || conversation.status}${writable ? "" : " · 仅供查看"}`;
+  badge.hidden = conversation.status === "agent_consulting" && writable;
+  $("#service-banner").hidden = !human;
+  $("#service-text").textContent = `模拟人工客服${conversation.agent_id ? `（工号 ${conversation.agent_id}）` : ""}正在为你服务，消息将发送给人工`;
+  $("#end-service").hidden = !human;
+  input.placeholder = human ? "回复模拟人工客服…" : writable ? "说说你的问题，或者告诉我订单号…" : "此会话仅供查看，点右上角 + 开始新咨询";
+  showNotice(writable ? "" : "此会话仅供查看。需要继续咨询时，请点击右上角 + 开始新咨询。");
+  markActiveHistory();
 }
 
 function renderMessages() {
   messages.replaceChildren();
   welcome.hidden = storedMessages.length > 0;
   storedMessages.forEach(message => {
-    const suffix = message.status === "unknown" ? "\n【结果待核查，不自动重试】" :
-      message.status === "processing" ? "\n【处理中】" : "";
-    addMessage(message.role, message.text + suffix);
+    addMessage(message.role, message.text, {time: message.created_at, status: message.status, cards: message.cards});
   });
-  document.querySelector("#messages-more").hidden = storedMessages.length < 100;
+  $("#messages-more").hidden = storedMessages.length < 100;
+}
+
+function markActiveHistory() {
+  historyList.querySelectorAll(".history-item").forEach(button => {
+    const active = Boolean(conversation) && button.dataset.id === conversation.id;
+    button.classList.toggle("active", active);
+    if (active) button.setAttribute("aria-current", "true");
+    else button.removeAttribute("aria-current");
+  });
 }
 
 async function loadHistory(reset = false) {
   if (reset) {
     historyOffset = 0;
-    document.querySelector("#history-list").replaceChildren();
+    historyList.replaceChildren();
   }
   const data = await request(`/api/conversations?offset=${historyOffset}&limit=20`);
   data.items.forEach(item => {
-    const button = document.createElement("button");
+    const brand = storeOf(item.id);
+    const button = el("button", "history-item");
     button.type = "button";
-    button.textContent = `${item.title} · ${statuses[item.status] || item.status}`;
+    button.dataset.id = item.id;
+    const logo = el("span", "store-logo");
+    storeLogo(logo, brand);
+    const text = el("span", "history-text");
+    text.append(el("strong", "", storeName(brand)), el("span", "history-title", item.title));
+    const meta = el("span", "history-meta");
+    meta.append(el("span", `status-badge status-${item.status}`, statuses[item.status] || item.status), el("time", "", formatTime(item.updated_at)));
+    button.append(logo, text, meta);
     button.addEventListener("click", async () => {
       if (busy) return;
       setBusy(true);
-      try { renderConversation(await request(`/api/conversations/${item.id}/select`, {})); }
-      catch (error) { showNotice(error.message); }
+      try {
+        const snapshot = await request(`/api/conversations/${item.id}/select`, {});
+        activeStore = storeOf(item.id);
+        contextProduct = null;
+        renderConversation(snapshot);
+        setHistoryPanel(false);
+      } catch (error) { showNotice(error.message); }
       finally { setBusy(false); }
     });
-    document.querySelector("#history-list").append(button);
+    historyList.append(button);
   });
+  if (!historyList.children.length) historyList.append(el("p", "history-empty", "暂无历史会话"));
   historyOffset += data.items.length;
-  document.querySelector("#history-more").hidden = !data.has_more;
+  $("#history-more").hidden = !data.has_more;
+  markActiveHistory();
 }
 
-document.querySelector("#history-more").addEventListener("click", async () => {
+function startWaitTimer(pending) {
+  const started = Date.now();
+  const label = pending.querySelector(".wait-text");
+  waitTimer = window.setInterval(() => {
+    const seconds = Math.round((Date.now() - started) / 1000);
+    if (label) label.textContent = seconds < 15 ? "客服正在查询…" : `仍在处理，已等待 ${seconds} 秒，请勿重复发送`;
+  }, 1000);
+}
+
+function stopWaitTimer() {
+  if (waitTimer) window.clearInterval(waitTimer);
+  waitTimer = null;
+}
+
+// ---------- 事件绑定：商城 ----------
+document.querySelectorAll("[data-category]").forEach(button => {
+  button.addEventListener("click", () => setFilter({category: button.dataset.category, brand: filter.brand && button.classList.contains("chip") ? filter.brand : ""}));
+});
+document.querySelectorAll("[data-jump]").forEach(button => {
+  button.addEventListener("click", () => $(`#${button.dataset.jump}`).scrollIntoView({behavior: "smooth"}));
+});
+$("#logo").addEventListener("click", event => {
+  event.preventDefault();
+  $("#search-input").value = "";
+  setFilter({category: "", brand: "", query: "", sort: "default"}, false);
+  $("#sort-select").value = "default";
+  window.scrollTo({top: 0, behavior: "smooth"});
+});
+$("#search-form").addEventListener("submit", event => {
+  event.preventDefault();
+  setFilter({query: $("#search-input").value.trim(), brand: ""});
+});
+$("#search-input").addEventListener("input", event => {
+  if (!event.target.value.trim() && filter.query) setFilter({query: ""}, false);
+});
+$("#sort-select").addEventListener("change", event => setFilter({sort: event.target.value}, false));
+$("#load-more").addEventListener("click", () => { visibleCount += PAGE_SIZE; renderCatalog(); });
+$("#store-banner-contact").addEventListener("click", () => openChat({brand: filter.brand}));
+$("#store-banner-leave").addEventListener("click", () => setFilter({brand: ""}));
+$("#detail-contact").addEventListener("click", () => detailProduct && openChat({brand: detailProduct.brand, product: detailProduct}));
+$("#detail-visit").addEventListener("click", () => { if (!detailProduct) return; closeModal("#product-modal"); setFilter({brand: detailProduct.brand, category: "", query: ""}); });
+$("#detail-store").addEventListener("click", () => $("#detail-visit").click());
+document.querySelectorAll(".modal [data-close]").forEach(node => {
+  node.addEventListener("click", () => {
+    const modal = node.closest(".modal");
+    if (modal.id === "login-panel") pendingChat = null;
+    closeModal(`#${modal.id}`);
+  });
+});
+
+// ---------- 事件绑定：账号 ----------
+$("#login-trigger").addEventListener("click", () => openLogin());
+$("#user-chip").addEventListener("click", event => {
+  event.stopPropagation();
+  const dropdown = $("#user-dropdown");
+  dropdown.hidden = !dropdown.hidden;
+  $("#user-chip").setAttribute("aria-expanded", String(!dropdown.hidden));
+});
+document.addEventListener("click", event => {
+  if (!event.target.closest("#user-menu")) { $("#user-dropdown").hidden = true; $("#user-chip").setAttribute("aria-expanded", "false"); }
+});
+$("#login-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const button = $("#login-button");
+  button.disabled = true;
+  button.textContent = "登录中…";
+  $("#login-error").textContent = "";
+  try {
+    await request("/api/login", {username: $("#username").value, password: $("#password").value});
+    $("#password").value = "";
+    await connect();
+    closeModal("#login-panel");
+    toast(`欢迎回来，${$("#profile-name").textContent}`);
+    if (pendingChat) {
+      const next = pendingChat;
+      pendingChat = null;
+      await openChat(next);
+    }
+  } catch (error) {
+    $("#login-error").textContent = error.message;
+    if (error.status === 401 || error.status === 403) await connect();
+  } finally {
+    button.disabled = false;
+    button.textContent = "登录";
+  }
+});
+$("#logout").addEventListener("click", async () => {
+  $("#user-dropdown").hidden = true;
+  if (busy || !window.confirm("退出登录？当前聊天不会在下次登录时自动恢复。")) return;
+  try {
+    await request("/api/logout", {});
+    authenticated = false;
+    activeStore = PLATFORM;
+    contextProduct = null;
+    setDrawer(false);
+    await connect();
+    toast("已退出登录");
+  } catch (error) { toast(error.message); }
+});
+$("#my-orders").addEventListener("click", () => { $("#user-dropdown").hidden = true; openChat({brand: PLATFORM}); });
+$("#hero-service").addEventListener("click", () => openChat({brand: PLATFORM}));
+
+// ---------- 事件绑定：客服 ----------
+["#open-service", "#float-service"].forEach(id => $(id).addEventListener("click", () => openChat({brand: activeStore, keep: true})));
+$("#chat-close").addEventListener("click", () => setDrawer(false));
+$("#drawer-backdrop").addEventListener("click", () => setDrawer(false));
+$("#history-toggle").addEventListener("click", async () => {
+  const open = $("#history-panel").hidden;
+  setHistoryPanel(open);
+  if (open && authenticated && !busy) {
+    try { await loadHistory(true); } catch (error) { showNotice(error.message); }
+  }
+});
+$("#history-more").addEventListener("click", async () => {
   if (busy) return;
   setBusy(true);
   try { await loadHistory(); } catch (error) { showNotice(error.message); }
   finally { setBusy(false); }
 });
-document.querySelector("#messages-more").addEventListener("click", async () => {
+$("#messages-more").addEventListener("click", async () => {
   if (busy || !conversation || !storedMessages.length) return;
   setBusy(true);
   try {
@@ -177,11 +766,12 @@ document.querySelector("#messages-more").addEventListener("click", async () => {
     const ids = new Set(storedMessages.map(m => m.id));
     storedMessages = [...data.messages.filter(m => !ids.has(m.id)), ...storedMessages];
     renderMessages();
-    document.querySelector("#messages-more").hidden = data.messages.length < 100;
+    scrollArea.scrollTop = 0;
+    $("#messages-more").hidden = data.messages.length < 100;
   } catch (error) { showNotice(error.message); }
   finally { setBusy(false); }
 });
-document.querySelector("#end-service").addEventListener("click", async () => {
+$("#end-service").addEventListener("click", async () => {
   if (busy || !conversation || !window.confirm("结束本次模拟人工服务？历史仍可查看，未完成退货不会被取消。")) return;
   setBusy(true);
   try {
@@ -190,23 +780,51 @@ document.querySelector("#end-service").addEventListener("click", async () => {
   } catch (error) { showNotice(error.message); }
   finally { setBusy(false); }
 });
+newChat.addEventListener("click", async () => {
+  if (busy || !csrf || !authenticated) return;
+  if (storedMessages.length && !window.confirm(`在${storeName(activeStore)}开启新咨询？历史记录及未结束人工服务仍会保留。`)) return;
+  setBusy(true);
+  try {
+    await request("/api/reset", {});
+    await connect();
+    bindStore(conversation && conversation.id, activeStore);
+    renderStoreHeader();
+    input.value = "";
+    input.dispatchEvent(new Event("input"));
+    setHistoryPanel(false);
+  } catch (error) {
+    showNotice(error.message, true);
+  } finally {
+    setBusy(!authenticated);
+    input.focus();
+  }
+});
+$("#context-send").addEventListener("click", () => {
+  if (!contextProduct) return;
+  fillPrompt(`我想咨询一下 ${contextProduct.brand} ${contextProduct.model}（${contextProduct.id}）这款${contextProduct.category_name}`);
+});
+$("#context-dismiss").addEventListener("click", () => { contextProduct = null; renderStoreHeader(); });
 
-document.querySelector("#chat-form").addEventListener("submit", async event => {
+$("#chat-form").addEventListener("submit", async event => {
   event.preventDefault();
   const text = input.value.trim();
-  if (busy || !writable || !text || text.length > 4000 || !csrf) return;
+  if (busy || !writable || !text || text.length > MAX_LENGTH || !csrf) return;
   setBusy(true);
   showNotice("");
-  addMessage("user", text);
+  if (!storedMessages.length) bindStore(conversation.id, activeStore);
+  addMessage("user", text, {time: Date.now() / 1000});
   input.value = "";
-  input.style.height = "auto";
-  const pending = addMessage("assistant", "", true);
+  input.dispatchEvent(new Event("input"));
+  const pending = addMessage(conversation && conversation.channel === "human" ? "simulated_agent" : "assistant", "", {loading: true});
+  startWaitTimer(pending);
   try {
     const result = await request("/api/chat", {message: text, message_id: crypto.randomUUID(), conversation_id: conversation.id});
+    stopWaitTimer();
     pending.remove();
     await connect();
     if (result.memory_status === "write_failed") showNotice("本次回复已完成，但部分历史记录暂未保存。请勿重复提交已执行的操作。");
   } catch (error) {
+    stopWaitTimer();
     if (error.status === 401) await connect();
     pending.remove();
     showNotice(`${error.message} 如连接中断，处理可能仍在继续；请先查询进度，不要重复提交确认。`, true);
@@ -215,66 +833,33 @@ document.querySelector("#chat-form").addEventListener("submit", async event => {
     if (authenticated) input.focus();
   }
 });
-
 input.addEventListener("input", () => {
-  sendButton.disabled = busy || !writable || !input.value.trim();
+  const length = input.value.length;
+  const counter = $("#char-count");
+  counter.hidden = length < MAX_LENGTH * 0.8;
+  counter.textContent = `${length}/${MAX_LENGTH}`;
+  counter.classList.toggle("over", length > MAX_LENGTH);
+  sendButton.disabled = busy || !writable || !input.value.trim() || length > MAX_LENGTH;
   input.style.height = "auto";
   input.style.height = `${Math.min(input.scrollHeight, 150)}px`;
 });
 input.addEventListener("keydown", event => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
-    document.querySelector("#chat-form").requestSubmit();
+    $("#chat-form").requestSubmit();
   }
 });
 document.querySelectorAll(".suggestion").forEach(button => {
-  button.addEventListener("click", () => {
-    input.value = button.dataset.prompt;
-    input.dispatchEvent(new Event("input"));
-    input.focus();
-  });
+  button.addEventListener("click", () => fillPrompt(button.dataset.prompt));
 });
-newChat.addEventListener("click", async () => {
-  if (busy || !csrf || !window.confirm("开启新咨询？历史记录及未结束人工服务仍会保留。")) return;
-  setBusy(true);
-  try {
-    await request("/api/reset", {});
-    await connect();
-    messages.replaceChildren();
-    welcome.hidden = false;
-    input.value = "";
-    input.style.height = "auto";
-    showNotice("");
-  } catch (error) {
-    showNotice(error.message, true);
-  } finally {
-    setBusy(false);
-    input.focus();
-  }
+document.addEventListener("keydown", event => {
+  if (event.key !== "Escape") return;
+  if (!$("#login-panel").hidden) { pendingChat = null; closeModal("#login-panel"); }
+  else if (!$("#product-modal").hidden) closeModal("#product-modal");
+  else if (!$("#history-panel").hidden) setHistoryPanel(false);
+  else setDrawer(false);
 });
-document.querySelector("#login-form").addEventListener("submit", async event => {
-  event.preventDefault();
-  const button = document.querySelector("#login-button");
-  button.disabled = true;
-  document.querySelector("#login-error").textContent = "";
-  try {
-    await request("/api/login", {
-      username: document.querySelector("#username").value,
-      password: document.querySelector("#password").value
-    });
-    document.querySelector("#password").value = "";
-    await connect();
-  } catch (error) {
-    document.querySelector("#login-error").textContent = error.message;
-    if (error.status === 401 || error.status === 403) await connect();
-  } finally { button.disabled = false; }
-});
-document.querySelector("#logout").addEventListener("click", async () => {
-  if (busy) return;
-  try {
-    await request("/api/logout", {});
-    authenticated = false;
-    await connect();
-  } catch (error) { showNotice(error.message); }
-});
+
+renderStoreHeader();
 connect();
+loadCatalog();

@@ -1,5 +1,6 @@
 """用户可见聊天与模拟人工路由；不保存或恢复Agent检查点。"""
 
+import json
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -36,6 +37,10 @@ class ChatRepository:
                 CREATE INDEX IF NOT EXISTS chat_user_updated ON conversations(user_id,updated_at);
                 CREATE INDEX IF NOT EXISTS chat_messages ON messages(conversation_id,seq);
             """)
+            # 旧库增量补列：cards只保存工具已核验的展示字段，旧消息为NULL。
+            columns = {r["name"] for r in db.execute("PRAGMA table_info(messages)")}
+            if "cards" not in columns:
+                db.execute("ALTER TABLE messages ADD COLUMN cards TEXT")
             # 单实例启动恢复：不把未完成调用判成功或自动重放。
             db.execute("UPDATE messages SET status='unknown' WHERE status='processing'")
             db.execute("UPDATE conversations SET busy=NULL WHERE busy IS NOT NULL")
@@ -91,14 +96,34 @@ class ChatRepository:
                 "ORDER BY seq DESC LIMIT ?",
                 (conversation, before or 9223372036854775807, limit),
             ).fetchall()
-            return [dict(r) for r in reversed(rows)]
+            return [self._public(r) for r in reversed(rows)]
 
-    def _message(self, db, conversation, client, role, text, status, request_id):
+    @staticmethod
+    def _public(row):
+        """cards解析失败时按无卡片返回，不影响聊天正文读取。"""
+        item = dict(row)
+        try:
+            item["cards"] = json.loads(item.get("cards") or "[]")
+        except ValueError:
+            item["cards"] = []
+        return item
+
+    def _message(self, db, conversation, client, role, text, status, request_id, cards=None):
         db.execute(
             "INSERT INTO messages(id,conversation_id,client_id,role,text,status,"
-            "created_at,request_id) "
-            "VALUES(?,?,?,?,?,?,?,?)",
-            (uuid4().hex, conversation, client, role, text, status, time.time(), request_id),
+            "created_at,request_id,cards) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                uuid4().hex,
+                conversation,
+                client,
+                role,
+                text,
+                status,
+                time.time(),
+                request_id,
+                json.dumps(cards, ensure_ascii=False) if cards else None,
+            ),
         )
 
     def reserve(self, user, conversation, owner, client, text, request_id):
@@ -124,6 +149,7 @@ class ChatRepository:
                     "answer": answer["text"],
                     "role": answer["role"],
                     "request_id": answer["request_id"],
+                    "cards": self._public(answer)["cards"],
                     "replayed": True,
                 }
             if row["status"] == "closed":
@@ -155,6 +181,7 @@ class ChatRepository:
         handoff=None,
         closed=False,
         waiting_user=False,
+        cards=None,
     ):
         """回复与渠道变化同事务保存；仅结构化模拟交接结果可进入人工。"""
         with self.connect() as db:
@@ -162,7 +189,7 @@ class ChatRepository:
             row = self._owned(db, user, conversation)
             if row["busy"] != client or row["status"] == "closed":
                 raise ChatConflict("会话状态变化，结果待核查")
-            self._message(db, conversation, client, role, text, "complete", request_id)
+            self._message(db, conversation, client, role, text, "complete", request_id, cards)
             db.execute(
                 "UPDATE messages SET status='complete' WHERE conversation_id=? "
                 "AND client_id=? AND role='user'",

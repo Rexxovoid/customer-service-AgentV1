@@ -1,18 +1,94 @@
-.venv/
-.uv-cache/
-venv/
-.env 
-.env.*
-!.env.example
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.ruff_cache/
-runtime/
-dist/
-*.egg-info/
-/docs/
+# =====================================================================
+# OrderAgent .gitignore
+# 目标：不提交密钥、账号密码、聊天/售后数据库、运行日志及本机工具配置。
+# 注意：.gitignore 只对“未被跟踪”的文件生效；已提交过的文件需
+#       git rm --cached <path> 才会停止跟踪（历史中仍存在，需另行清理）。
+# =====================================================================
 
-AGENTS.md
+# ---------- 密钥与环境变量 ----------
+# .env 含 DeepSeek / RAGFlow / 千问 / Langfuse 密钥，只提交 .env.example 模板
+.env
+.env.*
+*.env
+!.env.example
+.envrc
+# 证书、私钥、密钥库
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.jks
+id_rsa*
+id_ed25519*
+# 各类凭据文件（含本地演示账号明文清单 demo_credentials.json）
+*credentials*.json
+*secret*.json
+*.secret
+secrets/
+.netrc
+.pypirc
+
+# ---------- 运行期数据（账号库、聊天记录、售后台账、日志） ----------
+# runtime/auth/accounts.sqlite3、runtime/auth/demo_credentials.json、
+# runtime/chat/chat.sqlite3、runtime/after_sales.sqlite3、runtime/logs/ 等
+runtime/
+# 任意位置的 SQLite 数据库及其 WAL/日志文件（测评工作目录等也会生成）
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.db-journal
+*.db-wal
+*.db-shm
+# 日志
+*.log
+logs/
+
+# ---------- 测评输出与调试现场（可能含用户问题原文、RAG 证据正文） ----------
 evals/results/
 evals/debug/
+
+# ---------- Python / uv ----------
+.venv/
+venv/
+.uv-cache/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# ---------- 临时文件 ----------
+.tmp/
+tmp/
+*.tmp
+*.bak
+*.swp
+*~
+
+# ---------- 编辑器 / AI 助手本机配置 ----------
+.vscode/
+.idea/
+.claude/
+.cursor/
+.gemini/
+.agents/
+
+# ---------- 操作系统 ----------
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------- 项目约定：本地文档与协作说明不上传 ----------
+/docs/
+AGENTS.md

@@ -16,6 +16,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from langchain_core.messages import HumanMessage, ToolMessage
 from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -33,6 +34,117 @@ from orderagent.settings import PROJECT_ROOT, Settings
 
 STATIC_DIR = Path(__file__).with_name("static")
 COOKIE_NAME = "orderagent_session"
+MAX_ORDER_CARDS = 3
+MAX_PRODUCT_CARDS = 2
+MAX_CATALOG_HIGHLIGHTS = 6
+
+
+def load_catalog(path: Path) -> list[dict] | None:
+    """读取商城展示用的只读商品目录（WEB-SHOP-01）。
+
+    字段白名单：不含图片外链、源链接或原始归档；价格为历史标价，非当前售价/库存。
+    加载失败返回None，只让/api/catalog返回503，不影响聊天启动。
+    """
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        items = []
+        for row in raw:
+            price = row.get("historical_price") or {}
+            specs = {
+                name: group.get("evidence")[:MAX_CATALOG_HIGHLIGHTS]
+                for name, group in (row.get("evidence_groups") or {}).items()
+                if isinstance(group, dict) and group.get("evidence")
+            }
+            items.append(
+                {
+                    **{
+                        k: row[k]
+                        for k in ("id", "name", "brand", "model", "category", "category_name")
+                    },
+                    "description": str(row.get("description") or "")[:600],
+                    "historical_price": price.get("amount"),
+                    "currency": price.get("currency"),
+                    "specs": specs,
+                }
+            )
+        return items
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def turn_cards(messages, message_id: str) -> list[dict]:
+    """从本轮成功的订单/商品工具artifact提取页面卡片字段。
+
+    只读取当前HumanMessage之后、工具ok=True的结构化结果，不解析模型正文；
+    订单归属已由query_order校验，失败或无权订单不出卡片。字段白名单，不含user_id。
+    """
+    start = next(
+        (
+            i
+            for i in range(len(messages) - 1, -1, -1)
+            if isinstance(messages[i], HumanMessage) and messages[i].id == message_id
+        ),
+        None,
+    )
+    if start is None:
+        return []
+    cards, seen = [], set()
+    for message in messages[start + 1 :]:
+        if not isinstance(message, ToolMessage) or message.status == "error":
+            continue
+        artifact = message.artifact if isinstance(message.artifact, dict) else {}
+        data = artifact.get("data") if artifact.get("ok") is True else None
+        if not isinstance(data, dict):
+            continue
+        if message.name == "query_order" and data.get("order_id"):
+            key = ("order", data["order_id"])
+            if key in seen or sum(c["type"] == "order" for c in cards) >= MAX_ORDER_CARDS:
+                continue
+            cards.append(
+                {
+                    "type": "order",
+                    **{
+                        k: data.get(k)
+                        for k in (
+                            "order_id",
+                            "order_status_label",
+                            "shipping_status",
+                            "logistics_status",
+                            "tracking_number",
+                            "snapshot_at",
+                            "synthetic",
+                            "after_sales_progress",
+                        )
+                    },
+                    "items": [
+                        {k: item.get(k) for k in ("name", "model", "quantity")}
+                        for item in (data.get("items") or [])[:10]
+                        if isinstance(item, dict)
+                    ],
+                }
+            )
+        elif message.name == "query_products" and data.get("products"):
+            products = [
+                {k: p.get(k) for k in ("id", "name", "brand", "model", "category_name")}
+                for p in data["products"][:5]
+                if isinstance(p, dict)
+            ]
+            key = ("products", tuple(p["id"] for p in products))
+            if key in seen or sum(c["type"] == "products" for c in cards) >= MAX_PRODUCT_CARDS:
+                continue
+            cards.append(
+                {
+                    "type": "products",
+                    "needs_clarification": bool(data.get("needs_clarification")),
+                    "total_matches": data.get("total_matches"),
+                    "notice": data.get("notice"),
+                    "products": products,
+                }
+            )
+        else:
+            continue
+        seen.add(key)
+    return cards
 
 
 class ChatRequest(BaseModel):
@@ -91,6 +203,7 @@ def create_web_app(
     issues = IssueRepository(chats.path)
     agent_threads = {}
     failures = {}
+    catalog = load_catalog(settings.products_path)
     auth_lock = Lock()
     agent = graph if graph is not None else create_order_agent(settings)
     observability = get_observability(settings)
@@ -363,6 +476,15 @@ def create_web_app(
     def index():
         return FileResponse(STATIC_DIR / "index.html")
 
+    @app.get("/api/catalog")
+    def catalog_list(request: Request):
+        """商城浏览无需登录；只读目录，店铺由前端按品牌分组，客服均接同一Agent。"""
+        if request.headers.get("sec-fetch-site") == "cross-site":
+            raise HTTPException(403, "请从本地商城页面发起请求。")
+        if catalog is None:
+            raise HTTPException(503, "商品目录暂时无法加载，请检查商品数据文件。")
+        return {"items": catalog, "price_notice": "历史参考价，非当前售价；库存未知。"}
+
     @app.get("/api/session")
     def session_info(request: Request, response: Response):
         if request.headers.get("sec-fetch-site") == "cross-site":
@@ -574,6 +696,7 @@ def create_web_app(
                 finally:
                     observability.diagnostics(collector.events, result, collector.traced_runs)
             answer = result["messages"][-1].text
+            cards = turn_cards(result["messages"], body.message_id)
             handoff = (
                 HandoffResponse.model_validate(result["support_handoff"])
                 if result.get("support_handoff")
@@ -587,6 +710,7 @@ def create_web_app(
                 "assistant",
                 request.state.request_id,
                 handoff=handoff,
+                cards=cards,
             )
             try:
                 issue = issues.linked(session.user_id, conversation)
@@ -615,11 +739,13 @@ def create_web_app(
             except Exception:
                 return {
                     "answer": answer,
+                    "cards": cards,
                     "request_id": request.state.request_id,
                     "memory_status": "write_failed",
                 }
             return {
                 "answer": answer,
+                "cards": cards,
                 "request_id": request.state.request_id,
                 "conversation_id": conversation,
             }

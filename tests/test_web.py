@@ -253,6 +253,28 @@ def test_web_security_and_static_assets(web):
     assert client.post("/api/chat", json={"message": "hi"}).status_code == 401
 
 
+def test_web_catalog_is_public_whitelisted_and_isolated(web, tmp_path):
+    client, _, _, _, settings = web
+    client.cookies.clear()
+    data = client.get("/api/catalog").json()
+    assert data["items"] and "历史参考价" in data["price_notice"]
+    item = data["items"][0]
+    assert set(item) == {
+        "id", "name", "brand", "model", "category", "category_name",
+        "description", "historical_price", "currency", "specs",
+    }
+    assert client.get("/api/catalog", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    broken = Settings(
+        after_sales_db_path=tmp_path / "b.sqlite3", products_path=tmp_path / "missing.json"
+    )
+    app = create_web_app(
+        broken, graph=object(), log_dir=tmp_path / "blogs", accounts=AccountStore(tmp_path / "b.db")
+    )
+    with TestClient(app, base_url="http://127.0.0.1") as other:
+        assert other.get("/api/catalog").status_code == 503
+        assert other.get("/").status_code == 200
+
+
 def test_web_error_is_not_retried_or_exposed(web):
     client, _, _, model, _ = web
     model._fail_next = True
