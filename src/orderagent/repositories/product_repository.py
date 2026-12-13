@@ -1,8 +1,7 @@
-import json
 import re
 from pathlib import Path
 
-from orderagent.repositories.order_repository import DataLoadError
+from orderagent.repositories.json_records import load_records
 from orderagent.schemas.product_schema import StoredProduct
 
 BRAND_ALIASES = {"罗技": "logitech", "雷蛇": "razer", "海盗船": "corsair", "索尼": "sony"}
@@ -32,15 +31,13 @@ class JsonProductRepository:
 
     def __init__(self, path: Path):
         """加载商品记录并校验结构及ID唯一性，异常时返回脱敏错误。"""
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8-sig"))
-            if not isinstance(raw, list):
-                raise ValueError()
-            self._products = [StoredProduct.model_validate(row) for row in raw]
-            if len({row.id.casefold() for row in self._products}) != len(self._products):
-                raise ValueError()
-        except (OSError, ValueError):
-            raise DataLoadError("商品数据无法加载，请检查文件格式、必需字段与重复ID。") from None
+        records = load_records(
+            [path],
+            StoredProduct,
+            key=lambda row: row.id.casefold(),
+            error="商品数据无法加载，请检查文件格式、必需字段与重复ID。",
+        )
+        self._products = list(records.values())
 
     def search(self, query: str) -> list[StoredProduct]:
         """优先查ID、型号或源SKU，再按品类别名及关键词筛选并返回记录深拷贝。"""

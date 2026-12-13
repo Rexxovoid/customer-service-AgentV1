@@ -5,6 +5,7 @@ import math
 import re
 from collections import Counter
 
+from orderagent.diagnostics import RETRIEVAL_METRIC_FIELDS
 from orderagent.evaluation.schemas import RESULT_STORAGE_VERSION
 
 
@@ -160,13 +161,7 @@ def archive_case(record, work):
                 "failure_reasons",
                 "status_code",
                 "endpoint_template",
-                "completed",
-                "raw_candidate_count",
-                "nonempty_candidate_count",
-                "filtered_candidate_count",
-                "candidate_limit",
-                "top_k",
-                "similarity_threshold",
+                *RETRIEVAL_METRIC_FIELDS,
                 "vector_similarity_weight",
             )
             if k in data
@@ -589,13 +584,7 @@ def compact_record(record):
                 "stage",
                 "seconds",
                 "usage",
-                "completed",
-                "raw_candidate_count",
-                "nonempty_candidate_count",
-                "filtered_candidate_count",
-                "candidate_limit",
-                "top_k",
-                "similarity_threshold",
+                *RETRIEVAL_METRIC_FIELDS,
             )
             if k in d
         }

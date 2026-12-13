@@ -1,10 +1,12 @@
 """测试售后经验自我进化闭环：脱敏聚合、权重自动排序、审核发布/回滚、退货边界隔离与RAGFlow导出。"""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock
 
 import pytest
 
-from orderagent.evolution.engine import EvolutionEngine, sanitize_experience_text
+from orderagent.evolution.engine import DraftRefinement, EvolutionEngine, sanitize_experience_text
 from orderagent.evolution.repository import EvolutionRepository
 from orderagent.repositories.issue_repository import IssueRepository
 from orderagent.repositories.support_repository import JsonSupportRepository
@@ -123,6 +125,10 @@ def test_tier1_weight_auto_tuning_reorders_same_specificity_solutions(tmp_path):
     drafts = evo.list_proposals(status="draft")
     assert any(p["target_knowledge_id"] == "HP-LOW" for p in drafts)
 
+    evo.reset_weight("HP-LOW", weight=1.2, lock=True)
+    engine.run_evolution()
+    assert evo.weight_map()["HP-LOW"] == 1.2
+
 
 def test_tier2_proposal_review_publish_rollback_and_return_isolation(tmp_path):
     issues = IssueRepository(tmp_path / "chat.sqlite3")
@@ -174,6 +180,11 @@ def test_tier2_proposal_review_publish_rollback_and_return_isolation(tmp_path):
     )
     assert published["status"] == "published"
 
+    engine.run_evolution()
+    refreshed = evo.get_proposal(draft["id"])
+    assert refreshed["answer"] == published["answer"]
+    assert refreshed["status"] == "published"
+
     # 发布后：质量排查立刻命中，且标记为 evolved_experience
     found = repo.find(SupportQuery(category="keyboards", issue="我的键盘背光不亮了"))
     assert found is not None
@@ -205,3 +216,68 @@ def test_tier2_proposal_review_publish_rollback_and_return_isolation(tmp_path):
 
     with pytest.raises(ValueError):
         evo.review_proposal(draft["id"], "rollback")
+
+
+def test_draft_refinement_preserves_defaults_and_falls_back_on_failure(tmp_path):
+    model = Mock()
+    engine = EvolutionEngine(
+        IssueRepository(tmp_path / "chat.sqlite3"),
+        EvolutionRepository(tmp_path / "experience.sqlite3"),
+        model=model,
+    )
+    cluster = {
+        "category_name": "耳机",
+        "label": "左耳没声音",
+        "samples": ["我的耳机左边怎么没声了？"],
+        "issue_count": 2,
+        "resolved_count": 0,
+        "feedback_count": 1,
+        "handoff_count": 1,
+    }
+    template = engine._draft_from_cluster(cluster, use_llm=False)
+    model.with_structured_output.assert_not_called()
+    invoke = model.with_structured_output.return_value.invoke
+    invoke.side_effect = [
+        RuntimeError,
+        DraftRefinement(
+            question="耳机左边没声了怎么办？",
+            answer="检查左右声道平衡，再重新配对耳机。",
+            customer_reply="可以先看看左右声道的音量是不是一样。",
+            aliases=["左耳没声音", "只有右边有声音"],
+        ),
+    ]
+    assert engine._draft_from_cluster(cluster, use_llm=True) == template
+    draft = engine._draft_from_cluster(cluster, use_llm=True)
+    assert draft["aliases"] == [*template["aliases"], "只有右边有声音"]
+    assert draft["missing_information"] == template["missing_information"]
+    assert draft["question"] == "耳机左边没声了怎么办？"
+
+
+def test_concurrent_evolution_creates_one_draft_and_counts_later_feedback(tmp_path):
+    issues = IssueRepository(tmp_path / "chat.sqlite3")
+    evo = EvolutionRepository(tmp_path / "experience.sqlite3")
+    engine = EvolutionEngine(issues, evo)
+    issue = issues.append(
+        "u", None, "statement", {"text": "我的耳机左边听不见了"}, "user_statement", "start"
+    )
+    for index, kid in enumerate(["HP-A", "HP-B", "HP-A"]):
+        issues.append(
+            "u",
+            issue,
+            "advice",
+            {"knowledge_id": kid, "category": "headphones"},
+            "tool_result",
+            f"advice-{index}",
+        )
+        if index == 0:
+            issues.append("u", issue, "feedback", {"text": "还是没声"}, "user_statement", "bad")
+    stats = {r["knowledge_id"]: r for r in engine.analyze_signals()["knowledge_outcomes"]}
+    assert stats["HP-A"]["advice_count"] == stats["HP-A"]["feedback_count"] == 1
+    assert stats["HP-B"]["feedback_count"] == 0
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        runs = list(pool.map(lambda _: engine.run_evolution(min_frequency=1)["run"], range(4)))
+    drafts = evo.list_proposals()
+    assert len(drafts) == 2
+    assert sum(r["proposals_created"] for r in runs) == len(drafts)
+    assert sum(r["proposals_updated"] for r in runs) == 3 * len(drafts)

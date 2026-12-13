@@ -516,8 +516,12 @@ def _run_case(
                 op = store.get_return_operation(case.user_id, order_id) if order_id else None
                 gateway.last_operation = op.model_dump(mode="json") if op else None
                 checks = check_turn(
-                    turn.checks, state, messages, gateway,
-                    issue_repository=issue_store, user_id=case.user_id,
+                    turn.checks,
+                    state,
+                    messages,
+                    gateway,
+                    issue_repository=issue_store,
+                    user_id=case.user_id,
                 )
                 all_checks.extend(checks)
                 record["turns"].append(

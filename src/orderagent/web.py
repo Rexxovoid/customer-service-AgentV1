@@ -80,25 +80,123 @@ def load_catalog(path: Path) -> list[dict] | None:
 
 
 # 本轮agent日志各类诊断事件的白名单字段；只记录摘要，不含原文或参数。
+RAG_DIAGNOSTIC_FIELDS = (
+    "stage",
+    "error_code",
+    "error_type",
+    "failure_reasons",
+    "seconds",
+    "debug_status",
+    "debug_record",
+    "chunk_id",
+    "document",
+    "candidate_count",
+    "completed",
+    "raw_candidate_count",
+    "nonempty_candidate_count",
+    "filtered_candidate_count",
+    "handling",
+    "applicable",
+    "excerpt_valid",
+)
 MEMORY_DIAGNOSTIC_FIELDS = (
-    "operation", "status", "seconds", "proposed_event_type",
-    "validated_event_type", "saved_event_type", "classification_status",
-    "validation_code", "request_id", "policy_version", "suggested_event_type",
-    "classification_origin", "source_failure_reasons", "source_range_aligned",
+    "operation",
+    "status",
+    "seconds",
+    "proposed_event_type",
+    "validated_event_type",
+    "saved_event_type",
+    "classification_status",
+    "validation_code",
+    "request_id",
+    "policy_version",
+    "suggested_event_type",
+    "classification_origin",
+    "source_failure_reasons",
+    "source_range_aligned",
 )
 MODEL_OUTPUT_FIELDS = ("stage", "error_code", "finish_reason", "usage")
 ORDER_SOURCE_FIELDS = ("stage", "source", "error_code", "ownership_verified")
 TOOL_EXECUTION_FIELDS = (
-    "stage", "policy_version", "scope_id", "batch_id", "tool_names",
-    "allowed", "errors", "next_tools", "dependency_stage",
-    "history_status", "memory_status", "memory_saved", "tool", "call_id",
-    "executed", "outcome", "error_code", "error_type", "seconds", "policy_seconds",
+    "stage",
+    "policy_version",
+    "scope_id",
+    "batch_id",
+    "tool_names",
+    "allowed",
+    "errors",
+    "next_tools",
+    "dependency_stage",
+    "history_status",
+    "memory_status",
+    "memory_saved",
+    "tool",
+    "call_id",
+    "executed",
+    "outcome",
+    "error_code",
+    "error_type",
+    "seconds",
+    "policy_seconds",
 )
 
 
 def event_fields(events, name: str, keys) -> list[dict]:
     """按事件名筛选官方自定义事件，仅保留白名单字段，缺失字段记为None。"""
     return [{k: e["data"].get(k) for k in keys} for e in events if e["name"] == name]
+
+
+def summarize_steps(traced_runs) -> list[dict]:
+    """提取执行耗时、异常类型和工具结果码，避免记录原始输入和堆栈。"""
+    steps = []
+    for run in flatten_runs(traced_runs):
+        item = {k: run[k] for k in ("id", "parent_id", "name", "type", "seconds")}
+        # 官方trace错误可能带正文/堆栈，只提取异常类名。
+        error = re.search(r"\b(\w+(?:Error|Exception))\b", run["error"] or "")
+        item["error_type"] = error.group(1) if error else None
+        output = (run["outputs"] or {}).get("output")
+        artifact = getattr(output, "artifact", None)
+        if artifact is None and isinstance(getattr(output, "update", None), dict):
+            artifacts = [getattr(m, "artifact", None) for m in output.update.get("messages", [])]
+            artifact = next((a for a in artifacts if isinstance(a, dict)), None)
+        if isinstance(artifact, dict):
+            data = artifact.get("data") or {}
+            item.update(
+                ok=artifact.get("ok"),
+                code=(artifact.get("error") or {}).get("code") or data.get("code"),
+                action=data.get("action"),
+            )
+            if data.get("id") and data.get("data_origin"):
+                item["knowledge"] = {
+                    "id": data["id"],
+                    "data_origin": data["data_origin"],
+                }
+        steps.append(item)
+    return steps
+
+
+def summarize_rag(events) -> list[dict]:
+    """仅保留本地日志允许的检索字段和前五条来源摘要。"""
+    rag = []
+    for event in events:
+        if event["name"] != "rag_diagnostic":
+            continue
+        data = event["data"]
+        summary = {"elapsed_seconds": event["elapsed_seconds"]}
+        summary.update({k: data[k] for k in RAG_DIAGNOSTIC_FIELDS if k in data})
+        if isinstance(data.get("selection"), dict):
+            summary["selection"] = {
+                k: data["selection"][k]
+                for k in ("chunk_id", "handling", "applicable", "decision")
+                if k in data["selection"]
+            }
+        if isinstance(data.get("candidates"), list):
+            summary["sources"] = [
+                {k: candidate[k] for k in ("id", "document", "similarity") if k in candidate}
+                for candidate in data["candidates"][:5]
+            ]
+        rag.append(summary)
+    return rag
 
 
 def is_cross_site(request: Request) -> bool:
@@ -855,88 +953,14 @@ def create_web_app(
             ) from None
         finally:
             try:
-                steps = []
-                for run in flatten_runs(collector.traced_runs):
-                    item = {k: run[k] for k in ("id", "parent_id", "name", "type", "seconds")}
-                    # 官方trace错误可能带正文/堆栈，只提取异常类名。
-                    error = re.search(r"\b(\w+(?:Error|Exception))\b", run["error"] or "")
-                    item["error_type"] = error.group(1) if error else None
-                    output = (run["outputs"] or {}).get("output")
-                    artifact = getattr(output, "artifact", None)
-                    if artifact is None and isinstance(getattr(output, "update", None), dict):
-                        artifacts = [
-                            getattr(m, "artifact", None) for m in output.update.get("messages", [])
-                        ]
-                        artifact = next((a for a in artifacts if isinstance(a, dict)), None)
-                    if isinstance(artifact, dict):
-                        data = artifact.get("data") or {}
-                        item.update(
-                            ok=artifact.get("ok"),
-                            code=(artifact.get("error") or {}).get("code") or data.get("code"),
-                            action=data.get("action"),
-                        )
-                        if data.get("id") and data.get("data_origin"):
-                            item["knowledge"] = {
-                                "id": data["id"],
-                                "data_origin": data["data_origin"],
-                            }
-                    steps.append(item)
-                rag = []
-                for event in collector.events:
-                    if event["name"] != "rag_diagnostic":
-                        continue
-                    data = event["data"]
-                    rag.append(
-                        {
-                            "elapsed_seconds": event["elapsed_seconds"],
-                            **{
-                                k: data[k]
-                                for k in (
-                                    "stage",
-                                    "error_code",
-                                    "error_type",
-                                    "failure_reasons",
-                                    "seconds",
-                                    "debug_status",
-                                    "debug_record",
-                                    "chunk_id",
-                                    "document",
-                                    "candidate_count",
-                                    "completed",
-                                    "raw_candidate_count",
-                                    "nonempty_candidate_count",
-                                    "filtered_candidate_count",
-                                    "handling",
-                                    "applicable",
-                                    "excerpt_valid",
-                                )
-                                if k in data
-                            },
-                        }
-                    )
-                    if isinstance(data.get("selection"), dict):
-                        rag[-1]["selection"] = {
-                            k: data["selection"][k]
-                            for k in ("chunk_id", "handling", "applicable", "decision")
-                            if k in data["selection"]
-                        }
-                    if isinstance(data.get("candidates"), list):
-                        rag[-1]["sources"] = [
-                            {
-                                k: candidate[k]
-                                for k in ("id", "document", "similarity")
-                                if k in candidate
-                            }
-                            for candidate in data["candidates"][:5]
-                        ]
                 write_record(
                     "agent",
                     {
                         "request_id": request.state.request_id,
                         "created_at": datetime.now(timezone.utc).isoformat(),
                         "session_id": session.log_id,
-                        "steps": steps,
-                        "rag_diagnostics": rag,
+                        "steps": summarize_steps(collector.traced_runs),
+                        "rag_diagnostics": summarize_rag(collector.events),
                         "memory_diagnostics": event_fields(
                             collector.events, "memory_diagnostic", MEMORY_DIAGNOSTIC_FIELDS
                         ),
@@ -992,12 +1016,13 @@ def create_web_app(
         limit: int = Query(20, ge=1, le=100),
         session: BrowserSession = Depends(current_session),
     ):
-        rows = chats.list(session.user_id, offset, limit)
+        rows = chats.list(session.user_id, offset, limit + 1)
         return {
             "items": [
-                {k: r[k] for k in ("id", "title", "channel", "status", "updated_at")} for r in rows
+                {k: r[k] for k in ("id", "title", "channel", "status", "updated_at")}
+                for r in rows[:limit]
             ],
-            "has_more": len(rows) == limit,
+            "has_more": len(rows) > limit,
         }
 
     @app.get("/api/conversations/{key}")
@@ -1036,9 +1061,7 @@ def create_web_app(
         return evolution_engine.overview()
 
     @app.post("/api/admin/evolution/run")
-    def admin_evolution_run(
-        body: EvolutionRunRequest, _: BrowserSession = Depends(current_admin)
-    ):
+    def admin_evolution_run(body: EvolutionRunRequest, _: BrowserSession = Depends(current_admin)):
         acquire_or_conflict(evolution_lock, "经验演化分析正在运行中，请稍候。")
         try:
             llm_used = False

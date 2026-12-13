@@ -40,14 +40,26 @@ def test_memory_survives_new_thread_without_copying_old_messages(
         "orderagent.agents.agent_factory.create_deepseek_model", lambda settings: model
     )
     case = Case(
-        id="E91", category="memory", user_id="DEMO-U-004",
-        mode="controlled_agent", fixture="basic_headphone_rule", reference="test",
+        id="E91",
+        category="memory",
+        user_id="DEMO-U-004",
+        mode="controlled_agent",
+        fixture="basic_headphone_rule",
+        reference="test",
         turns=[
-            {"user": statement, "expect": [], "forbid": [],
-             "checks": [{"kind": "tool_error", "key": '"saved"', "value": True}]},
-            {"user": "Read my previous issue.", "new_session": new_session,
-             "expect": [], "forbid": [],
-             "checks": [{"kind": "tool", "key": "recall_issue_memory", "value": True}]},
+            {
+                "user": statement,
+                "expect": [],
+                "forbid": [],
+                "checks": [{"kind": "tool_error", "key": '"saved"', "value": True}],
+            },
+            {
+                "user": "Read my previous issue.",
+                "new_session": new_session,
+                "expect": [],
+                "forbid": [],
+                "checks": [{"kind": "tool", "key": "recall_issue_memory", "value": True}],
+            },
         ],
     )
     result = _run_case(case, Settings(), tmp_path)
@@ -93,8 +105,10 @@ def test_issue_checks_read_current_message_database_events_not_tool_calls(tmp_pa
     issue = repo.append("U", "", "statement", {"text": "fault"}, "user_action", "initial")
     repo.append("U", issue, "resolved", {}, "user_action", "resolved", message="M")
     state = {"messages": [HumanMessage(content="已经恢复正常", id="M"), AIMessage(content="好的")]}
-    checks = [Check(kind="issue_event", key="resolved", value=True),
-              Check(kind="issue_status", value="user_confirmed_resolved")]
+    checks = [
+        Check(kind="issue_event", key="resolved", value=True),
+        Check(kind="issue_status", value="user_confirmed_resolved"),
+    ]
     result = check_turn(checks, state, [], EvaluationReturns(), issue_repository=repo, user_id="U")
     assert all(c["passed"] for c in result)
     assert not check_turn(

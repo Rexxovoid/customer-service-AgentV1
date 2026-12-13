@@ -118,6 +118,7 @@ class EvolutionRepository:
         """更新已有知识条目的效果统计；若管理员锁定了权重，则只更新计数不覆盖权重。"""
         now = time.time()
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
                 "SELECT weight, manual_override FROM knowledge_stats WHERE knowledge_id=?",
                 (knowledge_id,),
@@ -196,12 +197,14 @@ class EvolutionRepository:
 
     def get_proposal(self, proposal_id: str) -> dict:
         with self.connect() as db:
-            row = db.execute(
-                "SELECT * FROM experience_proposals WHERE id=?", (proposal_id,)
-            ).fetchone()
-            if row is None:
-                raise LookupError("经验草案不存在")
-            return self._decode_proposal(row)
+            return self._read_proposal(db, proposal_id)
+
+    def _read_proposal(self, db, proposal_id: str) -> dict:
+        """在调用方的事务内读取当前草案，包含本次尚未提交的修改。"""
+        row = db.execute("SELECT * FROM experience_proposals WHERE id=?", (proposal_id,)).fetchone()
+        if row is None:
+            raise LookupError("经验草案不存在")
+        return self._decode_proposal(row)
 
     def upsert_proposal(
         self,
@@ -224,6 +227,7 @@ class EvolutionRepository:
         """按指纹幂等写入或刷新草案；已发布条目只刷新统计指标，不覆盖人工审定正文。"""
         now = time.time()
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
                 "SELECT * FROM experience_proposals WHERE fingerprint=?", (fingerprint,)
             ).fetchone()
@@ -259,10 +263,7 @@ class EvolutionRepository:
                         now,
                     ),
                 )
-                row = db.execute(
-                    "SELECT * FROM experience_proposals WHERE id=?", (proposal_id,)
-                ).fetchone()
-                return "created", self._decode_proposal(row)
+                return "created", self._read_proposal(db, proposal_id)
 
             if existing["status"] == "published":
                 # 已发布条目保持人工审定内容，只刷新最新脱敏统计和样本计数。
@@ -308,10 +309,7 @@ class EvolutionRepository:
                     "WHERE id=?",
                     (sample_count, json.dumps(metrics, ensure_ascii=False), now, existing["id"]),
                 )
-            row = db.execute(
-                "SELECT * FROM experience_proposals WHERE id=?", (existing["id"],)
-            ).fetchone()
-            return "updated", self._decode_proposal(row)
+            return "updated", self._read_proposal(db, existing["id"])
 
     def review_proposal(
         self,
@@ -326,12 +324,8 @@ class EvolutionRepository:
             raise ValueError("不支持的审核操作")
         now = time.time()
         with self.connect() as db:
-            row = db.execute(
-                "SELECT * FROM experience_proposals WHERE id=?", (proposal_id,)
-            ).fetchone()
-            if row is None:
-                raise LookupError("经验草案不存在")
-            item = self._decode_proposal(row)
+            db.execute("BEGIN IMMEDIATE")
+            item = self._read_proposal(db, proposal_id)
             if edits:
                 for text_field in ("question", "answer", "customer_reply", "applicability"):
                     if text_field in edits and edits[text_field] is not None:
@@ -397,10 +391,7 @@ class EvolutionRepository:
                     proposal_id,
                 ),
             )
-            updated = db.execute(
-                "SELECT * FROM experience_proposals WHERE id=?", (proposal_id,)
-            ).fetchone()
-            return self._decode_proposal(updated)
+            return self._read_proposal(db, proposal_id)
 
     @staticmethod
     def _to_support_knowledge(item: dict) -> SupportKnowledge:

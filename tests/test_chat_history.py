@@ -141,3 +141,16 @@ def test_store_busy_recovery_pagination_and_atomic_close(tmp_path, monkeypatch):
     with pytest.raises(LookupError):
         restored.messages("OTHER", key)
     assert len(restored.list("U", limit=1)) == 1
+
+
+def test_conversation_page_only_advertises_existing_next_row(web):
+    client, *_ = web
+    url = "/api/conversations?limit=1"
+    assert client.get(url).json()["has_more"] is False
+    assert client.post("/api/reset").status_code == 200
+    first = client.get(url).json()
+    last = client.get(url + "&offset=1").json()
+    assert len(first["items"]) == len(last["items"]) == 1
+    assert first["items"] != last["items"]
+    assert first["has_more"] is True
+    assert last["has_more"] is False

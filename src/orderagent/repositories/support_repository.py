@@ -1,8 +1,7 @@
-import json
 import re
 from pathlib import Path
 
-from orderagent.repositories.order_repository import DataLoadError
+from orderagent.repositories.json_records import load_records
 from orderagent.schemas.support_schema import SupportKnowledge, SupportQuery
 
 
@@ -16,18 +15,14 @@ class JsonSupportRepository:
 
     def __init__(self, paths: list[Path], *, evolution_repository=None):
         """读取指定知识文件，校验记录结构及跨文件ID唯一性；可选挂载经验演化库。"""
-        self._records: list[SupportKnowledge] = []
         self._evolution = evolution_repository
-        try:
-            for path in paths:
-                rows = json.loads(path.read_text(encoding="utf-8-sig"))
-                if not isinstance(rows, list):
-                    raise ValueError()
-                self._records.extend(SupportKnowledge.model_validate(row) for row in rows)
-            if len({row.id for row in self._records}) != len(self._records):
-                raise ValueError()
-        except (OSError, ValueError):
-            raise DataLoadError("故障知识无法加载，请检查文件、字段和重复ID。") from None
+        records = load_records(
+            paths,
+            SupportKnowledge,
+            key=lambda row: row.id,
+            error="故障知识无法加载，请检查文件、字段和重复ID。",
+        )
+        self._records = list(records.values())
 
     def find(self, query: SupportQuery) -> SupportKnowledge | None:
         """优先匹配上下文条件更具体的知识，同具体度按经验权重排序，无适用记录返回None。"""

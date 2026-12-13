@@ -58,9 +58,7 @@ def create_order_agent(
                 raise ValueError("缺少RAGFLOW_API_KEY")
             support_repository = RagflowKnowledge(settings, agent_model)
         else:
-            evo = evolution_repository or EvolutionRepository(
-                settings.resolved_evolution_db_path()
-            )
+            evo = evolution_repository or EvolutionRepository(settings.resolved_evolution_db_path())
             support_repository = JsonSupportRepository(
                 [settings.support_path], evolution_repository=evo
             )

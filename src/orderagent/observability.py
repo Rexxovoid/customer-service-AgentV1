@@ -11,7 +11,7 @@ from functools import lru_cache
 from threading import Lock, Thread
 from uuid import uuid4
 
-from orderagent.diagnostics import redact_json_text
+from orderagent.diagnostics import RETRIEVAL_METRIC_FIELDS, redact_json_text
 from orderagent.settings import Settings
 
 # 仅项目生成的关联字段；自动回调附带的配置和身份不属于白名单。
@@ -60,13 +60,7 @@ META = {
     "turn_count",
     "case_trace_ids",
     "original_stage_seconds",
-    "completed",
-    "raw_candidate_count",
-    "nonempty_candidate_count",
-    "filtered_candidate_count",
-    "candidate_limit",
-    "top_k",
-    "similarity_threshold",
+    *RETRIEVAL_METRIC_FIELDS,
     "summary_generated_after_execution",
 }
 _content_scope = ContextVar("approved_evaluation_content", default=False)

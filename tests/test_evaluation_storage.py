@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from orderagent.evaluation.report import compare_reviews, summarize, write_report
+from orderagent.evaluation.report import compact_record, compare_reviews, summarize, write_report
 
 
 def sample(run_id="sample", status="pass"):
@@ -472,3 +472,24 @@ def test_v3_indexes_compare_identically_to_legacy(tmp_path):
     assert summary["overall"] == summarize([raw])
     (tmp_path / "results.jsonl").write_text(json.dumps(raw), encoding="utf-8")
     assert compare_reviews(tmp_path) == comparison
+
+
+def test_retrieval_index_excludes_detail_only_fields():
+    from orderagent.observability import META
+
+    metrics = {
+        "completed": False,
+        "raw_candidate_count": 3,
+        "nonempty_candidate_count": 2,
+        "filtered_candidate_count": 1,
+        "candidate_limit": 10,
+        "top_k": 5,
+        "similarity_threshold": 0.3,
+    }
+    row = sample()
+    row["diagnostics"] = [
+        {"stage": "retrieval_metrics", **metrics, "vector_similarity_weight": 0.5, "text": "私密"}
+    ]
+    assert compact_record(row)["diagnostics"] == [{"stage": "retrieval_metrics", **metrics}]
+    assert metrics.keys() <= META
+    assert {"vector_similarity_weight", "text"}.isdisjoint(META)

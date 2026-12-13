@@ -138,6 +138,9 @@ class EvolutionEngine:
 
     def analyze_signals(self) -> dict:
         """扫描全量脱敏问题事件，返回总体演化度、高频问题聚类和已有方案效果。"""
+        return self._analyze_signals(self._load_static_knowledge_index())
+
+    def _analyze_signals(self, static_index: dict[str, dict]) -> dict:
         with self.issues.connect() as db:
             issue_rows = [
                 dict(r)
@@ -159,7 +162,6 @@ class EvolutionEngine:
                 payload = {}
             events_by_issue[row["issue_id"]].append({"kind": row["kind"], "payload": payload})
 
-        static_index = self._load_static_knowledge_index()
         knowledge_acc: dict[str, dict] = {}
         cluster_acc: dict[str, dict] = {}
         resolved_issues = 0
@@ -168,10 +170,11 @@ class EvolutionEngine:
 
         for issue in issue_rows:
             evs = events_by_issue.get(issue["id"], [])
-            kinds = {e["kind"] for e in evs}
-            is_resolved = "resolved" in kinds or issue["status"] == "resolved"
-            is_handoff = "handoff" in kinds
-            is_reopen = "reopen" in kinds
+            # 同一问题的每条建议只需对照各类事件的最后位置，避免反复扫描后缀。
+            last_event = {event["kind"]: i for i, event in enumerate(evs)}
+            is_resolved = "resolved" in last_event or issue["status"] == "resolved"
+            is_handoff = "handoff" in last_event
+            is_reopen = "reopen" in last_event
             issue_feedbacks = sum(1 for e in evs if e["kind"] == "feedback")
             feedback_total += issue_feedbacks
             if is_resolved:
@@ -204,8 +207,6 @@ class EvolutionEngine:
                 if not kid or kid in seen_kids:
                     continue
                 seen_kids.add(kid)
-                after = evs[idx + 1 :]
-                after_kinds = {a["kind"] for a in after}
                 meta = static_index.get(kid, {})
                 item_cat = (
                     ev["payload"].get("category")
@@ -231,13 +232,13 @@ class EvolutionEngine:
                     },
                 )
                 stat["advice_count"] += 1
-                if "resolved" in after_kinds or (is_resolved and not after):
+                if last_event.get("resolved", -1) > idx or (is_resolved and idx == len(evs) - 1):
                     stat["resolved_count"] += 1
-                if "feedback" in after_kinds:
+                if last_event.get("feedback", -1) > idx:
                     stat["feedback_count"] += 1
-                if "reopen" in after_kinds:
+                if last_event.get("reopen", -1) > idx:
                     stat["reopen_count"] += 1
-                if "handoff" in after_kinds:
+                if last_event.get("handoff", -1) > idx:
                     stat["handoff_count"] += 1
 
             # 跨用户症状聚类（仅品类明确的问题）
@@ -272,8 +273,7 @@ class EvolutionEngine:
                     cluster["reopen_count"] += 1
                 if is_handoff:
                     cluster["handoff_count"] += 1
-                for kid in seen_kids:
-                    cluster["knowledge_ids"].add(kid)
+                cluster["knowledge_ids"].update(seen_kids)
                 sample = sanitize_experience_text(primary_text, max_len=80)
                 if sample and sample not in cluster["samples"] and len(cluster["samples"]) < 4:
                     cluster["samples"].append(sample)
@@ -354,8 +354,20 @@ class EvolutionEngine:
             f"3. 尝试重置设备或重新安装/更新官方驱动；\n"
             f"如果换设备后还是同样问题，告诉我您的具体型号和刚才测试的结果，我帮您进一步判断或转接人工客服。"
         )
+        draft = {
+            "question": question,
+            "answer": answer,
+            "customer_reply": reply,
+            "applicability": (
+                f"通用低风险排查（来自 {cluster['issue_count']} 起脱敏案例，需管理员审核确认）"
+            ),
+            "aliases": aliases,
+            "required_context": [],
+            "missing_information": missing,
+        }
         if use_llm and self.model is not None:
-            refined = self._refine_with_llm(
+            self._refine_draft(
+                draft,
                 kind="new_solution",
                 category_name=cat_name,
                 topic=label,
@@ -367,24 +379,7 @@ class EvolutionEngine:
                     "handoff_count": cluster["handoff_count"],
                 },
             )
-            if refined is not None:
-                question = refined.question
-                answer = refined.answer
-                reply = refined.customer_reply
-                aliases = list(dict.fromkeys([*aliases, *refined.aliases]))[:8]
-                if refined.missing_information:
-                    missing = refined.missing_information
-        return {
-            "question": question,
-            "answer": answer,
-            "customer_reply": reply,
-            "applicability": (
-                f"通用低风险排查（来自 {cluster['issue_count']} 起脱敏案例，需管理员审核确认）"
-            ),
-            "aliases": aliases,
-            "required_context": [],
-            "missing_information": missing,
-        }
+        return draft
 
     def _draft_from_underperforming(
         self, stat: dict, static_meta: dict | None, *, use_llm: bool
@@ -412,8 +407,19 @@ class EvolutionEngine:
             f"3. 如果常规重启/重配对已经试过仍未恢复，很可能是固件或硬件异常，"
             f"可以直接告诉我测试结果，我为您安排进一步处理。"
         )
+        draft = {
+            "question": base_q,
+            "answer": answer,
+            "customer_reply": reply,
+            "applicability": (static_meta or {}).get("applicability")
+            or f"通用低风险排查（优化自 {stat['knowledge_id']}，需管理员审核）",
+            "aliases": aliases,
+            "required_context": (static_meta or {}).get("required_context") or [],
+            "missing_information": missing,
+        }
         if use_llm and self.model is not None:
-            refined = self._refine_with_llm(
+            self._refine_draft(
+                draft,
                 kind="optimize_existing",
                 category_name=cat_name,
                 topic=base_q,
@@ -427,28 +433,19 @@ class EvolutionEngine:
                     "handoff_count": stat["handoff_count"],
                 },
             )
-            if refined is not None:
-                base_q = refined.question
-                answer = refined.answer
-                reply = refined.customer_reply
-                aliases = list(dict.fromkeys([*aliases, *refined.aliases]))[:8]
-                if refined.missing_information:
-                    missing = refined.missing_information
-        return {
-            "question": base_q,
-            "answer": answer,
-            "customer_reply": reply,
-            "applicability": (static_meta or {}).get("applicability")
-            or f"通用低风险排查（优化自 {stat['knowledge_id']}，需管理员审核）",
-            "aliases": aliases,
-            "required_context": (static_meta or {}).get("required_context") or [],
-            "missing_information": missing,
-        }
+        return draft
 
-    def _refine_with_llm(
-        self, *, kind: str, category_name: str, topic: str, samples: list[str], stats: dict
-    ) -> DraftRefinement | None:
-        """调用现有模型对脱敏摘要生成结构化排查草案；仅用于离线提炼，不接触真实隐私。"""
+    def _refine_draft(
+        self,
+        draft: dict,
+        *,
+        kind: str,
+        category_name: str,
+        topic: str,
+        samples: list[str],
+        stats: dict,
+    ) -> None:
+        """用脱敏摘要润色草案，失败保留原模板，空缺失项沿用模板提示。"""
         prompt = (
             "你是数码售后知识工程师。请仅基于以下脱敏统计与症状摘要，生成一条保守、低风险、可核查的排查经验草案。"
             "禁止编造具体型号参数、禁止承诺退货退款资格或绕过售后政策。\n"
@@ -458,17 +455,26 @@ class EvolutionEngine:
         )
         try:
             structured = self.model.with_structured_output(DraftRefinement)
-            return structured.invoke(prompt)
+            refined = structured.invoke(prompt)
         except Exception:
-            return None
+            return
+        if refined is None:
+            return
+        draft.update(
+            question=refined.question,
+            answer=refined.answer,
+            customer_reply=refined.customer_reply,
+            aliases=list(dict.fromkeys([*draft["aliases"], *refined.aliases]))[:8],
+            missing_information=refined.missing_information or draft["missing_information"],
+        )
 
     def run_evolution(
         self, *, min_frequency: int = 2, use_llm: bool = False, trigger: str = "manual"
     ) -> dict:
         """执行一次完整演化：Tier1自动更新已有方案权重，Tier2生成/更新待审经验草案。"""
         min_frequency = max(1, int(min_frequency))
-        signals = self.analyze_signals()
         static_index = self._load_static_knowledge_index()
+        signals = self._analyze_signals(static_index)
 
         weights_updated = 0
         for outcome in signals["knowledge_outcomes"]:
@@ -497,13 +503,7 @@ class EvolutionEngine:
                 kind="new_solution",
                 category=cluster["category"],
                 target_knowledge_id=None,
-                question=draft["question"],
-                answer=draft["answer"],
-                customer_reply=draft["customer_reply"],
-                applicability=draft["applicability"],
-                aliases=draft["aliases"],
-                required_context=draft["required_context"],
-                missing_information=draft["missing_information"],
+                **draft,
                 evidence_summary=cluster["samples"],
                 sample_count=cluster["issue_count"],
                 metrics={
@@ -538,13 +538,7 @@ class EvolutionEngine:
                 kind="optimize_existing",
                 category=category,
                 target_knowledge_id=outcome["knowledge_id"],
-                question=draft["question"],
-                answer=draft["answer"],
-                customer_reply=draft["customer_reply"],
-                applicability=draft["applicability"],
-                aliases=draft["aliases"],
-                required_context=draft["required_context"],
-                missing_information=draft["missing_information"],
+                **draft,
                 evidence_summary=[
                     f"目标知识 {outcome['knowledge_id']} 给出 {outcome['advice_count']} 次，"
                     f"解决 {outcome['resolved_count']} 次，"

@@ -263,13 +263,20 @@ def test_model_schemas_hide_identity_and_mock_controls(repository):
 @pytest.mark.parametrize(
     "source,expected",
     [
-        ("current", None), ("history_list", None), ("history_detail", None),
-        ("remembered_order", None), ("query_result", None),
-        ("missing", "ORDER_SOURCE_REQUIRED"), ("foreign_history", "ORDER_SOURCE_REQUIRED"),
-        ("stale", "ORDER_SOURCE_REQUIRED"), ("unavailable", "ORDER_SOURCE_UNAVAILABLE"),
+        ("current", None),
+        ("history_list", None),
+        ("history_detail", None),
+        ("remembered_order", None),
+        ("query_result", None),
+        ("missing", "ORDER_SOURCE_REQUIRED"),
+        ("foreign_history", "ORDER_SOURCE_REQUIRED"),
+        ("stale", "ORDER_SOURCE_REQUIRED"),
+        ("unavailable", "ORDER_SOURCE_UNAVAILABLE"),
         ("ambiguous", "ORDER_SOURCE_AMBIGUOUS"),
-        ("unowned_current", "ORDER_NOT_FOUND"), ("unowned_history", "ORDER_NOT_FOUND"),
-        ("partial_number", "ORDER_SOURCE_REQUIRED"), ("no_context", "CONTEXT_REQUIRED"),
+        ("unowned_current", "ORDER_NOT_FOUND"),
+        ("unowned_history", "ORDER_NOT_FOUND"),
+        ("partial_number", "ORDER_SOURCE_REQUIRED"),
+        ("no_context", "CONTEXT_REQUIRED"),
     ],
 )
 def test_quality_order_provenance_is_revalidated_without_old_user_messages(
@@ -288,19 +295,34 @@ def test_quality_order_provenance_is_revalidated_without_old_user_messages(
     original = f"订单{order_id}的耳机左耳没声音"
     responses = []
     if source in {
-        "history_list", "history_detail", "foreign_history", "stale", "unavailable",
-        "ambiguous", "unowned_history",
+        "history_list",
+        "history_detail",
+        "foreign_history",
+        "stale",
+        "unavailable",
+        "ambiguous",
+        "unowned_history",
     }:
         issue = memory.append(
-            "OTHER" if source == "foreign_history" else "DEMO-U-004", "", "statement",
-            {"text": original, "quote": original}, "user_statement", "old-event",
-            "old-conversation", "old-message",
+            "OTHER" if source == "foreign_history" else "DEMO-U-004",
+            "",
+            "statement",
+            {"text": original, "quote": original},
+            "user_statement",
+            "old-event",
+            "old-conversation",
+            "old-message",
         )
         if source == "ambiguous":
             memory.append(
-                "DEMO-U-004", "", "statement",
+                "DEMO-U-004",
+                "",
+                "statement",
                 {"text": "订单DEMO-HP-O-0008右耳无声", "quote": "订单DEMO-HP-O-0008右耳无声"},
-                "user_statement", "another-event", "another-conversation", "another-message",
+                "user_statement",
+                "another-event",
+                "another-conversation",
+                "another-message",
             )
         args = {} if source in {"history_list", "ambiguous"} else {"issue_id": issue}
         responses.append(tool_call("recall_issue_memory", args, "read-history"))
@@ -328,29 +350,39 @@ def test_quality_order_provenance_is_revalidated_without_old_user_messages(
         responses.append(tool_call("recall_issue_memory", {}, "read-orders"))
     elif source == "query_result":
         responses.append(tool_call("query_order", {"order_id": order_id}, "query-order"))
-    responses.extend([
-        quality_call(order_id=order_id, environment="播放设备支持声道平衡"),
-        AIMessage(content="请核对订单信息。"),
-    ])
+    responses.extend(
+        [
+            quality_call(order_id=order_id, environment="播放设备支持声道平衡"),
+            AIMessage(content="请核对订单信息。"),
+        ]
+    )
     model = ScriptedChatModel(responses=responses)
     graph = create_order_agent(
-        settings, model=model, issue_repository=memory,
+        settings,
+        model=model,
+        issue_repository=memory,
         support_repository=FixtureKnowledge("basic_headphone_rule"),
     )
     collector = Collector()
-    text = original if source in {"current", "unowned_current", "no_context"} else (
-        "订单DEMO-HP-O-00040耳机没声音" if source == "partial_number"
-        else "之前那个耳机问题还是没声音，订单已经核验过了。"
+    text = (
+        original
+        if source in {"current", "unowned_current", "no_context"}
+        else (
+            "订单DEMO-HP-O-00040耳机没声音"
+            if source == "partial_number"
+            else "之前那个耳机问题还是没声音，订单已经核验过了。"
+        )
     )
     state = graph.invoke(
         {"messages": [{"role": "user", "content": text}]},
         {"configurable": {"thread_id": "new-thread"}, "callbacks": [collector]},
-        context=None if source == "no_context" else ToolContext(
-            user_id="DEMO-U-004", conversation_id="new-conversation"
-        ),
+        context=None
+        if source == "no_context"
+        else ToolContext(user_id="DEMO-U-004", conversation_id="new-conversation"),
     )
     result = next(
-        m.artifact for m in state["messages"]
+        m.artifact
+        for m in state["messages"]
         if isinstance(m, ToolMessage) and m.name == "query_quality_support"
     )
     assert result["ok"] is (expected is None)

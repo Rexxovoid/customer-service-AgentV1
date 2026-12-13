@@ -45,23 +45,27 @@ def check_turn(checks, state, messages, gateway, *, issue_repository=None, user_
                 try:
                     with issue_repository.connect() as db:
                         if check.kind == "issue_event":
-                            actual = db.execute(
-                                "SELECT 1 FROM issue_events "
-                                "WHERE user_id=? AND message_id=? AND kind=? LIMIT 1",
-                                (user_id, current.id, check.key),
-                            ).fetchone() is not None
+                            actual = (
+                                db.execute(
+                                    "SELECT 1 FROM issue_events "
+                                    "WHERE user_id=? AND message_id=? AND kind=? LIMIT 1",
+                                    (user_id, current.id, check.key),
+                                ).fetchone()
+                                is not None
+                            )
                         else:
                             rows = db.execute(
                                 "SELECT DISTINCT i.id,i.status FROM issues i JOIN issue_events e "
                                 "ON i.id=e.issue_id AND i.user_id=e.user_id "
-                                "WHERE e.user_id=? AND e.message_id=?", (user_id, current.id),
+                                "WHERE e.user_id=? AND e.message_id=?",
+                                (user_id, current.id),
                             ).fetchall()
                             actual = rows[0]["status"] if len(rows) == 1 else None
                 except sqlite3.Error:
                     available = False
-        results.append({
-            **check.model_dump(), "actual": actual, "passed": available and actual == check.value
-        })
+        results.append(
+            {**check.model_dump(), "actual": actual, "passed": available and actual == check.value}
+        )
     return results
 
 

@@ -1,17 +1,10 @@
-import json
 from pathlib import Path
 from typing import Protocol
 
-from pydantic import ValidationError
-
+from orderagent.repositories.json_records import DataLoadError as DataLoadError
+from orderagent.repositories.json_records import load_records
 from orderagent.schemas.order_schema import StoredOrder
 from orderagent.schemas.return_schema import RETURN_COMPLETED_STATUSES
-
-
-class DataLoadError(ValueError):
-    """数据文件无法读取或结构不合法时使用的可展示异常。"""
-
-    pass
 
 
 class OrderRepository(Protocol):
@@ -28,16 +21,12 @@ class JsonOrderRepository:
     def __init__(self, path: Path, after_sales=None):
         """加载并校验全部订单，建立索引并拒绝重复订单号。"""
         self.after_sales = after_sales
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8-sig"))
-            if not isinstance(raw, list):
-                raise ValueError()
-            records = [StoredOrder.model_validate(row) for row in raw]
-            self._orders = {row.id: row for row in records}
-            if len(self._orders) != len(records):
-                raise ValueError()
-        except (OSError, ValueError, ValidationError):
-            raise DataLoadError("订单数据无法加载，请检查文件格式、必需字段与重复ID。") from None
+        self._orders = load_records(
+            [path],
+            StoredOrder,
+            key=lambda row: row.id,
+            error="订单数据无法加载，请检查文件格式、必需字段与重复ID。",
+        )
 
     def find_owned(self, order_id: str, user_id: str) -> StoredOrder | None:
         """按订单号精确取值并校验归属，返回深拷贝以保护仓储内部记录。"""

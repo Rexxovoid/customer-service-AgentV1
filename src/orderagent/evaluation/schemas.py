@@ -10,8 +10,15 @@ class Check(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     kind: Literal[
-        "state", "tool", "tool_arg", "creates", "operation", "tool_error", "answer_contains",
-        "issue_event", "issue_status",
+        "state",
+        "tool",
+        "tool_arg",
+        "creates",
+        "operation",
+        "tool_error",
+        "answer_contains",
+        "issue_event",
+        "issue_status",
     ]
     key: str = ""
     value: str | int | bool | None = None

@@ -1,3 +1,4 @@
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Event, Lock
@@ -259,3 +260,18 @@ def test_rule_query_uses_reported_symptom_without_simulated_evidence(graph_build
     assert "用户报告：耳机左耳没有声音" in rules.queries[0].issue
     assert "已核验" not in rules.queries[0].issue
     assert "程序资格校验结果" not in rules.queries[0].issue
+
+
+def test_after_sales_connection_closes_on_commit_and_rollback(tmp_path):
+    store = AfterSalesRepository(tmp_path / "state.sqlite3")
+    with store._connect() as db:
+        assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        db.execute("INSERT INTO after_sales VALUES ('u', 'o', '处理中', '')")
+    with pytest.raises(sqlite3.ProgrammingError):
+        db.execute("SELECT 1")
+    with pytest.raises(RuntimeError), store._connect() as db:
+        db.execute("DELETE FROM after_sales")
+        raise RuntimeError
+    with pytest.raises(sqlite3.ProgrammingError):
+        db.execute("SELECT 1")
+    assert store.get_status("u", "o") == "处理中"

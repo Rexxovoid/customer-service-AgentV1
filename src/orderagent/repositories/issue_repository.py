@@ -133,7 +133,8 @@ class IssueRepository:
             if old:
                 same_payload = old["payload"] == encoded
                 if (
-                    not same_payload and source == old["source"] == "user_statement"
+                    not same_payload
+                    and source == old["source"] == "user_statement"
                     and payload.get("source_message_sha256")
                 ):
                     previous = json.loads(old["payload"])
@@ -141,11 +142,7 @@ class IssueRepository:
                     same_payload = {k: v for k, v in previous.items() if k != "request_id"} == {
                         k: v for k, v in payload.items() if k != "request_id"
                     }
-                if (
-                    old["kind"] != kind
-                    or not same_payload
-                    or (issue and old["issue_id"] != issue)
-                ):
+                if old["kind"] != kind or not same_payload or (issue and old["issue_id"] != issue):
                     raise ValueError("ISSUE_EVENT_KEY_CONFLICT")
                 return old["issue_id"]
             now = time.time()
@@ -171,10 +168,12 @@ class IssueRepository:
                     (user, issue),
                 ).fetchall()
                 if row["status"] != "user_confirmed_resolved" or not any(
-                    e["source"] == "user_action" or (
+                    e["source"] == "user_action"
+                    or (
                         e["source"] == "user_statement"
                         and json.loads(e["payload"]).get("resolution_validated") is True
-                    ) for e in solved
+                    )
+                    for e in solved
                 ):
                     raise ValueError("ISSUE_NOT_RESOLVED")
             db.execute(

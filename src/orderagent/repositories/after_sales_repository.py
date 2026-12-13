@@ -1,8 +1,8 @@
 import json
-import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+from orderagent.repositories.sqlite import connect_sqlite
 from orderagent.schemas.return_schema import (
     RETURN_COMPLETED_STATUSES,
     RETURN_PROCESSING_STATUSES,
@@ -58,7 +58,7 @@ class AfterSalesRepository:
 
     def _connect(self):
         """每次操作独立连接，使用SQLite事务和五秒锁等待。"""
-        return sqlite3.connect(self.path, timeout=5)
+        return connect_sqlite(self.path, timeout=5)
 
     def get_status(self, user_id: str, order_id: str) -> str:
         """无运行记录的订单统一返回未售后，绝不从历史工单推断。"""

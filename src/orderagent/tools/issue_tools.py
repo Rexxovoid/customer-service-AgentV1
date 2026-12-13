@@ -319,9 +319,7 @@ def create_issue_tools(repository):
                     "status": status,
                     **audit,
                     "validation_code": audit["validation_code"]
-                    or (
-                        status if status not in {"saved", "already_saved", "skipped"} else None
-                    ),
+                    or (status if status not in {"saved", "already_saved", "skipped"} else None),
                     "request_id": request_id,
                     "seconds": time.perf_counter() - started,
                 },

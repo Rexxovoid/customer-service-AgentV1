@@ -376,7 +376,7 @@ function showNotice(text, reconnect = false) {
   if (reconnect) {
     const button = el("button", "", "重新连接");
     button.type = "button";
-    button.addEventListener("click", connect);
+    button.addEventListener("click", () => connect());
     notice.append(button);
   }
 }
@@ -446,10 +446,7 @@ async function openChat({brand = PLATFORM, product = null, keep = false} = {}) {
     await request("/api/reset", {});
     activeStore = brand;
     contextProduct = product;
-    await connect();
-    bindStore(conversation && conversation.id, brand);
-    renderStoreHeader();
-    await loadHistory(true);
+    await connect({newStore: brand});
   } catch (error) {
     showNotice(error.message, true);
   } finally {
@@ -533,7 +530,7 @@ function addMessage(role, text, options = {}) {
   return article;
 }
 
-async function connect() {
+async function connect({newStore} = {}) {
   setBusy(true);
   showNotice("");
   try {
@@ -552,6 +549,10 @@ async function connect() {
       $("#conversation-status").hidden = true;
       welcome.hidden = false;
       return;
+    }
+    // 先关联新会话，再渲染历史列表。空字符串表示平台客服。
+    if (newStore !== undefined && !session.messages.length) {
+      bindStore(session.conversation.id, newStore);
     }
     renderConversation(session);
     await loadHistory(true);
@@ -786,9 +787,7 @@ newChat.addEventListener("click", async () => {
   setBusy(true);
   try {
     await request("/api/reset", {});
-    await connect();
-    bindStore(conversation && conversation.id, activeStore);
-    renderStoreHeader();
+    await connect({newStore: activeStore});
     input.value = "";
     input.dispatchEvent(new Event("input"));
     setHistoryPanel(false);
