@@ -66,10 +66,18 @@ def transfer_support(state, context, thread_id, reason, gateway, *, topic="quali
             if connected
             else f"{label}转人工错误，请稍后重试或联系平台客服。"
         )
+        # 只展示固定的用户提示，不回显供应商报错、内部代码或模型填写的原因。
+        code = state.get("return_error_code" if topic == "return" else "support_error_code")
+        if code in {"RAG_AUTH_ERROR", "RAG_SELECTION_AUTH_ERROR"}:
+            message = "客服系统暂时无法访问售后资料，您无需修改商城账号。" + message
+        elif code in {"RAG_RETRIEVAL_TIMEOUT", "RAG_SELECTION_TIMEOUT", "RAG_CONNECTION_ERROR"}:
+            message = "售后资料查询暂时没有响应。" + message
+        elif code in {"KNOWLEDGE_NO_RULE", "RAG_NO_CANDIDATES", "RAG_NO_APPLICABLE_RULE"}:
+            message = "暂时没有找到适合您当前情况的处理方案。" + message
+        elif code in RAG_ERROR_MESSAGES:
+            message = "暂时无法核实可靠的售后处理依据。" + message
         result = {**response.model_dump(mode="json"), "message": message, "reason": reason}
-        result["code"] = (
-            state.get("return_error_code" if topic == "return" else "support_error_code") or None
-        )
+        result["code"] = code or None
         if not isinstance(context, ToolContext) or not thread_id:
             result["message"] = "【模拟客服】转人工错误：缺少可信用户身份或会话标识。"
         history[key] = result

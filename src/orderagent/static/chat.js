@@ -645,7 +645,7 @@ function startWaitTimer(pending) {
   const label = pending.querySelector(".wait-text");
   waitTimer = window.setInterval(() => {
     const seconds = Math.round((Date.now() - started) / 1000);
-    if (label) label.textContent = seconds < 15 ? "客服正在查询…" : `仍在处理，已等待 ${seconds} 秒，请勿重复发送`;
+    if (label) label.textContent = seconds < 15 ? "客服正在查询… " + seconds + " 秒" : `仍在处理，已等待 ${seconds} 秒，请勿重复发送`;
   }, 1000);
 }
 

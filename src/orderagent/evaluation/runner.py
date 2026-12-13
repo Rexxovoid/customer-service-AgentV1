@@ -252,7 +252,10 @@ def fingerprint(dataset, settings, *, include_model=True):
             "timeout": settings.ragflow_timeout_seconds,
             "selection_max_tokens": settings.ragflow_selection_max_tokens,
             "selection_reasoning_effort": settings.ragflow_selection_reasoning_effort,
-            "selection_thinking": "enabled",
+            "selection_thinking": "enabled"
+            if settings.ragflow_quality_thinking
+            else "quality_disabled",
+            "quality_thinking": settings.ragflow_quality_thinking,
             "top_k": 64,
             "page_size": 5,
             "threshold": 0.3,
@@ -284,6 +287,9 @@ def run_case(case, settings, root, *, judge=False, repetition_index=None):
         dataset_hash=experiment.get("dataset_hash"),
         model_config_summary={
             "agent": settings.model_name if not case.retrieval_only else None,
+            "quality_thinking": settings.ragflow_quality_thinking
+            if not case.retrieval_only
+            else None,
             "selection_effort": settings.ragflow_selection_reasoning_effort
             if not case.retrieval_only
             else None,

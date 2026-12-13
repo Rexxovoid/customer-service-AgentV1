@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from orderagent.accounts import AccountStore, initialize, inspect_users
 
 
@@ -54,3 +56,19 @@ def test_data_scan_reports_orphan_and_mismatched_users(tmp_path):
         "orphan_user",
         "order_user_mismatch",
     }
+
+
+def test_admin_creation_cannot_take_over_shopper(tmp_path):
+    store = AccountStore(tmp_path / "accounts.sqlite3")
+    initialize(
+        store,
+        {"U-1": {"order_count": 1, "example_order_ids": ["O-1"]}},
+        tmp_path / "creds.json",
+        True,
+    )
+    shopper = store.get("demo_u-1")
+    with pytest.raises(ValueError, match="冲突"):
+        store.ensure_admin("demo_u-1")
+    assert store.get("demo_u-1") == shopper
+    admin, _ = store.ensure_admin()
+    assert admin["role"] == "admin" and store.ensure_admin() == (admin, None)

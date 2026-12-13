@@ -2,6 +2,7 @@ import json
 import math
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from difflib import unified_diff
 from typing import Literal
 from urllib.parse import urlsplit
@@ -168,9 +169,10 @@ class RagflowKnowledge:
             settings.api_key.get_secret_value(),
         ]
         self.selector = None
+        self.fast_selector = None
         if model is None:
             return  # 仅测评的纯检索路径，不创建或请求选择模型。
-        # 官方Pydantic模型复制只改选择器预算，主Agent模型实例及其1200上限不变。
+        # 复制官方模型配置，按任务选择思考模式。主 Agent 的预算及推理配置不变。
         selector_model = model.model_copy(
             update={
                 "max_tokens": settings.ragflow_selection_max_tokens,
@@ -181,6 +183,16 @@ class RagflowKnowledge:
         self.selector = selector_model.with_structured_output(
             RuleSelection, method="json_mode", include_raw=True
         )
+        if not settings.ragflow_quality_thinking:
+            fast_model = selector_model.model_copy(
+                update={
+                    "reasoning_effort": None,
+                    "extra_body": {**(model.extra_body or {}), "thinking": {"type": "disabled"}},
+                }
+            )
+            self.fast_selector = fast_model.with_structured_output(
+                RuleSelection, method="json_mode", include_raw=True
+            )
 
     def find(self, query, *, retrieval_only=False, vector_weight=None):
         """仅检索指定库并核对助手绑定；异常由业务工具转人工，禁止回退常识答案。"""
@@ -264,13 +276,25 @@ class RagflowKnowledge:
         vector_weight = (
             vector_weight if vector_weight is not None else getattr(self, "vector_weight", 0.5)
         )
+        quality = (
+            not retrieval_only
+            and query.task == "quality"
+            and not query.issue.startswith("退货规则与适用条件")
+        )
         self._diagnostic({"stage": "retrieval_started"})
         binding_started = time.perf_counter()
         retrieval_started = None
         try:
-            datasets = self.client.list_datasets(name=self.dataset_name)
+            # 两个独立的只读 SDK 调用可重叠等待。每轮仍核验绑定，不缓存权限。
+            if quality:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(self.client.list_chats, name=self.assistant_name)
+                    datasets = self.client.list_datasets(name=self.dataset_name)
+                    chats = pending.result()
+            else:
+                datasets = self.client.list_datasets(name=self.dataset_name)
+                chats = self.client.list_chats(name=self.assistant_name)
             datasets = [item for item in datasets if item.name == self.dataset_name]
-            chats = self.client.list_chats(name=self.assistant_name)
             chats = [item for item in chats if item.name == self.assistant_name]
             if len(datasets) != 1 or len(chats) != 1 or datasets[0].id not in chats[0].dataset_ids:
                 raise ValueError("RAG_BINDING_MISMATCH")
@@ -364,7 +388,9 @@ class RagflowKnowledge:
             raise ValueError("RAG_NO_CANDIDATES")
         if self.selector is None:
             raise ValueError("RAG_SELECTION_ERROR")
-        if query.task == "quality" and not query.issue.startswith("退货规则与适用条件"):
+        fast = quality and getattr(self, "fast_selector", None) is not None
+        selector = self.fast_selector if fast else self.selector
+        if quality:
             evidence = self._rank_quality(evidence, chunks, query.category)
         # 编号仅对本次实际候选有效；偏移保留原始换行及段间空白。
         paragraph_spans = {}
@@ -406,8 +432,8 @@ class RagflowKnowledge:
             "candidates": evidence,
             "retrieval_search_description": query.search_description,
             "effective_max_tokens": getattr(self, "selection_budget", None),
-            "reasoning_effort": getattr(self, "selection_effort", None),
-            "thinking": "enabled",
+            "reasoning_effort": None if fast else getattr(self, "selection_effort", None),
+            "thinking": "disabled" if fast else "enabled",
             "structured_result": None,
             "raw_content": None,
             "raw_content_truncated": False,
@@ -421,7 +447,7 @@ class RagflowKnowledge:
         self._diagnostic({"stage": "selection_started", "_local_capture": capture})
         selection_started = time.perf_counter()
         try:
-            selection = self.selector.invoke(messages)
+            selection = selector.invoke(messages)
             if isinstance(selection, dict) and "raw" in selection and "parsed" in selection:
                 raw = selection["raw"]
                 capture.update(
@@ -695,7 +721,8 @@ class RagflowKnowledge:
                 "stage": "selection_metrics",
                 "seconds": capture["selection_seconds"],
                 "usage": capture["token_usage"],
-                "reasoning_effort": getattr(self, "selection_effort", None),
+                "reasoning_effort": capture["reasoning_effort"],
+                "selection_thinking": capture["thinking"],
                 **extra,
             }
         )

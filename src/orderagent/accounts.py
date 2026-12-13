@@ -70,12 +70,7 @@ class AccountStore:
         existing = self.get(username)
         if existing:
             if existing.get("role") != "admin":
-                with self.connect() as db:
-                    db.execute(
-                        "UPDATE accounts SET role='admin', updated_at=? WHERE username=?",
-                        (time.time(), username),
-                    )
-                existing = self.get(username)
+                raise ValueError("管理员用户名与商城账号冲突")
             return existing, None
         raw_password = password or secrets.token_urlsafe(18)
         now = time.time()
@@ -220,6 +215,8 @@ def main():
         elif args.action == "init-admin":
             username = args.username or "admin"
             existing = store.get(username)
+            if existing and existing["role"] != "admin":
+                parser.error("该用户名已用于商城，请使用独立的管理员账号名。")
             if not args.apply:
                 print(
                     json.dumps(

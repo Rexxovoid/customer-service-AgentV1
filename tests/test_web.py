@@ -290,32 +290,35 @@ def test_web_admin_evolution_rbac_and_workflow(web):
     for asset in ("admin.css", "admin.js"):
         assert client.get(f"/static/{asset}").status_code == 200
 
-    # 普通演示账号访问管理员接口一律 403
+    # 普通演示账号访问管理员接口一律 401
     assert client.get("/api/session").json()["role"] == "user"
-    assert client.get("/api/admin/evolution/overview").status_code == 403
-    assert client.post("/api/admin/evolution/run", json={"min_frequency": 1}).status_code == 403
+    assert client.get("/api/admin/evolution/overview").status_code == 401
+    assert client.post("/api/admin/evolution/run", json={"min_frequency": 1}).status_code == 401
     assert (
         client.post(
             "/api/admin/evolution/simulate",
             json={"category": "headphones", "issue": "左耳没声音"},
         ).status_code
-        == 403
+        == 401
     )
 
-    # 创建并登录 admin 账号
+    # 同一浏览器保留商城登录，管理端使用单独令牌。
+    shop_session = client.get("/api/session").json()
     app.state.accounts.ensure_admin("admin", "admin-pass-123")
-    assert client.post("/api/logout").status_code == 200
-    csrf = client.get("/api/session").json()["csrf_token"]
-    client.headers["X-CSRF-Token"] = csrf
+    anon = client.get("/api/admin/session").json()
+    assert not anon["authenticated"] and "messages" not in anon
+    assert anon["csrf_token"] != shop_session["csrf_token"]
+    client.headers["X-CSRF-Token"] = anon["csrf_token"]
     assert (
         client.post(
-            "/api/login", json={"username": "admin", "password": "admin-pass-123"}
+            "/api/admin/login", json={"username": "admin", "password": "admin-pass-123"}
         ).status_code
         == 200
     )
-    session = client.get("/api/session").json()
-    assert session["role"] == "admin"
+    session = client.get("/api/admin/session").json()
+    assert session["role"] == "admin" and "conversation" not in session
     client.headers["X-CSRF-Token"] = session["csrf_token"]
+    assert client.get("/api/session").json() == shop_session
 
     # 管理员可查看总览、触发演化分析并导出 RAGFlow 文档
     overview = client.get("/api/admin/evolution/overview")
@@ -621,6 +624,7 @@ def test_web_logs_tool_result_and_rag_diagnostics_without_evidence_text(web, mon
     assert response.status_code == 200
     row = read_web_logs(settings, "agent")[-1]
     assert row["state"]["support_phase"] == "transferred"
+    assert row["state"]["support_error_code"] == "KNOWLEDGE_NO_RULE"
     tool = next(step for step in row["steps"] if step["type"] == "tool")
     assert tool["action"] == "handoff"
     assert row["rag_diagnostics"][0]["sources"] == [{"id": "chunk-1", "document": "rules.md"}]
@@ -673,3 +677,53 @@ def test_lifespan_analyzes_only_local_changes_and_stops(tmp_path, monkeypatch):
     app = create_web_app(settings, graph=object(), accounts=AccountStore(tmp_path / "accounts.db"))
     with TestClient(app, base_url="http://127.0.0.1"):
         assert done.wait(4)
+
+
+def test_admin_and_shop_credentials_csrf_and_logout_are_independent(web):
+    from orderagent.web import ADMIN_COOKIE_NAME
+
+    client, app, _, _, _ = web
+    app.state.accounts.ensure_admin("admin", "admin-pass-123")
+    admin = {"username": "admin", "password": "admin-pass-123"}
+    user = {"username": "demo_demo-u-004", "password": "test-password"}
+    shop = client.get("/api/session").json()
+    shop_cookie = client.cookies[COOKIE_NAME]
+    assert client.post("/api/login", json=admin).status_code == 401
+    anon = client.get("/api/admin/session").json()
+    assert client.post("/api/admin/login", json=admin).status_code == 403
+    client.headers["X-CSRF-Token"] = anon["csrf_token"]
+    assert client.post("/api/admin/login", json=user).status_code == 401
+    assert (
+        client.post(
+            "/api/admin/login", json=admin, headers={"Origin": "https://other.invalid"}
+        ).status_code
+        == 403
+    )
+    login = client.post("/api/admin/login", json=admin)
+    assert login.status_code == 200 and "Path=/api/admin" in login.headers["set-cookie"]
+    assert client.cookies[COOKIE_NAME] == shop_cookie
+    token = client.cookies[ADMIN_COOKIE_NAME]
+    console = client.get("/api/admin/session").json()
+    assert console["authenticated"] and "messages" not in console
+    assert client.get("/api/session").json() == shop
+    assert (
+        client.post("/api/admin/logout", headers={"X-CSRF-Token": shop["csrf_token"]}).status_code
+        == 403
+    )
+    client.headers["X-CSRF-Token"] = console["csrf_token"]
+    assert client.post("/api/logout").status_code == 403
+    assert client.post("/api/admin/logout").status_code == 200
+    assert ADMIN_COOKIE_NAME not in client.cookies
+    assert client.get("/api/session").json() == shop
+    client.headers["X-CSRF-Token"] = client.get("/api/admin/session").json()["csrf_token"]
+    assert client.post("/api/admin/login", json=admin).status_code == 200
+    assert client.cookies[ADMIN_COOKIE_NAME] != token
+    console = client.get("/api/admin/session").json()
+    client.headers["X-CSRF-Token"] = shop["csrf_token"]
+    assert client.post("/api/chat", json={"message": "我的耳机还是没有声音"}).status_code == 200
+    assert client.post("/api/logout").status_code == 200
+    assert client.get("/api/admin/session").json() == console
+    client.headers["X-CSRF-Token"] = console["csrf_token"]
+    assert client.get("/api/admin/evolution/overview").status_code == 200
+    app.state.accounts.reset("admin", "another-admin-pass")
+    assert client.get("/api/admin/evolution/overview").status_code == 401

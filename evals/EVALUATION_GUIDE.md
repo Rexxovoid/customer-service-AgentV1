@@ -238,7 +238,9 @@ uv run orderagent --user-id DEMO-U-004 --trace
 
 默认关闭、最多20份后停止新增；已有文件可更新，需要手动清理。不保存隐藏推理，但可能含用户和知识正文，Git忽略不等于加密或权限隔离。排查完设为false并重启。诊断的完整限制见[rules.md](../docs/rules.md#rag诊断与本地记录)。
 
-比较推理强度时，仅改变RAGFLOW_SELECTION_REASONING_EFFORT的high/low，预算保持4096，其余数据、提示词、状态不变。每组独立实验，记录正确率、截断、用量与耗时；低推理不保证稳定加速。阶段变更多时不能将所有差异归因于一个参数。
+普通故障排查默认 RAGFLOW_QUALITY_THINKING=false，退货、退货规则及退货规则前缀仍开启思考。比较快速与思考模式时只切换 RAGFLOW_QUALITY_THINKING，固定输入和候选，交替顺序，核对 selection_metrics.selection_thinking、耗时、引用范围、缺项与处理方式。总耗时另看请求日志，不把单阶段加速当作端到端收益。纯检索不调用选择器。
+
+比较推理强度时，先设置 RAGFLOW_QUALITY_THINKING=true，仅改变RAGFLOW_SELECTION_REASONING_EFFORT的high/low，预算保持4096，其余数据、提示词、状态不变。每组独立实验，记录正确率、截断、用量与耗时；低推理不保证稳定加速。阶段变更多时不能将所有差异归因于一个参数。
 
 ## 可选LangSmith上传与复现
 

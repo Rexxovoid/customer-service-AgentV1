@@ -44,6 +44,7 @@ from orderagent.settings import PROJECT_ROOT, Settings
 
 STATIC_DIR = Path(__file__).with_name("static")
 COOKIE_NAME = "orderagent_session"
+ADMIN_COOKIE_NAME = "orderagent_admin_session"
 MAX_ORDER_CARDS = 3
 MAX_PRODUCT_CARDS = 2
 MAX_CATALOG_HIGHLIGHTS = 6
@@ -95,6 +96,10 @@ RAG_DIAGNOSTIC_FIELDS = (
     "document",
     "candidate_count",
     "weighted_count",
+    "status_code",
+    "endpoint_template",
+    "selection_thinking",
+    "reasoning_effort",
     "order_changed",
     "completed",
     "raw_candidate_count",
@@ -370,6 +375,27 @@ class BrowserSession:
         return {"configurable": {"thread_id": self.thread_id}, "recursion_limit": 40}
 
 
+@dataclass
+class LoginArea:
+    """同一账号库按入口限定角色，浏览器令牌、限流和会话容量各自独立。"""
+
+    role: Literal["user", "admin"]
+    cookie: str
+    path: str
+    sessions: dict[str, BrowserSession] = field(default_factory=dict)
+    failures: dict[str, tuple[int, float]] = field(default_factory=dict)
+    auth_lock: Lock = field(default_factory=Lock)
+    registry_lock: Lock = field(default_factory=Lock)
+
+    def accepts(self, account, session):
+        return bool(
+            account
+            and account["enabled"]
+            and account["version"] == session.account_version
+            and account.get("role", "user") == session.role == self.role
+        )
+
+
 def create_web_app(
     settings: Settings,
     *,
@@ -400,9 +426,7 @@ def create_web_app(
     )
     evolution_lock = Lock()
     agent_threads = {}
-    failures = {}
     catalog = load_catalog(settings.products_path)
-    auth_lock = Lock()
     agent = (
         graph
         if graph is not None
@@ -411,17 +435,22 @@ def create_web_app(
         )
     )
     observability = get_observability(settings)
-    sessions: dict[str, BrowserSession] = {}
-    registry_lock = Lock()
+    shop = LoginArea("user", COOKIE_NAME, "/")
+    admin = LoginArea("admin", ADMIN_COOKIE_NAME, "/api/admin")
+
+    def login_area(request: Request):
+        return admin if request.scope["route"].path.startswith("/api/admin/") else shop
+
     log_dir = Path(log_dir) if log_dir is not None else PROJECT_ROOT / "runtime" / "logs"
     log_lock = Lock()
     log_secrets = settings.secret_values()
 
-    def set_session_cookie(response, token, max_age):
+    def set_session_cookie(area, response, token, max_age):
         """会话Cookie统一HttpOnly/SameSite=Strict，HTTPS部署由--secure-cookie开启Secure。"""
         response.set_cookie(
-            COOKIE_NAME,
+            area.cookie,
             token,
+            path=area.path,
             httponly=True,
             samesite="strict",
             secure=secure_cookie,
@@ -695,9 +724,9 @@ def create_web_app(
         )
         return response
 
-    def current_session(request: Request) -> BrowserSession:
-        with registry_lock:
-            session = sessions.get(request.cookies.get(COOKIE_NAME, ""))
+    def authenticated_session(request: Request, area: LoginArea) -> BrowserSession:
+        with area.registry_lock:
+            session = area.sessions.get(request.cookies.get(area.cookie, ""))
         if session is None or session.expires_at <= time.time():
             raise HTTPException(401, "会话已失效，请重新登录。")
         request.state.log_session = session.log_id
@@ -708,17 +737,15 @@ def create_web_app(
         if not secrets.compare_digest(request.headers.get("x-csrf-token", ""), session.csrf):
             raise HTTPException(403, "会话校验失败，请刷新页面。")
         account = accounts.get(session.username) if session.username else None
-        if not account or not account["enabled"] or account["version"] != session.account_version:
+        if not area.accepts(account, session):
             raise HTTPException(401, "请重新登录。")
         return session
 
+    def current_session(request: Request) -> BrowserSession:
+        return authenticated_session(request, shop)
+
     def current_admin(request: Request) -> BrowserSession:
-        """仅role='admin'的已认证管理员会话可访问经验演化后台，普通用户返回403。"""
-        session = current_session(request)
-        account = accounts.get(session.username) if session.username else None
-        if session.role != "admin" or not account or account.get("role") != "admin":
-            raise HTTPException(403, "仅管理员账号可访问经验演化后台。")
-        return session
+        return authenticated_session(request, admin)
 
     @app.get("/")
     def index():
@@ -738,12 +765,15 @@ def create_web_app(
             raise HTTPException(503, "商品目录暂时无法加载，请检查商品数据文件。")
         return {"items": catalog, "price_notice": "历史参考价，非当前售价；库存未知。"}
 
+    @app.get("/api/admin/session")
     @app.get("/api/session")
     def session_info(request: Request, response: Response):
         if is_cross_site(request):
             raise HTTPException(403, "请从本地聊天页面发起请求。")
-        with registry_lock:
-            token = request.cookies.get(COOKIE_NAME, "")
+        area = login_area(request)
+        sessions = area.sessions
+        with area.registry_lock:
+            token = request.cookies.get(area.cookie, "")
             session = sessions.get(token)
             if session and session.expires_at <= time.time():
                 sessions.pop(token, None)
@@ -760,13 +790,15 @@ def create_web_app(
         acquire_or_conflict(session.lock, "该会话仍在处理中，请稍后刷新。")
         try:
             account = accounts.get(session.username) if session.username else None
-            authenticated = bool(
-                account and account["enabled"] and account["version"] == session.account_version
-            )
-            if authenticated and not session.conversation_id:
-                new_conversation(session)
-            snapshot = view(session, session.conversation_id) if authenticated else {"messages": []}
-            set_session_cookie(response, token, max(0, int(session.expires_at - time.time())))
+            authenticated = area.accepts(account, session)
+            snapshot = {}
+            if area is shop:
+                if authenticated and not session.conversation_id:
+                    new_conversation(session)
+                snapshot = (
+                    view(session, session.conversation_id) if authenticated else {"messages": []}
+                )
+            set_session_cookie(area, response, token, max(0, int(session.expires_at - time.time())))
             return {
                 "authenticated": authenticated,
                 "username": session.username if authenticated else None,
@@ -778,10 +810,13 @@ def create_web_app(
         finally:
             session.lock.release()
 
+    @app.post("/api/admin/login")
     @app.post("/api/login")
     def login(body: LoginRequest, request: Request, response: Response):
-        with registry_lock:
-            token = request.cookies.get(COOKIE_NAME, "")
+        area = login_area(request)
+        sessions, failures = area.sessions, area.failures
+        with area.registry_lock:
+            token = request.cookies.get(area.cookie, "")
             previous = sessions.get(token)
         if not previous or previous.expires_at <= time.time():
             raise HTTPException(401, "请刷新登录页面。")
@@ -797,7 +832,7 @@ def create_web_app(
             "user:" + body.username,
             "ip:" + (request.client.host if request.client else "unknown"),
         ]
-        with auth_lock:
+        with area.auth_lock:
             for key in list(failures):
                 if failures[key][1] <= now:
                     failures.pop(key)
@@ -806,7 +841,7 @@ def create_web_app(
             if len(failures) > 4096:
                 raise HTTPException(429, "登录暂时繁忙，请稍后再试。")
             account = accounts.authenticate(body.username, body.password)
-            if not account:
+            if not account or account.get("role", "user") != area.role:
                 for k in keys:
                     count, until = failures.get(k, (0, now + 300))
                     failures[k] = (count + 1, until)
@@ -814,7 +849,7 @@ def create_web_app(
             failures.pop(keys[0], None)
         acquire_or_conflict(previous.lock, "消息仍在处理中，请稍后登录。")
         try:
-            with registry_lock:
+            with area.registry_lock:
                 if sessions.get(token) is not previous:
                     raise HTTPException(401, "登录页面已失效，请刷新。")
                 sessions.pop(token)
@@ -826,21 +861,22 @@ def create_web_app(
                 )
                 new_token = secrets.token_urlsafe(32)
                 sessions[new_token] = fresh
-            set_session_cookie(response, new_token, 3600)
+            set_session_cookie(area, response, new_token, 3600)
             return {"ok": True}
         finally:
             previous.lock.release()
 
+    @app.post("/api/admin/logout")
     @app.post("/api/logout")
-    def logout(
-        request: Request, response: Response, session: BrowserSession = Depends(current_session)
-    ):
+    def logout(request: Request, response: Response):
+        area = login_area(request)
+        session = authenticated_session(request, area)
         acquire_or_conflict(session.lock, "消息仍在处理中，请稍后退出。")
         try:
-            with registry_lock:
-                sessions.pop(request.cookies.get(COOKIE_NAME, ""), None)
+            with area.registry_lock:
+                area.sessions.pop(request.cookies.get(area.cookie, ""), None)
             response.delete_cookie(
-                COOKIE_NAME, secure=secure_cookie, httponly=True, samesite="strict"
+                area.cookie, path=area.path, secure=secure_cookie, httponly=True, samesite="strict"
             )
             return {"ok": True}
         finally:
@@ -851,8 +887,8 @@ def create_web_app(
         body: ChatRequest, request: Request, session: BrowserSession = Depends(current_session)
     ):
         acquire_or_conflict(session.lock, "上一条消息仍在处理中，请勿重复发送。")
-        with registry_lock:
-            active = sessions.get(request.cookies.get(COOKIE_NAME, "")) is session
+        with shop.registry_lock:
+            active = shop.sessions.get(request.cookies.get(COOKIE_NAME, "")) is session
         if not active:
             session.lock.release()
             raise HTTPException(401, "会话已退出，请重新登录。")
@@ -1036,6 +1072,7 @@ def create_web_app(
                             for k in (
                                 "active_support_topic",
                                 "support_phase",
+                                "support_error_code",
                                 "return_stage",
                                 "return_error_code",
                                 "support_question_count",
@@ -1060,8 +1097,8 @@ def create_web_app(
     def reset(request: Request, session: BrowserSession = Depends(current_session)):
         acquire_or_conflict(session.lock, "消息仍在处理中，暂时不能新建会话。")
         try:
-            with registry_lock:
-                if sessions.get(request.cookies.get(COOKIE_NAME, "")) is not session:
+            with shop.registry_lock:
+                if shop.sessions.get(request.cookies.get(COOKIE_NAME, "")) is not session:
                     raise HTTPException(401, "会话已退出，请重新登录。")
             new_conversation(session)
             return {"ok": True}
@@ -1119,9 +1156,9 @@ def create_web_app(
         with ExitStack() as locks:
             acquire_or_conflict(evolution_lock, "正在分析经验，请稍后再试。")
             locks.callback(evolution_lock.release)
-            with registry_lock:
+            with shop.registry_lock:
                 owned = [
-                    (token, s) for token, s in sessions.items() if s.user_id == session.user_id
+                    (token, s) for token, s in shop.sessions.items() if s.user_id == session.user_id
                 ]
                 if not any(s is session for _, s in owned):
                     raise HTTPException(401, "请重新登录")
@@ -1130,7 +1167,7 @@ def create_web_app(
                     locks.callback(s.lock.release)
                 counts = issues.forget(user=session.user_id, expired_only=False, apply=True)
                 for token, _ in owned:
-                    sessions.pop(token, None)
+                    shop.sessions.pop(token, None)
             try:
                 evolution_engine.run_evolution(trigger="forget")
             except Exception as exc:

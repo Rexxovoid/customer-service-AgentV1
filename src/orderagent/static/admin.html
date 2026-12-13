@@ -10,22 +10,14 @@
   <script src="/static/admin.js" defer></script>
 </head>
 <body>
-  <!-- 管理员专属登录屏（未登录或当前为普通用户时展示） -->
+  <!-- 管理员专属登录屏（未登录调试台时展示） -->
   <main class="auth-screen" id="auth-screen">
     <section class="auth-card">
       <div class="auth-brand">
         <span class="dev-badge">DEV</span>
         <div>
           <h1>OrderAgent · 经验演化调试台</h1>
-          <p>独立于购物商城前端，专注于 Agent 售后经验聚合、权重调优、草案审核与匹配调试。</p>
-        </div>
-      </div>
-
-      <div class="auth-warn" id="non-admin-box" hidden>
-        <p id="non-admin-text">当前登录的是普通用户账号，无权访问经验演化调试台。</p>
-        <div class="auth-warn-actions">
-          <button type="button" class="btn danger" id="switch-to-admin">退出当前账号并切换管理员</button>
-          <a class="btn ghost" href="/">返回购物商城</a>
+          <p>使用开发者管理员账号登录，可与商城同时使用。登录或退出调试台不会切换商城账号。</p>
         </div>
       </div>
 

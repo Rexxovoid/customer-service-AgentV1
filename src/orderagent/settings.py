@@ -34,6 +34,7 @@ class Settings(BaseModel):
     ragflow_api_key: SecretStr = SecretStr("")
     ragflow_timeout_seconds: float = Field(default=60, gt=0, le=120)
     ragflow_selection_max_tokens: int = Field(default=4096, ge=1024, le=16384)
+    ragflow_quality_thinking: bool = False
     ragflow_selection_reasoning_effort: Literal["low", "high", "max"] = "low"
     ragflow_evidence_debug: bool = False
     # 测评可隔离覆盖；不从.env加载，日常入口默认0.5。
@@ -146,6 +147,7 @@ class Settings(BaseModel):
                 ragflow_api_key=SecretStr(value("RAGFLOW_API_KEY")),
                 ragflow_timeout_seconds=value("RAGFLOW_TIMEOUT_SECONDS", "60"),
                 ragflow_selection_max_tokens=value("RAGFLOW_SELECTION_MAX_TOKENS", "4096"),
+                ragflow_quality_thinking=value("RAGFLOW_QUALITY_THINKING", "false"),
                 ragflow_selection_reasoning_effort=value(
                     "RAGFLOW_SELECTION_REASONING_EFFORT", "low"
                 ),

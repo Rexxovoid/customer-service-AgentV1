@@ -71,20 +71,14 @@ async function request(path, body) {
 
 async function connect() {
   try {
-    const session = await request("/api/session");
+    const session = await request("/api/admin/session");
     csrf = session.csrf_token;
     const isAdmin = Boolean(session.authenticated && session.role === "admin");
     $("#console").hidden = !isAdmin;
     $("#auth-screen").hidden = isAdmin;
     if (!isAdmin) {
-      const nonAdmin = Boolean(session.authenticated && session.role !== "admin");
-      $("#non-admin-box").hidden = !nonAdmin;
-      $("#admin-login-form").hidden = nonAdmin;
-      if (nonAdmin) {
-        $("#non-admin-text").textContent = `当前已登录普通账号 ${session.username}，无权访问经验演化调试台。`;
-      } else {
-        $("#admin-password").focus();
-      }
+      overview = null;
+      $("#admin-password").focus();
       return;
     }
     $("#admin-user-pill").textContent = session.username;
@@ -373,7 +367,7 @@ $("#admin-login-form").addEventListener("submit", async event => {
   btn.textContent = "登录中…";
   $("#admin-login-error").textContent = "";
   try {
-    await request("/api/login", {
+    await request("/api/admin/login", {
       username: $("#admin-username").value.trim(),
       password: $("#admin-password").value,
     });
@@ -390,7 +384,7 @@ $("#admin-login-form").addEventListener("submit", async event => {
 
 async function doLogout() {
   try {
-    await request("/api/logout", {});
+    await request("/api/admin/logout", {});
     overview = null;
     await connect();
     toast("已退出登录");
@@ -398,7 +392,6 @@ async function doLogout() {
 }
 
 $("#admin-logout").addEventListener("click", doLogout);
-$("#switch-to-admin").addEventListener("click", doLogout);
 $("#evo-refresh").addEventListener("click", refreshOverview);
 
 $("#evo-run").addEventListener("click", async () => {

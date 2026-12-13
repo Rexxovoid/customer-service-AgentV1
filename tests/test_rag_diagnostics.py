@@ -331,10 +331,10 @@ def test_selection_budget_does_not_mutate_main_model(monkeypatch):
     observed = []
 
     def structured(self, schema, *, method, include_raw):
-        observed.append((self.max_tokens, method))
+        observed.append(
+            (self.max_tokens, method, self.reasoning_effort, self.extra_body["thinking"]["type"])
+        )
         assert include_raw is True
-        assert self.reasoning_effort == "low"
-        assert self.extra_body["thinking"]["type"] == "enabled"
         return Selector({})
 
     monkeypatch.setattr(type(model), "with_structured_output", structured)
@@ -342,7 +342,10 @@ def test_selection_budget_does_not_mutate_main_model(monkeypatch):
     assert model.max_tokens == 1200
     assert model.reasoning_effort is None
     assert not model.extra_body
-    assert observed == [(6144, "json_mode")]
+    assert observed == [
+        (6144, "json_mode", "low", "enabled"),
+        (6144, "json_mode", None, "disabled"),
+    ]
 
 
 def test_unverified_provider_is_not_silently_given_low_effort():
@@ -688,3 +691,96 @@ def test_return_handoff_includes_classified_reason(graph_builder):
     assert "RAG_CONNECTION_ERROR" in state["support_handoff"]["reason"]
     repeated = ask(graph, "还是同一个退货问题")
     assert repeated["return_result"]["code"] == "RAG_CONNECTION_ERROR"
+
+
+@pytest.mark.parametrize(
+    "task,issue,fast",
+    [
+        ("quality", "我左耳听不到声音了", True),
+        ("return", "这个耳机能退吗", False),
+        ("return_policy", "耳机拆开还能退吗", False),
+        ("quality", "退货规则与适用条件，耳机能退吗", False),
+    ],
+)
+def test_fast_quality_isolated_from_policy_and_retrieval(task, issue, fast):
+    from unittest.mock import Mock
+
+    repo = repository()
+    events = []
+    repo._diagnostic = events.append
+    repo.fast_selector = Mock()
+    repo.selector = Mock()
+    for selector in [repo.fast_selector, repo.selector]:
+        selector.invoke.side_effect = ValueError("test error")
+    query = SupportQuery(category="headphones", issue=issue, task=task)
+    repo.find(query, retrieval_only=True)
+    assert not repo.fast_selector.invoke.called and not repo.selector.invoke.called
+    with pytest.raises(ValueError, match="RAG_SELECTION_ERROR"):
+        repo.find(query)
+    assert repo.fast_selector.invoke.call_count == int(fast)
+    assert repo.selector.invoke.call_count == int(not fast)
+    metrics = next(e for e in events if e["stage"] == "selection_metrics")
+    assert metrics["selection_thinking"] == ("disabled" if fast else "enabled")
+
+
+def test_thinking_mode_can_be_restored_for_quality():
+    settings = Settings(api_key=SecretStr("test"), ragflow_quality_thinking=True)
+    repo = RagflowKnowledge(settings, create_deepseek_model(settings))
+    assert repo.fast_selector is None and repo.selector is not None
+
+
+def test_binding_auth_failure_has_safe_explanation_and_does_not_retrieve(tmp_path):
+    from unittest.mock import Mock
+
+    client = FakeRagClient()
+    response = requests.Response()
+    response.status_code = 401
+    response.request = requests.Request("GET", "https://example.com/api/v1/datasets").prepare()
+    client.list_datasets = Mock(
+        side_effect=requests.HTTPError("secret-provider", response=response)
+    )
+    client.retrieve = Mock()
+    repo = repository(client=client)
+    graph = create_order_agent(
+        Settings(after_sales_db_path=tmp_path / "state.db"),
+        model=ScriptedChatModel(responses=[quality()]),
+        support_repository=repo,
+    )
+    state = ask_quality(graph, "我的耳机没声音了")
+    assert state["support_error_code"] == "RAG_AUTH_ERROR"
+    assert "无法访问售后资料" in state["messages"][-1].text
+    assert "secret-provider" not in state["messages"][-1].text
+    assert "RAG_AUTH_ERROR" not in state["messages"][-1].text
+    client.retrieve.assert_not_called()
+
+
+def test_quality_reads_both_bindings_concurrently_but_checks_them_every_time():
+    from threading import Barrier
+
+    barrier = Barrier(2, timeout=3)
+    calls = []
+
+    class Client(FakeRagClient):
+        def list_datasets(self, **kwargs):
+            calls.append("datasets")
+            barrier.wait()
+            return super().list_datasets(**kwargs)
+
+        def list_chats(self, **kwargs):
+            calls.append("chats")
+            barrier.wait()
+            return super().list_chats(**kwargs)
+
+        def retrieve(self, **kwargs):
+            assert len(calls) == 2
+            calls.append("retrieve")
+            return super().retrieve(**kwargs)
+
+    client = Client()
+    repo = repository(client=client)
+    query = SupportQuery(category="headphones", issue="左耳没声了怎么办")
+    assert repo.find(query).id == "chunk"
+    client.bound = False
+    with pytest.raises(ValueError, match="RAG_BINDING_MISMATCH"):
+        repo.find(query)
+    assert calls.count("retrieve") == 1 and calls.count("chats") == calls.count("datasets") == 2
