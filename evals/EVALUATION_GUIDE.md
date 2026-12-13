@@ -1,5 +1,15 @@
 # 测评操作指南
 
+## 合成咨询回放
+
+在正在使用的仓库启动网页，进入 `/admin`，点「运行 160 条合成测试」。也可在同一目录执行 `uv run orderagent-evolve rehearse`。两者使用相同的经验库配置。无需勾选 DeepSeek，不调用云端。
+
+- [问题集](evolution_cases.json)覆盖耳机、鼠标、键盘 16 组故障。每组 `samples` 是 6 位模拟用户的口语咨询，`holdout` 是 4 条不同的留出问法。`focus` 是测试检查的回复重点。两组不要重复。
+- 回放把 96 条生成样本交给现有演化引擎，持久化合成草案和运行记录。真实对话、解决率、转人工率和排序权重不增加。每组仅有 6 位模拟用户，若 `EVOLUTION_MIN_USERS` 高于 6 就无法新建这些草案。重复运行按指纹更新，已审核和手动编辑的正文保留。
+- 「最近合成测试」展示 64 条留出问法的检索结果。新草案按假设发布后的检索计算，已有同主题记录仅检查当前能否命中原记录。「试填精简建议」只改页面输入框，刷新即可放弃。「保存并更新线上话术」会修改已发布经验。
+- 「发布前对比」会重新检查编辑后的内容。合成草案还需命中该组全部留出问法。发布会影响实际客服，回滚会撤下应用内经验。已导入云端的副本需单独维护。命中率不能证明解决率或模型一定采用。
+- 仅想跑回归时，用 `uv run pytest -q tests/test_rehearsal.py tests/test_web.py::test_web_admin_evolution_rbac_and_workflow`。测试在临时库走自动分析、试算、发布、匹配、回滚和管理员授权。RAGFlow 与选择模型使用固定替身，不写运行库。
+
 ## E103/E106/E107来源、复发和空答
 
 使用`uv run orderagent-eval run --cases data/evaluation/memory_cases.jsonl --ids E103,E106,E107 --repeat 2 --concurrency 1`。E103保留整轮不得出现UNSUPPORTED_USER_FACT及feedback实际入库断言；source_range_aligned说明两个原文范围被对齐，未接受摘要。E106复发阶段按先读／核验／保存／质量顺序检查实际事件及批次，不能以提高图步数掩盖无效往返。E107空答不再当作普通成功；在evidence诊断查model_output_diagnostic的结束原因与用量，无结束原因不能认定截断。

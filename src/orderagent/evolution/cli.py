@@ -4,6 +4,7 @@ import argparse
 import json
 
 from orderagent.evolution.engine import EvolutionEngine
+from orderagent.evolution.rehearsal import rehearse
 from orderagent.evolution.repository import EvolutionRepository
 from orderagent.models import create_deepseek_model
 from orderagent.repositories.issue_repository import IssueRepository
@@ -39,6 +40,7 @@ def main() -> int:
 
     prune = sub.add_parser("prune", help="预览已过期问题和订单记忆数量")
     prune.add_argument("--apply", action="store_true", help="实际删除已过期记忆并离线重算权重")
+    sub.add_parser("rehearse", help="回放固定合成案例，写入有标记的待审草案和运行结果")
     sub.add_parser("status", help="查看当前演化概览指标")
 
     list_p = sub.add_parser("list", help="列出经验草案与已发布条目")
@@ -65,7 +67,9 @@ def main() -> int:
         return 0
 
     engine = build_engine(settings)
-    if args.command == "prune":
+    if args.command == "rehearse":
+        print(json.dumps(rehearse(engine), ensure_ascii=False, indent=2))
+    elif args.command == "prune":
         counts = engine.issues.forget(apply=args.apply)
         if args.apply:
             engine.run_evolution(trigger="prune")

@@ -17,6 +17,7 @@ from orderagent.prompts.order_prompt import ORDER_SYSTEM_PROMPT
 from orderagent.repositories import JsonOrderRepository, JsonProductRepository
 from orderagent.repositories.after_sales_repository import AfterSalesRepository
 from orderagent.repositories.issue_repository import IssueRepository
+from orderagent.repositories.json_records import DataLoadError
 from orderagent.repositories.support_repository import JsonSupportRepository
 from orderagent.schemas.order_schema import ToolContext
 from orderagent.schemas.return_schema import ReturnAgentState
@@ -63,6 +64,13 @@ def create_order_agent(
             if not settings.ragflow_api_key.get_secret_value():
                 raise ValueError("缺少RAGFLOW_API_KEY")
             support_repository = RagflowKnowledge(settings, agent_model)
+            # 远程模式只引入已审核的本地经验，不将静态摘要用作远端故障降级。
+            try:
+                support_repository.experiences = JsonSupportRepository(
+                    [settings.support_path], evolution_repository=evo
+                )
+            except DataLoadError:
+                support_repository.experiences = None
             if settings.ragflow_experience_rerank:
                 support_repository.evolution = evo
         else:

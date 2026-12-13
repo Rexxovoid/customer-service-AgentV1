@@ -302,6 +302,8 @@ def test_web_admin_evolution_rbac_and_workflow(web):
         == 401
     )
 
+    assert client.post("/api/admin/evolution/rehearse", json={}).status_code == 401
+
     # 同一浏览器保留商城登录，管理端使用单独令牌。
     shop_session = client.get("/api/session").json()
     app.state.accounts.ensure_admin("admin", "admin-pass-123")
@@ -360,6 +362,23 @@ def test_web_admin_evolution_rbac_and_workflow(web):
     )
     approved = client.post(url, json={"action": "publish", "aliases": ["灯不亮了"]})
     assert approved.json()["proposal"]["comparison"]["passed"]
+
+    # 回放写入管理员的同一个经验库，刷新后可继续审核。与已有同主题经验不重复。
+    result = client.post("/api/admin/evolution/rehearse", json={}).json()
+    assert result["run"]["proposals_created"] == 15
+    overview = client.get("/api/admin/evolution/overview").json()
+    assert overview["metrics"]["scanned_issues"] == 2
+    assert overview["metrics"]["published"] == 1
+    batch = [p for p in overview["proposals"] if p["metrics"].get("synthetic")]
+    assert len(batch) == 15
+    p = batch[0]
+    url = f"/api/admin/evolution/proposals/{p['id']}/review"
+    assert client.post(url, json={"action": "publish"}).json()["proposal"]["status"] == "published"
+    q = {"category": p["category"], "issue": p["metrics"]["holdout"][0]}
+    assert client.post("/api/admin/evolution/simulate", json=q).json()["result"]["id"] == p["id"]
+    assert (
+        client.post(url, json={"action": "rollback"}).json()["proposal"]["status"] == "rolled_back"
+    )
 
 
 def test_web_error_is_not_retried_or_exposed(web):

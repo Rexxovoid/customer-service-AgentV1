@@ -148,6 +148,8 @@ class RuleSelection(BaseModel):
 class RagflowKnowledge:
     """通过官方检索获取证据，再用官方结构化输出选择原文，不创建第二个执行Agent。"""
 
+    experiences = None
+
     def __init__(self, settings, model):
         if model is not None and urlsplit(settings.api_base_url).hostname != "api.deepseek.com":
             raise ConfigurationError(
@@ -383,6 +385,18 @@ class RagflowKnowledge:
         )
         if retrieval_only:
             return None  # 空候选也属于检索正常返回，由测评金标判断命中，不运行规则选择。
+        experience = None
+        if quality:
+            evidence = self._rank_quality(evidence, chunks, query.category)
+            if self.experiences is not None:
+                experience = self.experiences.find_experience(query)
+                if experience and experience.id in evidence:
+                    experience = None  # 永不覆盖远端同名分块
+                if experience:
+                    evidence[experience.id] = {
+                        "content": experience.answer,
+                        "document": "已审核经验",
+                    }
         if not evidence:
             self._diagnostic({"stage": "no_candidates"})
             raise ValueError("RAG_NO_CANDIDATES")
@@ -390,8 +404,6 @@ class RagflowKnowledge:
             raise ValueError("RAG_SELECTION_ERROR")
         fast = quality and getattr(self, "fast_selector", None) is not None
         selector = self.fast_selector if fast else self.selector
-        if quality:
-            evidence = self._rank_quality(evidence, chunks, query.category)
         # 编号仅对本次实际候选有效；偏移保留原始换行及段间空白。
         paragraph_spans = {}
         numbered_evidence = {}
@@ -410,6 +422,12 @@ class RagflowKnowledge:
                     {"id": index, "text": source[start:end]}
                     for index, (start, end) in enumerate(spans, 1)
                 ],
+            }
+        if experience:
+            numbered_evidence[experience.id]["reviewed_experience"] = {
+                "question": experience.question,
+                "applicability": experience.applicability,
+                "customer_reply": experience.customer_reply,
             }
         messages = [
             ("system", load_prompt("rag_selection_prompt")),
@@ -631,6 +649,15 @@ class RagflowKnowledge:
             failure_reasons.append("INCONSISTENT_DECISION")
         if selection.missing_information and selection.handling == "return_eligible":
             failure_reasons.append("INCONSISTENT_DECISION")
+        selected_experience = experience and selection.chunk_id == experience.id
+        if selected_experience and (
+            selection.handling not in {"basic_troubleshooting", "clarify"}
+            or start != 1
+            or end != len(spans)
+            or (selection.handling == "basic_troubleshooting" and selection.missing_information)
+            or self.experiences.find_experience(query) != experience
+        ):
+            failure_reasons.append("INVALID_OR_STALE_EXPERIENCE")
         if failure_reasons:
             capture.update(
                 phase="evidence_rejected",
@@ -667,8 +694,11 @@ class RagflowKnowledge:
                 }
             )
             raise ValueError("RAG_EVIDENCE_INVALID")
+        reply = selection.customer_reply.strip()
         if query.task == "quality" and selection.handling == "basic_troubleshooting":
-            reply = selection.customer_reply.strip()
+            # 短话术已由管理员审核，避免二次改写引入额外操作或漏掉风险警告。
+            if selected_experience and 0 < len(experience.customer_reply.strip()) <= 90:
+                reply = experience.customer_reply.strip()
             if not reply or any(
                 marker in reply
                 for marker in (
@@ -697,6 +727,16 @@ class RagflowKnowledge:
                     "stage": "reply_prepared",
                     "chunk_id": selection.chunk_id,
                     "document": chosen["document"],
+                }
+            )
+        if selected_experience:
+            return experience.model_copy(
+                update={
+                    "customer_reply": reply
+                    if selection.handling == "basic_troubleshooting"
+                    else "",
+                    "source": {**experience.source, "handling": selection.handling},
+                    "missing_information": selection.missing_information,
                 }
             )
         return SupportKnowledge(

@@ -31,6 +31,7 @@ from orderagent.agents.agent_factory import create_order_agent
 from orderagent.diagnostics import redact_json_text
 from orderagent.evaluation.runner import Collector, flatten_runs
 from orderagent.evolution.engine import EvolutionEngine
+from orderagent.evolution.rehearsal import rehearse
 from orderagent.evolution.repository import EvolutionRepository
 from orderagent.integrations.handoff import HandoffResponse, MockHumanChatGateway
 from orderagent.models import create_deepseek_model
@@ -1187,6 +1188,14 @@ def create_web_app(
     @app.get("/api/admin/evolution/overview")
     def admin_evolution_overview(_: BrowserSession = Depends(current_admin)):
         return admin_overview()
+
+    @app.post("/api/admin/evolution/rehearse")
+    def admin_evolution_rehearse(_: BrowserSession = Depends(current_admin)):
+        acquire_or_conflict(evolution_lock, "经验演化分析正在运行中，请稍候。")
+        try:
+            return {"run": rehearse(evolution_engine), "overview": admin_overview()}
+        finally:
+            evolution_lock.release()
 
     @app.post("/api/admin/evolution/run")
     def admin_evolution_run(body: EvolutionRunRequest, _: BrowserSession = Depends(current_admin)):

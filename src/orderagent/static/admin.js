@@ -103,6 +103,17 @@ function renderOverview() {
   const m = overview.metrics;
   const schedule = m.auto_interval ? "每 " + m.auto_interval + " 秒检查变化" : "自动分析已关闭";
   $("#evo-policy").textContent = [schedule, "最少 " + m.min_users + " 位独立用户", "记忆保留 " + m.retention_days + " 天", "待核对冲突 " + m.conflicted_issues + " 起", m.remote_rerank ? "RAGFlow 质量重排已启用" : "远程重排未开启"].join(" · ");
+  const simulation = overview.rehearsal;
+  $("#rehearsal").hidden = !simulation;
+  if (simulation) {
+    const s = simulation.summary;
+    $("#rehearsal-summary").textContent = "最近合成测试 · " + simulation.scanned_issues +
+      " 条生成样本 · 留出问法命中 " + s.holdout_hits + "/" + s.holdout_count +
+      " · " + s.passed + " 条通过对比 · 展开查看各组结果";
+    $("#rehearsal-results").replaceChildren(...s.groups.map(g => el("span", "",
+      categoryNames[g.category] + " · " + g.label + " " + g.matched + "/" + g.total +
+      (g.existing ? "（已有同主题）" : g.passed ? "（通过）" : "（待核对）"))));
+  }
   const cards = [
     {label: "保留期内问题", value: String(m.scanned_issues), sub: `共 ${m.scanned_events} 条问题事件`, cls: ""},
     {label: "当前确认解决率", value: pct(m.overall_resolution_rate), sub: `已解决 ${m.resolved_issues} 起`, cls: "ok", ratio: m.overall_resolution_rate},
@@ -147,14 +158,16 @@ function renderProposals() {
       el("span", "dev-tag", categoryNames[p.category] || p.category),
       el("span", "mono", `v${p.version} · ${p.sample_count} 案例`),
     );
+    if (p.metrics.synthetic) meta.append(el("span", "dev-tag", "合成测试 · 非买家样本"));
     if (p.status === "draft" && p.manual_edit) meta.append(el("span", "dev-tag", "保留人工编辑"));
     if (p.target_knowledge_id) meta.append(el("span", "dev-tag", `目标 ${p.target_knowledge_id}`));
     head.append(meta, el("span", "mono", formatTime(p.updated_at)));
 
     const title = el("h3", "proposal-title", p.question);
     const evBox = el("div", "proposal-evidence");
-    (p.evidence_summary || []).forEach(sample => evBox.append(el("span", "", `脱敏样本：${sample}`)));
+    (p.evidence_summary || []).forEach(sample => evBox.append(el("span", "", (p.metrics.synthetic ? "合成样本：" : "脱敏样本：") + sample)));
 
+    (p.metrics.holdout || []).forEach(sample => evBox.append(el("span", "", "留出验证：" + sample)));
     (p.metrics.samples || []).forEach(sample => evBox.append(el("span", "", "回放样本：" + sample)));
     if (p.required_context?.length) evBox.append(el("span", "", "必要条件：" + p.required_context.map(g => g.join(" / ")).join("；")));
     if (p.incompatible_context?.length) evBox.append(el("span", "", "排除环境：" + p.incompatible_context.join("、")));
@@ -171,6 +184,18 @@ function renderProposals() {
     const fApplicability = mkField("适用条件", "input", p.applicability);
     const fAnswer = mkField("标准排查方案（知识依据）", "textarea", p.answer, true);
     const fReply = mkField("客服回复话术（用户可见）", "textarea", p.customer_reply, true);
+    const feedback = el("span", "sandbox-hint");
+    function replyHint() {
+      const reply = fReply.ctrl.value.trim();
+      const n = Array.from(reply).length;
+      const questions = (reply.match(/[？?]/g) || []).length;
+      feedback.textContent = n + " 字 · " + questions + " 个问题" +
+        (n > 90 ? " · 尽量保留一两步，勿删前提和警告" : "") +
+        (questions > 1 ? " · 先问最关键的一件事" : "");
+    }
+    fReply.lbl.append(feedback);
+    fReply.ctrl.addEventListener("input", replyHint);
+    replyHint();
     const fAliases = mkField("口语别名（逗号分隔）", "input", (p.aliases || []).join("，"));
     const fNote = mkField("审核备注", "input", p.review_note || "");
     editor.append(fQuestion.lbl, fApplicability.lbl, fAnswer.lbl, fReply.lbl, fAliases.lbl, fNote.lbl);
@@ -190,6 +215,7 @@ function renderProposals() {
       report.textContent = label + (c.passed ? "通过" : "未通过") +
         " · 检索覆盖 " + c.before_hits + " → " + c.after_hits + "（共 " + c.positive_count + " 条）" +
         " · 新方案命中 " + c.candidate_hits + "/" + c.positive_count +
+        (c.holdout_count ? " · 留出命中 " + c.holdout_hits + "/" + c.holdout_count : "") +
         " · 对照 " + c.control_count + " · 回退 " + c.regressions +
         (c.reasons.length ? " · " + c.reasons.join("；") : "");
     }
@@ -197,7 +223,7 @@ function renderProposals() {
     editor.addEventListener("input", () => { report.textContent = "内容已调整，请重新对比。"; });
     const submitReview = async (action, label) => {
       try {
-        const edits = readEdits();
+        const edits = action === "rollback" || action === "reject" ? {} : readEdits();
         const res = await request(`/api/admin/evolution/proposals/${encodeURIComponent(p.id)}/review`, {action, ...edits});
         if (action === "preview") {
           if (JSON.stringify(edits) === JSON.stringify(readEdits())) showComparison(res.proposal.comparison, "当前编辑对比");
@@ -210,20 +236,33 @@ function renderProposals() {
     };
 
     const actions = el("div", "proposal-actions");
-    const info = el("span", "mono", "独立用户 " + (p.metrics.user_count || 0) + " 人 · " +
+    const info = el("span", "mono", (p.metrics.synthetic ? "模拟用户 " : "独立用户 ") + (p.metrics.user_count || 0) + " 人 · " +
       (p.metrics.expires_at ? "最早证据到期 " + formatTime(p.metrics.expires_at) : "样本不足或待重新分析"));
     const btns = el("div", "proposal-btns");
+    const suggestion = overview.rehearsal?.summary.groups.find(g => g.proposal_id === p.id)?.suggestion;
+    if (suggestion) {
+      const use = el("button", "btn small", "试填精简建议");
+      use.type = "button";
+      use.addEventListener("click", () => {
+        fAnswer.ctrl.value = suggestion.answer;
+        fReply.ctrl.value = suggestion.customer_reply;
+        fAliases.ctrl.value = [...new Set([...readEdits().aliases, ...suggestion.aliases])].join("，");
+        replyHint();
+        report.textContent = "已填入合成测试建议，尚未保存。请检查适用条件、警告和别名，再做发布前对比。刷新可放弃。";
+      });
+      btns.append(use);
+    }
     const preview = el("button", "btn small", "发布前对比");
     preview.type = "button";
     preview.addEventListener("click", () => submitReview("preview"));
     btns.append(preview);
     if (p.status !== "published") {
-      const pub = el("button", "btn success small", "批准发布");
+      const pub = el("button", "btn success small", p.metrics.synthetic ? "审核并发布到客服" : "批准发布");
       pub.type = "button";
-      pub.addEventListener("click", () => submitReview("publish", "发布到本地经验库"));
+      pub.addEventListener("click", () => submitReview("publish", "发布，后续质量咨询可匹配"));
       btns.append(pub);
     }
-    const save = el("button", "btn small", "保存修改");
+    const save = el("button", "btn small", p.status === "published" ? "保存并更新线上话术" : "保存修改");
     save.type = "button";
     save.addEventListener("click", () => submitReview("update", "保存"));
     btns.append(save);
@@ -346,7 +385,7 @@ function renderRuns() {
     tr.append(
       el("td", "mono", r.id),
       el("td", "mono", formatTime(r.created_at)),
-      el("td", "", r.trigger),
+      el("td", "", r.trigger === "synthetic" ? "合成测试" : r.trigger),
       el("td", "", r.use_llm ? label + " · 语义归类 " + (r.summary.semantic?.matched || 0) : "离线统计"),
       el("td", "mono", String(r.min_frequency)),
       el("td", "mono", String(r.scanned_issues)),
@@ -393,6 +432,24 @@ async function doLogout() {
 
 $("#admin-logout").addEventListener("click", doLogout);
 $("#evo-refresh").addEventListener("click", refreshOverview);
+
+$("#evo-rehearse").addEventListener("click", async event => {
+  const btn = event.currentTarget;
+  btn.disabled = true;
+  btn.textContent = "正在回放…";
+  try {
+    const res = await request("/api/admin/evolution/rehearse", {});
+    overview = res.overview;
+    renderOverview();
+    $("#rehearsal").open = true;
+    toast("回放完成，新增 " + res.run.proposals_created + " 条，刷新 " + res.run.proposals_updated + " 条，未自动发布");
+  } catch (error) {
+    toast(error.message || "合成测试失败");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "运行 160 条合成测试";
+  }
+});
 
 $("#evo-run").addEventListener("click", async () => {
   const btn = $("#evo-run");

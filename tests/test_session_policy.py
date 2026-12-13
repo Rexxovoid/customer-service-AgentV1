@@ -191,7 +191,7 @@ def test_anonymous_quality_binding_preserves_count_and_attempt_history(tmp_path)
     second = consult(graph, "补充订单 DEMO-HP-O-0004")
     assert second["support_question_count"] == 1
     assert first["support_problem_key"] == second["support_problem_key"]
-    assert "不重复推荐" in second["messages"][-1].text
+    assert "不用重复试" in second["messages"][-1].text
 
 
 def test_trusted_completion_is_the_only_after_sales_flag(tmp_path):

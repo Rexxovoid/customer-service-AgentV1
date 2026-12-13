@@ -3,6 +3,7 @@ from pathlib import Path
 
 from orderagent.repositories.json_records import load_records
 from orderagent.schemas.support_schema import SupportKnowledge, SupportQuery
+from orderagent.support_symptoms import symptom_label
 
 
 def normalize_issue(text: str) -> str:
@@ -36,6 +37,21 @@ class JsonSupportRepository:
                 published, weights = [], {}
         return self.match(query, published, weights)
 
+    def find_experience(self, query: SupportQuery) -> SupportKnowledge | None:
+        """只把同一检索规则选中的适用经验交给远端选择器，不复用澄清或已给方案。"""
+        row = self.find(query)
+        if (
+            row
+            and row.data_origin == "evolved_experience"
+            and row.id not in self._by_id
+            and row.source.get("proposal_id") == row.id
+            and row.source.get("handling") == "basic_troubleshooting"
+            and row.answer not in query.attempted_solutions
+            and len(row.answer) <= 2500
+        ):
+            return row
+        return None
+
     @property
     def static_records(self):
         return tuple(self._records)
@@ -44,12 +60,25 @@ class JsonSupportRepository:
         """在线检索和离线回放共用匹配规则。快照由调用者提供，不修改知识。"""
         issue = normalize_issue(query.issue)
         environment = query.environment.casefold()
+        symptom = symptom_label(query.category, query.issue) if published else None
         related = None
         records = list(self._records)
         if query.task != "quality":
             published, weights = [], {}
         existing_ids = {r.id for r in records}
+        exact_static = (
+            {
+                row.id
+                for row in self._records
+                if row.category == query.category and normalize_issue(row.question) == issue
+            }
+            if published
+            else set()
+        )
         for item in published:
+            # 宽泛别名不能抢占另一条已有知识的完整问题标题。
+            if exact_static and item.source.get("target_knowledge_id") not in exact_static:
+                continue
             if item.id not in existing_ids:
                 # 旧草案可能尚未保存排除项，当前静态知识收紧条件也必须立即生效。
                 target = self._by_id.get(item.source.get("target_knowledge_id"))
@@ -86,6 +115,28 @@ class JsonSupportRepository:
         for row in ordered:
             if row.category != query.category:
                 continue
+            if row.data_origin == "evolved_experience":
+                # 防止“麦克风没声音”触发播放无声经验，或将普通排查套到异常发热场景。
+                if symptom and row.source.get("symptom") not in {None, "", symptom}:
+                    continue
+                if any(
+                    term in issue + environment
+                    for term in (
+                        "鼓包",
+                        "冒烟",
+                        "发烫",
+                        "过热",
+                        "烫手",
+                        "烧糊",
+                        "焦味",
+                        "烧焦",
+                        "异味",
+                        "漏液",
+                        "进水",
+                        "起火",
+                    )
+                ):
+                    continue
             if any(term.casefold() in environment for term in row.incompatible_context):
                 continue
             if not any(

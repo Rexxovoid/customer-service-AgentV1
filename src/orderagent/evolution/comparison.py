@@ -48,6 +48,8 @@ def compare_retrieval(path, published, weights, candidate, item, min_users, rank
         before = lookup(text, env, published)
         new = lookup(text, env, after)
         regressions += new == candidate.id and before != candidate.id
+    holdout = item["metrics"].get("holdout", [])
+    holdout_hits = sum(lookup(text, environment, after) == candidate.id for text in holdout)
     users = item["metrics"].get("user_count", 0)
     reasons = []
     if item["metrics"].get("expires_at", 0) <= time.time():
@@ -56,6 +58,10 @@ def compare_retrieval(path, published, weights, candidate, item, min_users, rank
         reasons.append("问题或别名过短")
     if users < min_users:
         reasons.append("独立用户不足，请重新分析")
+    if item["fingerprint"].startswith("synthetic:") and (
+        not holdout or holdout_hits != len(holdout)
+    ):
+        reasons.append("合成测试未通过，请核对留出问法和别名")
     if not after_hits:
         reasons.append("未命中目标样本，请核对别名和环境")
     if regressions:
@@ -65,6 +71,8 @@ def compare_retrieval(path, published, weights, candidate, item, min_users, rank
         "reasons": reasons,
         "user_count": users,
         "positive_count": len(positives),
+        "holdout_hits": holdout_hits,
+        "holdout_count": len(holdout),
         "control_count": len(controls),
         "before_hits": before_hits,
         "candidate_hits": after_hits,

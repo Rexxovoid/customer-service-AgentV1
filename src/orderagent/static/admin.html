@@ -70,13 +70,19 @@
           <button type="button" class="btn primary" id="evo-run">运行演化分析</button>
         </div>
         <div class="controls">
+          <button type="button" class="btn" id="evo-rehearse">运行 160 条合成测试</button>
           <button type="button" class="btn" id="evo-export">导出 RAGFlow 文档</button>
           <button type="button" class="btn" id="evo-refresh">刷新数据</button>
         </div>
       </section>
 
       <p class="sandbox-hint" id="evo-policy"></p>
-      <p class="sandbox-hint">发布前自动对比本地检索结果。对比不衡量真实解决率。发布到 RAGFlow 仍需导出并同步文档。</p>
+      <details id="rehearsal" hidden>
+        <summary id="rehearsal-summary"></summary>
+        <p class="sandbox-hint">合成咨询只生成待审草案，不计入买家人数、解决率或权重。留出问法未参与生成。这里验证的是本地检索，未经真实买家验证。已有同主题草案只做匹配检查。</p>
+        <div id="rehearsal-results" class="proposal-evidence"></div>
+      </details>
+      <p class="sandbox-hint">批准后，下一次匹配的质量咨询就能使用这条经验，接入 RAGFlow 也无需导出。最终采用取决于证据和适用条件。回滚只撤下本地经验，已上传的云端文档需另行处理。</p>
 
       <nav class="tabs" role="tablist">
         <button type="button" class="tab active" data-tab="proposals" role="tab" aria-selected="true">经验草案与审核 <em id="tab-count-proposals">0</em></button>
@@ -124,7 +130,7 @@
         <div class="sandbox-grid">
           <form class="sandbox-form" id="sandbox-form">
             <h3>沙盒试查（只读，不写入业务状态）</h3>
-            <p class="sandbox-hint">直接调用本地排查检索器（融合当前已发布经验与排序权重），发布、修改或回滚经验后可立刻验证命中结果。</p>
+            <p class="sandbox-hint">直接调用本地排查检索器（融合当前已发布经验与排序权重），可验证发布、修改和回滚。这里不请求云端，也不代表模型最终会采用。</p>
             <label>
               <span>商品品类</span>
               <select id="sim-category">

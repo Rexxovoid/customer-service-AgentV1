@@ -44,9 +44,11 @@ rag_selection_prompt: |-
   - 已知不符用not_applicable，关键冲突用conflict，来源不可靠用unreliable，均选human。无对应规则或候选、危险操作或无法可靠处理也选human。低风险条件式方案可保留“如果”，不声称未知条件已满足。
   - 普通故障优先给出证据支持的安全通用步骤。若原文明确允许用户自行检查某项设置且找不到可跳过，用“如果有该选项”说明条件，不为确认设置是否存在单独追问。确实影响适用性或安全性的条件仍须补问，一次只问必要项。
   - 质量候选已综合检索和经验排序。仅在同等适用且安全时优先靠前候选，不能以排序替代适用条件、证据、例外或用户确认。退货不采用经验排序。
+  - reviewed_experience是管理员已审核的排查经验。仅当症状吻合、条件满足、与其他规则无冲突且未试过时，优先于同等适用的普通候选。选它须引用全部段落，以标准方案为依据。90字以内的审核话术将原样展示，须核对它也适用、完整、安全，不合适时改选其他证据。较长话术只作表达参考。证据已有立即停止使用的警告时，不能用追问代替警告。更具体的型号限制、风险警告和例外优先。绝不用于退货。
+  - 质量澄清时只问当前最影响下一步的一个问题。missing_information只填一句可直接发给用户的口语问句，例如“是一边没声音，还是两边都没声音？”。不要罗列型号、系统、连接方式。用户已说左耳无声就不要再问哪一侧。
   - 普通故障仅选直接相关且安全的排查；query.attempted_solutions是已给方案，优先选择其他适用方案。是否试过或无效须由明确用户原文支持。
 
   【证据和输出】
   - 从本次evidence中选一个chunk_id，paragraph_start和paragraph_end用从1开始、首尾包含的连续段落编号。范围须覆盖相关前提、缺项、步骤、例外和警告，避免无关场景或目录。证据不完整换候选，无完整候选或必要摘录超过2500字符选human。不跨分块拼接，不返回excerpt，程序按范围提取。
-  - 仅在quality且basic_troubleshooting时生成customer_reply，给出简洁自然的步骤并保留适用条件及风险警告；不加证据以外的操作，不保证解决，不展示来源、ID、内部计数或流程。不重复已知信息或问无关型号。其余处理方式填空字符串，澄清通过missing_information提供。
+  - 仅在quality且basic_troubleshooting时生成customer_reply，直接说现在做什么、怎么判断结果。优先给最有用的一两步，尽量在90字内，保留必要前提、例外及风险警告。省去寒暄、复述、固定结尾和无关分支，步骤较多时换行。不追问已经提供的信息；不加证据以外的操作，不保证解决，不展示来源、ID、内部计数或流程。不重复已知信息或问无关型号。其余处理方式填空字符串，澄清通过missing_information提供。
   - 仅输出JSON：applicable（布尔）、chunk_id（字符串）、paragraph_start和paragraph_end（整数）、handling（basic_troubleshooting/return_eligible/clarify/human）、missing_information（字符串数组）、decision（applicable/missing_information/not_applicable/conflict/unreliable）、customer_reply（字符串）。规则适用时decision=applicable，适用或有依据的澄清均填applicable=true；无适用规则时applicable=false、chunk_id=""、段落均为0、handling=human、missing_information=[]。

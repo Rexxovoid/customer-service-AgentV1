@@ -89,6 +89,26 @@ def transfer_support(state, context, thread_id, reason, gateway, *, topic="quali
     }
 
 
+def quality_question(fields: list[str]) -> str:
+    """一次只展示一个必要问题，完整缺项仍留在结构化结果供后续核对。"""
+    text = next((s.strip() for s in fields if s.strip()), "")
+    text = re.sub(r"^(?:还需要确认|请确认|请问|需核对的条件)[：:，, ]*", "", text)
+    text = re.split(r"[？?]", text, maxsplit=1)[0].strip(" ，,、。；;！!")
+    if not text:
+        return ""
+    if text.startswith("设备型号、系统或连接环境；"):
+        return "这款设备的具体型号是什么？"
+    if " / " in text:
+        return f"你用的是{text.replace(' / ', '或')}吗？"
+    if text in {"系统", "使用系统", "操作系统", "设备系统"}:
+        return "你用的设备是什么系统？"
+    if text in {"型号", "品牌型号", "设备型号", "产品型号"}:
+        return "这款设备的具体型号是什么？"
+    if text in {"连接方式", "当前连接方式"}:
+        return "你是怎么连接这台设备的？"
+    return text + "？"
+
+
 def support_reply(state) -> str:
     """展示当前主题的确定性回复，不混用其他问题的旧结果。"""
     if state.get("support_handoff"):
@@ -487,15 +507,14 @@ def create_support_tools(
             return handoff(runtime, state, "规则冲突或知识不支持自动排查")
         advice = knowledge.model_dump(mode="json")
         if handling == "clarify":
-            if not knowledge.missing_information:
+            message = quality_question(knowledge.missing_information)
+            if not message:
                 return handoff(runtime, state, "相关规则缺少可核实的澄清条件")
-            message = "还需要确认：" + "、".join(knowledge.missing_information) + "。"
             phase = "awaiting_information"
         elif knowledge.answer in attempts:
-            message = (
-                "这些步骤已经提供过，不重复推荐。"
-                "本次没有查到其他有依据的方案，也可选择人工继续核查。"
-            )
+            message = "刚才的办法先不用重复试了。"
+            if state["support_question_count"] < SUGGEST_HANDOFF_FROM:
+                message += "需要我帮你转人工继续看看吗？"
             phase = "awaiting_information"
         else:
             message = knowledge.customer_reply.strip()

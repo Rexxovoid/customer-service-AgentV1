@@ -9,6 +9,7 @@ from orderagent.evolution.comparison import compare_retrieval
 from orderagent.repositories.sqlite import connect_sqlite
 from orderagent.repositories.support_repository import normalize_issue
 from orderagent.schemas.support_schema import SupportKnowledge
+from orderagent.support_symptoms import KNOWN_SYMPTOMS
 
 PROPOSAL_STATUSES = frozenset({"draft", "published", "rejected", "rolled_back"})
 REVIEW_ACTIONS = frozenset({"preview", "publish", "reject", "rollback", "update"})
@@ -171,7 +172,7 @@ class EvolutionRepository:
                 for r in db.execute(
                     "SELECT fingerprint FROM experience_proposals WHERE sample_count>0"
                 )
-                if r[0] not in fingerprints
+                if r[0] not in fingerprints and not r[0].startswith("synthetic:")
             ]
             db.executemany(
                 "UPDATE experience_proposals SET evidence_summary='[]', metrics='{}',"
@@ -580,6 +581,7 @@ class EvolutionRepository:
             source={
                 "handling": "basic_troubleshooting",
                 "proposal_id": item["id"],
+                "symptom": KNOWN_SYMPTOMS.get(item["fingerprint"].removeprefix("synthetic:"), ""),
                 "target_knowledge_id": item["target_knowledge_id"] or "",
                 "version": f"v{item['version']}",
                 "sample_count": str(item["sample_count"]),
@@ -650,11 +652,12 @@ class EvolutionRepository:
         with self.connect() as db:
             return db.execute("SELECT COUNT(*) FROM evolution_runs").fetchone()[0]
 
-    def list_runs(self, limit: int = 20) -> list[dict]:
+    def list_runs(self, limit: int = 20, *, trigger: str | None = None) -> list[dict]:
         with self.connect() as db:
             rows = db.execute(
-                "SELECT * FROM evolution_runs ORDER BY created_at DESC LIMIT ?",
-                (min(max(limit, 1), 100),),
+                "SELECT * FROM evolution_runs WHERE (? IS NULL OR trigger=?) "
+                "ORDER BY created_at DESC LIMIT ?",
+                (trigger, trigger, min(max(limit, 1), 100)),
             ).fetchall()
             result = []
             for row in rows:

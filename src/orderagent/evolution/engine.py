@@ -14,32 +14,88 @@ from pydantic import BaseModel, Field
 from orderagent.evolution.repository import EvolutionRepository
 from orderagent.repositories.issue_repository import issue_facts
 from orderagent.repositories.support_repository import normalize_issue
+from orderagent.support_symptoms import SYMPTOM_PATTERNS, symptom_fingerprint, symptom_label
 
 CATEGORY_LABELS = {"headphones": "耳机", "mice": "鼠标", "keyboards": "键盘"}
 
-# 常见售后症状归一化规则：(品类或None, 规范标签, 触发关键词集合)
-SYMPTOM_PATTERNS: list[tuple[str | None, str, tuple[str, ...]]] = [
-    ("headphones", "麦克风无声或收音异常", ("麦克风", "麦没声", "收音", "话筒", "对方听不到")),
-    ("headphones", "音频杂音/电流声/啸叫", ("杂音", "电流声", "啸叫", "底噪", "爆音", "沙沙")),
-    ("headphones", "降噪异常或通透失效", ("降噪", "通透", "耳压")),
-    (
-        "headphones",
-        "单耳或整体无声音",
-        ("没声", "没声音", "无声", "没有声音", "左耳", "右耳", "单耳"),
+# 仅作待审草案，不能绕过独立用户、回放对比和人工审核。
+DRAFT_GUIDES = {
+    "单耳或整体无声音": (
+        (
+            "没声音",
+            "没有声音",
+            "单侧无声",
+            "单耳无声",
+            "不出声",
+            "听不见",
+            "听不到声音",
+            "只有一边响",
+        ),
+        "只有一边没声的话，看看设备的左右声道平衡是否居中。找不到就别改其他设置。如果两边都没声，先看看声音是不是输出到了这副耳机。",
     ),
-    ("mice", "按键双击/连击", ("双击", "连击", "点一下变两下", "误触")),
-    ("mice", "滚轮回滚或失灵", ("滚轮", "回滚", "滑轮", "上下跳")),
-    ("mice", "指针漂移/卡顿/跳帧", ("漂移", "卡顿", "跳帧", "丢帧", "传感器", "光头", "移动不了")),
-    ("keyboards", "按键无响应或失灵", ("失灵", "没反应", "按不动", "触发不了", "坏键", "不灵敏")),
-    ("keyboards", "按键连击或串键", ("连击", "双击", "串键", "乱码", "自动输入")),
-    ("keyboards", "背光或指示灯异常", ("背光", "灯不亮", "rgb", "灯光", "指示灯")),
-    (
-        None,
-        "连接断开/无法配对",
-        ("断连", "断开", "连不上", "配对", "蓝牙", "接收器", "2.4g", "掉线"),
+    "麦克风无声或收音异常": (
+        (
+            "麦克风没声",
+            "麦克风没有声音",
+            "麦克风收不到声音",
+            "麦没声",
+            "收音好小",
+            "话筒没声",
+            "对方听不到",
+            "别人听不见",
+            "听不到我",
+        ),
+        "先看看通话里有没有开静音。如果能选输入设备，确认选的是你正在用的麦克风。",
     ),
-    (None, "充电异常/续航衰减", ("充不进", "充电", "掉电", "续航", "电量", "开不了机", "没电")),
-]
+    "音频杂音/电流声/啸叫": (
+        ("有杂音", "电流声", "啸叫", "底噪", "爆音", "沙沙", "滋滋", "有噪音"),
+        "声音刺耳就先摘下耳机，别继续试听。记下刚才用的应用和出现杂音的时间，方便进一步排查。",
+    ),
+    "降噪异常或通透失效": (
+        ("降噪没", "降噪失效", "降噪不", "通透没", "通透失效", "通透不", "降噪突然", "降噪变"),
+        "如果耳机支持模式切换，先看一下现在选的是降噪还是通透。耳朵不舒服就先摘下来。",
+    ),
+    "按键双击/连击": (
+        (
+            "双击",
+            "连击",
+            "点一下变两下",
+            "点一次变两次",
+            "点一下算两下",
+            "点一下开两次",
+            "点一下变成两下",
+        ),
+        "试着在另一个应用里单击一次，看看也会触发两次吗？测试时避开付款、删除这类按钮。",
+    ),
+    "滚轮回滚或失灵": (
+        ("滚轮回", "滚轮没反应", "滚轮失灵", "回滚", "上下跳", "滚轮乱", "滑轮失灵", "滚轮反"),
+        "换个长网页，慢慢往下滚一格，看看页面还会不会往回跳。",
+    ),
+    "指针漂移/卡顿/跳帧": (
+        ("漂移", "卡顿", "跳帧", "指针不动", "光标不动", "光标乱跑", "指针乱跳", "飘来飘去"),
+        "先把鼠标放到平整、不反光的鼠标垫上，慢慢移动，看看指针能不能跟上。",
+    ),
+    "按键无响应或失灵": (
+        ("按键失灵", "键失灵", "没反应", "按不动", "触发不了", "打不出来", "按了没用", "键不灵敏"),
+        "打开空白记事本，试一下出问题的键，再按旁边的键，看看是个别键没反应，还是整排都不行。",
+    ),
+    "按键连击或串键": (
+        ("连击", "串键", "敲一下出两个", "按一次出两个", "按一下出俩", "自动输入", "双击", "乱码"),
+        "在空白记事本里轻按一次出问题的键，马上松开，看看会不会多出字符。",
+    ),
+    "背光或指示灯异常": (
+        ("背光不亮", "灯不亮", "背光没", "背光失灵", "背光灯", "灯光没", "指示灯不", "灯灭了"),
+        "如果是键盘背光不亮，先看看亮度是不是调到了最低。不同型号的快捷键不一样，找不到就先跳过。",
+    ),
+    "连接断开/无法配对": (
+        ("断连", "连不上", "配对失败", "搜不到", "老是断", "掉线", "配不上", "无法配对"),
+        "如果用的是蓝牙，先看看设备是不是已经连到别的手机或电脑上了。用接收器的话，看看接收器有没有插稳。",
+    ),
+    "充电异常/续航衰减": (
+        ("充不进", "充不上", "充不满", "掉电", "耗电", "不存电", "续航短", "电量掉"),
+        "如果设备发烫、鼓包或有异味，请停止使用和充电。没有这些情况的话，先看接上原装充电线时，电量显示有没有变化。",
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -117,24 +173,9 @@ def infer_category(
 
 def cluster_symptom(category: str, text: str) -> tuple[str, str]:
     """将口语化症状归类为规范标签和稳定指纹，用于跨用户高频聚合。"""
-    low = (text or "").casefold()
-    # 优先区分操作和现象组合，避免仅因提到“蓝牙”就归入断连。
-    concepts = {
-        "headphones": [
-            (r"(只有|就|仅).{0,4}(一只|一边|一侧).{0,5}(响|听|出声)|听不见|听不到声音", "无声")
-        ],
-        "mice": [(r"(点|按).{0,3}(一|1).{0,6}(两|二|2|多次)", "双击")],
-        "keyboards": [(r"(按|敲).{0,3}(一|1).{0,6}(两|二|2|多次)", "连击")],
-    }
-    for pattern, hint in concepts.get(category, []):
-        if re.search(pattern, low):
-            low += hint
-    for target_category, label, keywords in SYMPTOM_PATTERNS:
-        if target_category is not None and target_category != category:
-            continue
-        if any(kw in low for kw in keywords):
-            digest = hashlib.sha256(f"{category}:{label}".encode("utf-8")).hexdigest()[:12]
-            return label, f"cluster:{category}:{digest}"
+    label = symptom_label(category, text)
+    if label:
+        return label, symptom_fingerprint(category, label)
     stem = normalize_issue(sanitize_experience_text(text, max_len=24))[:18] or "其他故障"
     digest = hashlib.sha256(f"{category}:{stem}".encode("utf-8")).hexdigest()[:12]
     return "其他故障（待审核命名）", f"cluster:{category}:{digest}"
@@ -469,10 +510,7 @@ class EvolutionEngine:
             label, fp = entry.label, entry.fingerprint
             if entry.digest in labels:
                 label = labels[entry.digest]
-                fp = (
-                    f"cluster:{category}:"
-                    + hashlib.sha256(f"{category}:{label}".encode()).hexdigest()[:12]
-                )
+                fp = symptom_fingerprint(category, label)
             cluster = cluster_acc.setdefault(
                 fp,
                 {
@@ -587,40 +625,19 @@ class EvolutionEngine:
         label = cluster["label"]
         samples = cluster["samples"]
         question = f"{cat_name}{label}怎么排查？"
-        # 代表样本仅作为审核证据，不把截断的用户原话当作跨用户触发词。
-        aliases = [] if label.startswith(("未命名症状", "其他故障")) else [label]
-        for _, pattern_label, terms in SYMPTOM_PATTERNS:
-            if pattern_label == label:
-                aliases.extend(
-                    term for term in terms if len(term) >= 3 and any(term in s for s in samples)
-                )
-                break
-        aliases = list(dict.fromkeys(aliases))[:8]
-        missing = [
-            f"请确认具体{cat_name}型号、使用系统（Windows/macOS/手机）以及出现问题前的操作或连接方式"
-        ]
-        answer = (
-            f"针对高频售后问题「{cat_name} - {label}」，建议按顺序排查："
-            f"1. 核对连接方式、电量与基础供电状态；"
-            f"2. 在另一台设备或更换接口/线缆进行交叉测试以排除主机环境问题；"
-            f"3. 对照该型号的官方说明核对设备设置；"
-            f"4. 若跨设备复现仍无效，请记录型号与测试现象转人工或按售后规则处理。"
+        # 别名来自审核词表，不把用户原句拼进跨用户回复。未知症状须管理员补充。
+        aliases, reply = DRAFT_GUIDES.get(
+            label, ((), "请描述一下，刚才做什么操作时出现了这个问题？")
         )
-        reply = (
-            f"遇到{cat_name}「{label}」问题，可以先按这几步排查：\n"
-            f"1. 先确认设备电量充足、接口插紧或蓝牙已重新配对；\n"
-            f"2. 换一台电脑/手机或换一个 USB 口测试，确认是不是当前设备环境导致；\n"
-            f"3. 对照您这款设备的官方说明，核对相关设置。\n"
-            f"如果换设备后还是同样问题，告诉我您的具体型号和刚才测试的结果，我帮您进一步判断或转接人工客服。"
-        )
+        aliases = list(aliases) or ([] if label.startswith(("未命名症状", "其他故障")) else [label])
         draft = {
             "question": question,
-            "answer": answer,
+            "answer": reply,
             "customer_reply": reply,
             "applicability": ("通用低风险排查（需管理员审核确认）"),
             "aliases": aliases,
             "required_context": [],
-            "missing_information": missing,
+            "missing_information": [],
         }
         if use_llm and self.model is not None:
             self._refine_draft(
@@ -647,34 +664,22 @@ class EvolutionEngine:
         base_q = (static_meta or {}).get("question") or stat["title"]
         base_a = (static_meta or {}).get("answer") or ""
         aliases = list(dict.fromkeys([base_q, *((static_meta or {}).get("aliases") or [])]))[:8]
-        missing = [
-            "请补充具体型号、连接模式（有线/2.4G/蓝牙）以及已尝试过的排查步骤，以便给出更精准方案"
-        ]
-        answer = (
-            f"针对已有方案 {stat['knowledge_id']}（给出 {stat['advice_count']} 次、"
-            f"解决 {stat['resolved_count']} 次、无效反馈 {stat['feedback_count']} 次、"
-            f"转人工 {stat['handoff_count']} 次）的优化草案："
-            f"在常规基础排查之外，优先核对连接模式与跨设备复现情况，避免重复无效建议；"
-            f"如基础步骤无效，直接收集型号与现象摘要以便快速升级人工。"
-            + (f"（原方案摘要：{base_a[:180]}）" if base_a else "")
-        )
+        # 统计数据仅留在审核面板，用户侧不猜测硬件故障，也不复述失效步骤。
+        label = symptom_label(stat["category"], " ".join(stat.get("samples", [])))
+        guide = DRAFT_GUIDES.get(label)
         reply = (
-            f"关于「{base_q}」，为避免重复无效操作，建议先确认：\n"
-            f"1. 您的设备具体型号和当前连接方式（有线 / 接收器 / 蓝牙）；\n"
-            f"2. 换一台设备或接口后问题是否依然存在；\n"
-            f"3. 如果常规重启/重配对已经试过仍未恢复，很可能是固件或硬件异常，"
-            f"可以直接告诉我测试结果，我为您安排进一步处理。"
+            guide[1] if guide and guide[1] != base_a else "这个问题每次都会出现，还是偶尔才出现？"
         )
         draft = {
             "question": base_q,
-            "answer": answer,
+            "answer": reply,
             "customer_reply": reply,
             "applicability": (static_meta or {}).get("applicability")
             or f"通用低风险排查（优化自 {stat['knowledge_id']}，需管理员审核）",
             "aliases": aliases,
             "required_context": (static_meta or {}).get("required_context") or [],
             "incompatible_context": (static_meta or {}).get("incompatible_context") or [],
-            "missing_information": missing,
+            "missing_information": [],
         }
         if use_llm and self.model is not None:
             self._refine_draft(
@@ -709,6 +714,8 @@ class EvolutionEngine:
         """用脱敏摘要润色草案，失败保留原模板，空缺失项沿用模板提示。"""
         prompt = (
             "你是数码售后知识工程师。请仅基于以下脱敏统计与症状摘要，生成一条保守、低风险、可核查的排查经验草案。"
+            "customer_reply用口语直接给一两步，尽量在90字内。必要条件和警告须完整。"
+            "仅缺关键条件时问一个具体问题，不复述统计、内部标签或已知信息，不猜测硬件损坏。"
             "禁止编造具体型号参数、禁止承诺退货退款资格或绕过售后政策。\n"
             f"类型：{kind}\n品类：{category_name}\n主题：{topic}\n"
             f"统计：{json.dumps(stats, ensure_ascii=False)}\n"
@@ -729,7 +736,7 @@ class EvolutionEngine:
             question=refined.question,
             answer=refined.answer,
             customer_reply=refined.customer_reply,
-            aliases=list(dict.fromkeys([*draft["aliases"], *refined.aliases]))[:8],
+            aliases=list(dict.fromkeys([*draft["aliases"], *refined.aliases]))[:16],
             missing_information=refined.missing_information or draft["missing_information"],
         )
 
@@ -884,6 +891,7 @@ class EvolutionEngine:
         stats = self.evolution.list_stats()
         proposals = self.evolution.list_proposals()
         runs = self.evolution.list_runs(limit=15)
+        latest = self.evolution.list_runs(limit=1, trigger="synthetic")
         counts = {
             "draft": sum(1 for p in proposals if p["status"] == "draft"),
             "published": sum(1 for p in proposals if p["status"] == "published"),
@@ -910,6 +918,7 @@ class EvolutionEngine:
             },
             "frequent_clusters": signals["frequent_clusters"][:30],
             "knowledge_stats": stats,
+            "rehearsal": latest[0] if latest else None,
             "proposals": proposals,
             "runs": runs,
         }
@@ -931,6 +940,7 @@ class EvolutionEngine:
         manifest = []
         for item in published:
             cat_name = CATEGORY_LABELS.get(item["category"], item["category"])
+            source = "合成测试" if item["metrics"].get("synthetic") else "脱敏咨询"
             kind_text = (
                 f"优化已有方案 {item['target_knowledge_id']}"
                 if item["target_knowledge_id"]
@@ -948,6 +958,7 @@ class EvolutionEngine:
                     f"- **必要环境（组间均须满足）**：{required or '无'}",
                     f"- **排除环境**：{'、'.join(item['incompatible_context']) or '无'}",
                     f"- **口语别名**：{'、'.join(item['aliases']) or '无'}",
+                    f"- **样本来源**：{source}",
                     f"- **支撑脱敏案例数**：{item['sample_count']}",
                     f"- **建议补问项**：{'；'.join(item['missing_information']) or '无'}",
                     "",
