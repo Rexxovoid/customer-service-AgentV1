@@ -29,6 +29,13 @@ ISSUE_WRITE_ERROR_CODES = frozenset(
 )
 
 
+def memory_event_key(conversation, message_id, kind):
+    """消息 ID 只在会话内唯一。无会话的旧调用仍使用原格式。"""
+    if not conversation:
+        return f"auto:{message_id}:{kind}"
+    return "auto-v2:" + json.dumps([conversation, message_id, kind], separators=(",", ":"))
+
+
 def issue_write_error_code(exc: Exception) -> str:
     """将问题记忆写入异常映射为稳定诊断码，不暴露异常正文。"""
     return str(exc) if str(exc) in ISSUE_WRITE_ERROR_CODES else "ISSUE_MEMORY_WRITE_FAILED"
@@ -123,7 +130,7 @@ def validate_issue_event(message, quote, event_type, relation, issue=None):
             quote,
         )
         outcome = re.search(
-            r"没用|无效|未解决|没解决|没有解决|不行|没声音|恢复正常|正常了|好了|改善", quote
+            r"没用|无效|未解决|没解决|没有解决|不行|没声|没有声|恢复正常|正常了|好了|改善", quote
         )
         named_action = re.search(
             r"声道|平衡|接口|USB|端口|充电|重启|重置|恢复|换|调整|连接|拔|插", quote
@@ -188,7 +195,7 @@ def save_resolution_before_end(repository, context, messages, *, config=None):
             if len(ids) > 1:
                 status, code = "needs_clarification", "ISSUE_ASSOCIATION_AMBIGUOUS"
                 return {"memory_status": status, "code": code}
-        if not target:
+        if not target and not conversation:
             # CLI没有聊天库会话ID时，只认可本线程真实工具结果，不从全用户列表选“最近问题”。
             calls = {c["id"]: c for m in messages if isinstance(m, AIMessage) for c in m.tool_calls}
             targets = set()
@@ -213,9 +220,17 @@ def save_resolution_before_end(repository, context, messages, *, config=None):
             status, code = "needs_clarification", "ISSUE_ASSOCIATION_AMBIGUOUS"
             return {"memory_status": status, "code": code}
         issue = repository.get(user, target)
-        key = f"auto:{current.id}:resolved"
+        key = memory_event_key(conversation, current.id, "resolved")
         digest = hashlib.sha256(current.text.encode()).hexdigest()
-        old = next((e for e in issue["events"] if e["event_key"] == key), None)
+        keys = {key, memory_event_key(None, current.id, "resolved")}
+        old = next(
+            (
+                e
+                for e in issue["events"]
+                if e["conversation_id"] == conversation and e["event_key"] in keys
+            ),
+            None,
+        )
         if old:
             if (
                 old["kind"] != "resolved"

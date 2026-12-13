@@ -17,10 +17,14 @@ CATEGORY_LABELS = {"headphones": "耳机", "mice": "鼠标", "keyboards": "键�
 
 # 常见售后症状归一化规则：(品类或None, 规范标签, 触发关键词集合)
 SYMPTOM_PATTERNS: list[tuple[str | None, str, tuple[str, ...]]] = [
-    ("headphones", "单耳或整体无声音", ("没声音", "无声", "没有声音", "左耳", "右耳", "单耳")),
-    ("headphones", "音频杂音/电流声/啸叫", ("杂音", "电流声", "啸叫", "底噪", "爆音", "沙沙")),
     ("headphones", "麦克风无声或收音异常", ("麦克风", "麦没声", "收音", "话筒", "对方听不到")),
+    ("headphones", "音频杂音/电流声/啸叫", ("杂音", "电流声", "啸叫", "底噪", "爆音", "沙沙")),
     ("headphones", "降噪异常或通透失效", ("降噪", "通透", "耳压")),
+    (
+        "headphones",
+        "单耳或整体无声音",
+        ("没声", "没声音", "无声", "没有声音", "左耳", "右耳", "单耳"),
+    ),
     ("mice", "按键双击/连击", ("双击", "连击", "点一下变两下", "误触")),
     ("mice", "滚轮回滚或失灵", ("滚轮", "回滚", "滑轮", "上下跳")),
     ("mice", "指针漂移/卡顿/跳帧", ("漂移", "卡顿", "跳帧", "丢帧", "传感器", "光头", "移动不了")),
@@ -49,12 +53,15 @@ class DraftRefinement(BaseModel):
 def sanitize_experience_text(text: str, *, max_len: int = 120) -> str:
     """脱敏用户原话片段：剥离订单号、用户ID、手机号、邮箱和长数字，防止跨用户泄露。"""
     cleaned = str(text or "").strip()
-    cleaned = re.sub(r"\bDEMO-[A-Z0-9-]+\b", "[订单/用户号]", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\bdemo_[a-z0-9_-]+\b", "[账号]", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\b[A-Z]{2,}-[A-Z0-9]{1,}-[A-Z0-9-]{2,}\b", "[编号]", cleaned)
-    cleaned = re.sub(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "[邮箱]", cleaned)
-    cleaned = re.sub(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)", "[手机号]", cleaned)
-    cleaned = re.sub(r"(?<!\d)\d{8,20}[Xx]?(?!\d)", "[数字编号]", cleaned)
+    # 中文与拉丁字符都属于 Unicode 单词字符，不能依赖 \b 匹配紧贴中文的订单号。
+    cleaned = re.sub(r"(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", "[邮箱]", cleaned)
+    cleaned = re.sub(r"(?i)demo_[a-z0-9_-]+", "[账号]", cleaned)
+    cleaned = re.sub(r"(?i)DEMO-[A-Z0-9-]+", "[订单/用户号]", cleaned)
+    cleaned = re.sub(r"[A-Z]{2,}-[A-Z0-9]+-[A-Z0-9-]{2,}", "[编号]", cleaned)
+    cleaned = re.sub(
+        r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d[- ]?\d{4}[- ]?\d{4}(?!\d)", "[手机号]", cleaned
+    )
+    cleaned = re.sub(r"\d{8,}[Xx]?", "[数字编号]", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned[:max_len]
 
@@ -93,7 +100,7 @@ def cluster_symptom(category: str, text: str) -> tuple[str, str]:
             return label, f"cluster:{category}:{digest}"
     stem = normalize_issue(sanitize_experience_text(text, max_len=24))[:18] or "其他故障"
     digest = hashlib.sha256(f"{category}:{stem}".encode("utf-8")).hexdigest()[:12]
-    return f"{CATEGORY_LABELS[category]}：{stem}", f"cluster:{category}:{digest}"
+    return "其他故障（待审核命名）", f"cluster:{category}:{digest}"
 
 
 def compute_weight(
@@ -103,12 +110,43 @@ def compute_weight(
     reopen_count: int,
     handoff_count: int,
 ) -> float:
-    """贝叶斯平滑计算方案排序权重（0.50—1.50，中性为1.00），避免极小样本剧烈抖动。"""
+    """贝叶斯平滑计算方案排序权重（0.50—1.50，中性为1.00），分母只计有结果的方案，未知结果不降权。"""
     negatives = feedback_count + reopen_count * 1.2 + handoff_count * 0.8
     positive_rate = (resolved_count + 1.5) / (advice_count + 3.0)
     negative_rate = negatives / (advice_count + 3.0)
     raw = 1.0 + (positive_rate - 0.5) * 0.9 - negative_rate * 0.45
     return round(min(1.5, max(0.5, raw)), 4)
+
+
+def _solution_outcomes(events: list[dict]) -> dict[str, set[str]]:
+    """每个问题内同一知识只计一次。新方案、纠正或交接切断上一方案的归因窗口。"""
+    outcomes: dict[str, set[str]] = {}
+    active = solved_by = None
+    for event in events:
+        kind, payload = event["kind"], event["payload"]
+        if kind == "advice":
+            active = payload.get("knowledge_id")
+            if active:
+                outcomes.setdefault(active, set())
+        elif kind == "resolved":
+            if active:
+                outcomes[active].add("resolved")
+                solved_by = active
+            active = None
+        elif kind == "reopen":
+            if solved_by:
+                outcomes[solved_by].discard("resolved")
+                outcomes[solved_by].add("reopen")
+            solved_by = active = None
+        elif kind == "correction":
+            active = None
+        elif kind == "handoff":
+            if active:
+                outcomes[active].add("handoff")
+            active = None
+        elif active and kind == "feedback" and event["negative"]:
+            outcomes[active].add("feedback")
+    return outcomes
 
 
 class EvolutionEngine:
@@ -141,26 +179,44 @@ class EvolutionEngine:
         return self._analyze_signals(self._load_static_knowledge_index())
 
     def _analyze_signals(self, static_index: dict[str, dict]) -> dict:
-        with self.issues.connect() as db:
-            issue_rows = [
-                dict(r)
-                for r in db.execute("SELECT id, title, status, created_at, updated_at FROM issues")
-            ]
-            event_rows = [
-                dict(r)
-                for r in db.execute(
-                    "SELECT issue_id, kind, payload, created_at "
-                    "FROM issue_events ORDER BY created_at, id"
-                )
-            ]
-
         events_by_issue: dict[str, list[dict]] = defaultdict(list)
-        for row in event_rows:
-            try:
-                payload = json.loads(row["payload"])
-            except ValueError:
-                payload = {}
-            events_by_issue[row["issue_id"]].append({"kind": row["kind"], "payload": payload})
+        with self.issues.connect() as db:
+            # 同一次只读快照，避免分析过程中写入的新事件和旧问题状态混用。
+            db.execute("BEGIN")
+            issue_rows = db.execute("SELECT id, title FROM issues ORDER BY rowid").fetchall()
+            scanned_events = 0
+            for row in db.execute(
+                "SELECT e.issue_id, e.kind, e.payload, e.source FROM issue_events e "
+                "JOIN issues i ON i.id=e.issue_id AND i.user_id=e.user_id "
+                "ORDER BY e.created_at, e.rowid"
+            ):
+                scanned_events += 1
+                try:
+                    payload = json.loads(row["payload"])
+                except ValueError:
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                kind = row["kind"]
+                if kind == "resolved" and not (
+                    row["source"] == "user_action"
+                    or (
+                        row["source"] == "user_statement"
+                        and payload.get("resolution_validated") is True
+                    )
+                ):
+                    continue
+                if kind in {"advice", "handoff"} and row["source"] != "tool_result":
+                    continue
+                negative = kind == "feedback" and bool(
+                    re.search(
+                        r"没用|无效|未解决|没解决|没有解决|不行|没声|没有声|没改善|没有改善|没效果|还是不|还不",
+                        payload.get("quote") or payload.get("text") or "",
+                    )
+                )
+                events_by_issue[row["issue_id"]].append(
+                    {"kind": kind, "payload": payload, "negative": negative}
+                )
 
         knowledge_acc: dict[str, dict] = {}
         cluster_acc: dict[str, dict] = {}
@@ -170,12 +226,12 @@ class EvolutionEngine:
 
         for issue in issue_rows:
             evs = events_by_issue.get(issue["id"], [])
-            # 同一问题的每条建议只需对照各类事件的最后位置，避免反复扫描后缀。
+            # 问题解决状态取最后一次经验证的解决或复发，客服关闭不代表解决。
             last_event = {event["kind"]: i for i, event in enumerate(evs)}
-            is_resolved = "resolved" in last_event or issue["status"] == "resolved"
+            is_resolved = last_event.get("resolved", -1) > last_event.get("reopen", -1)
             is_handoff = "handoff" in last_event
             is_reopen = "reopen" in last_event
-            issue_feedbacks = sum(1 for e in evs if e["kind"] == "feedback")
+            issue_feedbacks = sum(e["negative"] for e in evs)
             feedback_total += issue_feedbacks
             if is_resolved:
                 resolved_issues += 1
@@ -198,15 +254,11 @@ class EvolutionEngine:
                 explicit=first_advice.get("category"),
             )
 
-            # 统计各knowledge_id的后续效果
-            seen_kids: set[str] = set()
-            for idx, ev in enumerate(evs):
-                if ev["kind"] != "advice":
-                    continue
+            outcomes = _solution_outcomes(evs)
+            for ev in advice_events:
                 kid = ev["payload"].get("knowledge_id")
-                if not kid or kid in seen_kids:
+                if not kid or kid in knowledge_acc:
                     continue
-                seen_kids.add(kid)
                 meta = static_index.get(kid, {})
                 item_cat = (
                     ev["payload"].get("category")
@@ -214,36 +266,45 @@ class EvolutionEngine:
                     or infer_category(joined_text, knowledge_id=kid)
                     or ""
                 )
-                stat = knowledge_acc.setdefault(
-                    kid,
-                    {
-                        "knowledge_id": kid,
-                        "category": item_cat,
-                        "title": meta.get("question")
-                        or sanitize_experience_text(
-                            ev["payload"].get("customer_reply") or ev["payload"].get("text") or kid,
-                            max_len=60,
-                        ),
-                        "advice_count": 0,
-                        "resolved_count": 0,
-                        "feedback_count": 0,
-                        "reopen_count": 0,
-                        "handoff_count": 0,
-                    },
-                )
+                knowledge_acc[kid] = {
+                    "knowledge_id": kid,
+                    "category": item_cat,
+                    "title": meta.get("question")
+                    or sanitize_experience_text(
+                        ev["payload"].get("customer_reply") or ev["payload"].get("text") or kid,
+                        max_len=60,
+                    ),
+                    "advice_count": 0,
+                    "outcome_count": 0,
+                    "resolved_count": 0,
+                    "feedback_count": 0,
+                    "reopen_count": 0,
+                    "handoff_count": 0,
+                }
+            for kid, observed in outcomes.items():
+                stat = knowledge_acc[kid]
                 stat["advice_count"] += 1
-                if last_event.get("resolved", -1) > idx or (is_resolved and idx == len(evs) - 1):
-                    stat["resolved_count"] += 1
-                if last_event.get("feedback", -1) > idx:
-                    stat["feedback_count"] += 1
-                if last_event.get("reopen", -1) > idx:
-                    stat["reopen_count"] += 1
-                if last_event.get("handoff", -1) > idx:
-                    stat["handoff_count"] += 1
+                if observed:
+                    stat["outcome_count"] += 1
+                for kind in observed:
+                    stat[f"{kind}_count"] += 1
 
             # 跨用户症状聚类（仅品类明确的问题）
             if category:
                 primary_text = statements[0] if statements else issue["title"]
+                # 明确纠正症状后按新描述聚类，单纯修正型号时保留故障线索。
+                for event in reversed(evs):
+                    if event["kind"] == "correction":
+                        correction = event["payload"].get("quote") or event["payload"].get(
+                            "text", ""
+                        )
+                        correction = re.split(r"而是|改成|应为|说错了[，, ]*是", correction)[-1]
+                        if any(
+                            kw in correction for _, _, words in SYMPTOM_PATTERNS for kw in words
+                        ):
+                            primary_text = correction
+                            category = infer_category(correction) or category
+                        break
                 label, fp = cluster_symptom(category, primary_text)
                 cluster = cluster_acc.setdefault(
                     fp,
@@ -273,7 +334,7 @@ class EvolutionEngine:
                     cluster["reopen_count"] += 1
                 if is_handoff:
                     cluster["handoff_count"] += 1
-                cluster["knowledge_ids"].update(seen_kids)
+                cluster["knowledge_ids"].update(outcomes)
                 sample = sanitize_experience_text(primary_text, max_len=80)
                 if sample and sample not in cluster["samples"] and len(cluster["samples"]) < 4:
                     cluster["samples"].append(sample)
@@ -281,7 +342,7 @@ class EvolutionEngine:
         knowledge_outcomes = []
         for stat in knowledge_acc.values():
             weight = compute_weight(
-                stat["advice_count"],
+                stat["outcome_count"],
                 stat["resolved_count"],
                 stat["feedback_count"],
                 stat["reopen_count"],
@@ -290,7 +351,9 @@ class EvolutionEngine:
             knowledge_outcomes.append(
                 {
                     **stat,
-                    "resolution_rate": round(stat["resolved_count"] / stat["advice_count"], 3),
+                    "resolution_rate": round(stat["resolved_count"] / stat["outcome_count"], 3)
+                    if stat["outcome_count"]
+                    else None,
                     "weight": weight,
                 }
             )
@@ -300,7 +363,14 @@ class EvolutionEngine:
         for c in cluster_acc.values():
             res_rate = round(c["resolved_count"] / c["issue_count"], 3)
             handoff_rate = round(c["handoff_count"] / c["issue_count"], 3)
-            blind_spot = c["advice_count"] == 0 or handoff_rate >= 0.5 or res_rate < 0.4
+            blind_spot = (
+                c["advice_count"] == 0
+                or c["handoff_count"] * 2 >= c["issue_count"]
+                or (
+                    c["resolved_count"] * 5 < c["issue_count"] * 2
+                    and bool(c["feedback_count"] or c["reopen_count"])
+                )
+            )
             clusters.append(
                 {
                     **c,
@@ -315,7 +385,7 @@ class EvolutionEngine:
         total_issues = len(issue_rows)
         return {
             "scanned_issues": total_issues,
-            "scanned_events": len(event_rows),
+            "scanned_events": scanned_events,
             "resolved_issues": resolved_issues,
             "handoff_issues": handoff_issues,
             "feedback_events": feedback_total,
@@ -329,13 +399,23 @@ class EvolutionEngine:
             "frequent_clusters": clusters,
         }
 
-    def _draft_from_cluster(self, cluster: dict, *, use_llm: bool) -> dict:
+    def _draft_from_cluster(
+        self, cluster: dict, *, use_llm: bool, refinement: dict | None = None
+    ) -> dict:
         """为高频盲区症状生成标准排查经验草案；可选使用现有模型润色，失败自动回退模板。"""
         cat_name = cluster["category_name"]
         label = cluster["label"]
         samples = cluster["samples"]
         question = f"{cat_name}{label}怎么排查？"
-        aliases = list(dict.fromkeys([label, *[s[:20] for s in samples[:3]]]))
+        # 代表样本仅作为审核证据，不把截断的用户原话当作跨用户触发词。
+        aliases = [label]
+        for _, pattern_label, terms in SYMPTOM_PATTERNS:
+            if pattern_label == label:
+                aliases.extend(
+                    term for term in terms if len(term) >= 3 and any(term in s for s in samples)
+                )
+                break
+        aliases = list(dict.fromkeys(aliases))[:8]
         missing = [
             f"请确认具体{cat_name}型号、使用系统（Windows/macOS/手机）以及出现问题前的操作或连接方式"
         ]
@@ -368,6 +448,7 @@ class EvolutionEngine:
         if use_llm and self.model is not None:
             self._refine_draft(
                 draft,
+                refinement=refinement,
                 kind="new_solution",
                 category_name=cat_name,
                 topic=label,
@@ -382,7 +463,7 @@ class EvolutionEngine:
         return draft
 
     def _draft_from_underperforming(
-        self, stat: dict, static_meta: dict | None, *, use_llm: bool
+        self, stat: dict, static_meta: dict | None, *, use_llm: bool, refinement: dict | None = None
     ) -> dict:
         """为高频失效的已有知识生成优化草案，重点补充缺失条件与替代排查路径。"""
         cat_name = CATEGORY_LABELS.get(stat["category"], "数码设备")
@@ -415,11 +496,13 @@ class EvolutionEngine:
             or f"通用低风险排查（优化自 {stat['knowledge_id']}，需管理员审核）",
             "aliases": aliases,
             "required_context": (static_meta or {}).get("required_context") or [],
+            "incompatible_context": (static_meta or {}).get("incompatible_context") or [],
             "missing_information": missing,
         }
         if use_llm and self.model is not None:
             self._refine_draft(
                 draft,
+                refinement=refinement,
                 kind="optimize_existing",
                 category_name=cat_name,
                 topic=base_q,
@@ -444,6 +527,7 @@ class EvolutionEngine:
         topic: str,
         samples: list[str],
         stats: dict,
+        refinement: dict | None = None,
     ) -> None:
         """用脱敏摘要润色草案，失败保留原模板，空缺失项沿用模板提示。"""
         prompt = (
@@ -453,6 +537,8 @@ class EvolutionEngine:
             f"统计：{json.dumps(stats, ensure_ascii=False)}\n"
             f"脱敏用户症状样本：{json.dumps(samples, ensure_ascii=False)}"
         )
+        if refinement is not None:
+            refinement["attempted"] += 1
         try:
             structured = self.model.with_structured_output(DraftRefinement)
             refined = structured.invoke(prompt)
@@ -460,6 +546,8 @@ class EvolutionEngine:
             return
         if refined is None:
             return
+        if refinement is not None:
+            refinement["succeeded"] += 1
         draft.update(
             question=refined.question,
             answer=refined.answer,
@@ -483,6 +571,7 @@ class EvolutionEngine:
                 category=outcome["category"],
                 title=outcome["title"],
                 advice_count=outcome["advice_count"],
+                outcome_count=outcome["outcome_count"],
                 resolved_count=outcome["resolved_count"],
                 feedback_count=outcome["feedback_count"],
                 reopen_count=outcome["reopen_count"],
@@ -493,11 +582,17 @@ class EvolutionEngine:
                 weights_updated += 1
 
         created, updated = 0, 0
+        refinement = {"attempted": 0, "succeeded": 0}
+        protected = self.evolution.protected_fingerprints() if use_llm else set()
         # 1. 高频盲区 -> 新增方案草案
         for cluster in signals["frequent_clusters"]:
             if cluster["issue_count"] < min_frequency or not cluster["blind_spot"]:
                 continue
-            draft = self._draft_from_cluster(cluster, use_llm=use_llm)
+            draft = self._draft_from_cluster(
+                cluster,
+                use_llm=use_llm and cluster["fingerprint"] not in protected,
+                refinement=refinement,
+            )
             action, _ = self.evolution.upsert_proposal(
                 fingerprint=cluster["fingerprint"],
                 kind="new_solution",
@@ -523,18 +618,22 @@ class EvolutionEngine:
         # 2. 高失效已有方案 -> 优化草案
         for outcome in signals["knowledge_outcomes"]:
             category = outcome["category"]
-            if category not in CATEGORY_LABELS or outcome["advice_count"] < min_frequency:
+            if category not in CATEGORY_LABELS or outcome["outcome_count"] < min_frequency:
                 continue
             negatives = (
                 outcome["feedback_count"] + outcome["reopen_count"] + outcome["handoff_count"]
             )
-            if outcome["resolution_rate"] >= 0.5 or negatives < 1:
+            if outcome["resolved_count"] * 2 >= outcome["outcome_count"] or negatives < 1:
                 continue
+            fingerprint = f"optimize:{outcome['knowledge_id']}"
             draft = self._draft_from_underperforming(
-                outcome, static_index.get(outcome["knowledge_id"]), use_llm=use_llm
+                outcome,
+                static_index.get(outcome["knowledge_id"]),
+                use_llm=use_llm and fingerprint not in protected,
+                refinement=refinement,
             )
             action, _ = self.evolution.upsert_proposal(
-                fingerprint=f"optimize:{outcome['knowledge_id']}",
+                fingerprint=fingerprint,
                 kind="optimize_existing",
                 category=category,
                 target_knowledge_id=outcome["knowledge_id"],
@@ -548,6 +647,7 @@ class EvolutionEngine:
                 sample_count=outcome["advice_count"],
                 metrics={
                     "advice_count": outcome["advice_count"],
+                    "outcome_count": outcome["outcome_count"],
                     "resolved_count": outcome["resolved_count"],
                     "feedback_count": outcome["feedback_count"],
                     "reopen_count": outcome["reopen_count"],
@@ -571,6 +671,7 @@ class EvolutionEngine:
             proposals_created=created,
             proposals_updated=updated,
             summary={
+                "refinement": refinement,
                 "overall_resolution_rate": signals["overall_resolution_rate"],
                 "overall_handoff_rate": signals["overall_handoff_rate"],
                 "cluster_count": len(signals["frequent_clusters"]),
@@ -602,7 +703,7 @@ class EvolutionEngine:
                 "tracked_knowledge": len(stats),
                 "tuned_weights": sum(1 for s in stats if abs(float(s["weight"]) - 1.0) > 1e-4),
                 **counts,
-                "run_count": len(runs),
+                "run_count": self.evolution.run_count(),
                 "last_run_at": runs[0]["created_at"] if runs else None,
             },
             "frequent_clusters": signals["frequent_clusters"][:30],
@@ -633,6 +734,7 @@ class EvolutionEngine:
                 if item["target_knowledge_id"]
                 else "高频盲区新增经验"
             )
+            required = "；".join(" / ".join(g) for g in item["required_context"])
             sections.extend(
                 [
                     f"## {item['id']}｜{cat_name}｜{item['question']}",
@@ -641,6 +743,8 @@ class EvolutionEngine:
                     f"- **版本**：v{item['version']}",
                     f"- **类型**：{kind_text}",
                     f"- **适用条件**：{item['applicability']}",
+                    f"- **必要环境（组间均须满足）**：{required or '无'}",
+                    f"- **排除环境**：{'、'.join(item['incompatible_context']) or '无'}",
                     f"- **口语别名**：{'、'.join(item['aliases']) or '无'}",
                     f"- **支撑脱敏案例数**：{item['sample_count']}",
                     f"- **建议补问项**：{'；'.join(item['missing_information']) or '无'}",

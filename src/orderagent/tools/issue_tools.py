@@ -14,6 +14,7 @@ from orderagent.schemas.order_schema import ToolContext
 from orderagent.tools.issue_event_policy import (
     POLICY_VERSION,
     issue_write_error_code,
+    memory_event_key,
     validate_issue_event,
 )
 
@@ -124,6 +125,7 @@ def create_issue_tools(repository):
         用户口述未核验，不写购买、权限、确认或退款终态。
         本工具单独调用；后续判断需要本轮纠正或反馈时，等实际保存结果再继续。
         实际保存失败可按本轮已知信息继续业务，不能重跑业务或宣称记忆已更新。
+        所有引用均须来自本轮，不在text、quote或association_quote中包含密码或访问凭据。
         写入参数text是原文，不是检索描述或总结。最简单令text=quote=本轮准确连续片段，
         不加“用户已”等原文没有的字；已有issue_id仍需本轮association_quote。
         用户说“还没试、打算周末再试”也是supplement/same，即使不再排查也先保存再答复。
@@ -202,23 +204,24 @@ def create_issue_tools(repository):
             issue = None
             if issue_id:
                 issue = repository.get(runtime.context.user_id, issue_id)
-                if (
-                    relation == "new"
-                    or not association_quote
-                    or association_quote not in current.text
-                ):
+                if relation == "new" or not association_quote:
                     status = "ISSUE_ASSOCIATION_EVIDENCE_REQUIRED"
                     return {"ok": False, "code": status, "memory_status": "not_saved"}
             elif relation != "new" or event_type in {"resolved", "reopen"}:
                 status = "ISSUE_ID_REQUIRED"
                 return {"ok": False, "code": status, "memory_status": "not_saved"}
+            if association_quote and association_quote not in current.text:
+                status = "ISSUE_ASSOCIATION_EVIDENCE_REQUIRED"
+                return {"ok": False, "code": status, "memory_status": "not_saved"}
             if any(
-                marker in text.lower()
+                marker in field.casefold()
+                for field in (quote, association_quote)
                 for marker in ("api_key", "password", "bearer ", "cookie", "密码", "支付密码")
             ):
                 status = "MEMORY_SENSITIVE_TEXT_REJECTED"
                 return {"ok": False, "code": status, "memory_status": "not_saved"}
-            key = f"auto:{current.id}:{event_type}"
+            conversation = runtime.context.conversation_id
+            key = memory_event_key(conversation, current.id, event_type)
             payload = {
                 "text": text,
                 "quote": quote,
@@ -231,8 +234,15 @@ def create_issue_tools(repository):
             }
             with repository.connect() as db:
                 old = db.execute(
-                    "SELECT * FROM issue_events WHERE user_id=? AND event_key=?",
-                    (runtime.context.user_id, key),
+                    "SELECT * FROM issue_events WHERE user_id=? AND conversation_id IS ? "
+                    "AND event_key IN (?,?) ORDER BY event_key=? DESC LIMIT 1",
+                    (
+                        runtime.context.user_id,
+                        conversation,
+                        key,
+                        memory_event_key(None, current.id, event_type),
+                        key,
+                    ),
                 ).fetchone()
                 if (
                     event_type == "resolved"

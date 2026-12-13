@@ -904,13 +904,26 @@ def create_web_app(
             try:
                 issue = issues.linked(session.user_id, conversation)
                 if issue:
-                    support = result.get("support_result", {})
-                    kind = (
-                        "handoff"
-                        if handoff and handoff.status == "connected"
-                        else support.get("action")
-                    )
-                    # advice已由质量工具统一保存，网页不再重复登记或补做失败写入。
+                    # 检查点可能残留上轮澄清。只记录本轮真实质量工具结果和成功的质量交接。
+                    kind = None
+                    support = {}
+                    if handoff:
+                        if (
+                            handoff.status == "connected"
+                            and result.get("support_handoff_topic") == "quality"
+                        ):
+                            kind = "handoff"
+                    else:
+                        for msg in reversed(result["messages"]):
+                            if isinstance(msg, HumanMessage):
+                                break
+                            if isinstance(msg, ToolMessage) and msg.name == "query_quality_support":
+                                artifact = msg.artifact or {}
+                                if artifact.get("ok"):
+                                    support = artifact.get("data") or {}
+                                    if support.get("action") == "clarification":
+                                        kind = "clarification"
+                                break
                     if kind in {"handoff", "clarification"}:
                         issues.append(
                             session.user_id,
@@ -1081,9 +1094,11 @@ def create_web_app(
             result = runner.run_evolution(
                 min_frequency=body.min_frequency, use_llm=llm_used, trigger="web_admin"
             )
+            refinement = result["run"]["summary"]["refinement"]
             return {
                 "run": result["run"],
-                "llm_fallback": bool(body.use_llm and not llm_used),
+                "llm_fallback": bool(body.use_llm and not llm_used)
+                or refinement["attempted"] > refinement["succeeded"],
                 "overview": evolution_engine.overview(),
             }
         finally:

@@ -24,6 +24,10 @@ class IssueRepository:
               source TEXT NOT NULL,conversation_id TEXT,message_id TEXT,created_at REAL NOT NULL,
               UNIQUE(user_id,event_key));
             CREATE INDEX IF NOT EXISTS issue_user ON issues(user_id,updated_at);
+            CREATE INDEX IF NOT EXISTS issue_event_history
+              ON issue_events(user_id,issue_id,created_at);
+            CREATE INDEX IF NOT EXISTS issue_event_conversation
+              ON issue_events(user_id,conversation_id,issue_id);
             CREATE TABLE IF NOT EXISTS issue_links (
               conversation_id TEXT PRIMARY KEY,user_id TEXT NOT NULL,issue_id TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS remembered_orders (
@@ -39,7 +43,8 @@ class IssueRepository:
             return [
                 dict(r)
                 for r in db.execute(
-                    "SELECT * FROM issues WHERE user_id=? ORDER BY updated_at DESC LIMIT ?",
+                    "SELECT * FROM issues WHERE user_id=? "
+                    "ORDER BY updated_at DESC,rowid DESC LIMIT ?",
                     (user, min(max(limit, 1), 50)),
                 )
             ]
@@ -72,7 +77,7 @@ class IssueRepository:
                 json.loads(r[0])
                 for r in db.execute(
                     "SELECT payload FROM remembered_orders WHERE user_id=? "
-                    "ORDER BY updated_at DESC LIMIT 10",
+                    "ORDER BY updated_at DESC,rowid DESC LIMIT 10",
                     (user,),
                 )
             ]
@@ -86,6 +91,18 @@ class IssueRepository:
                 (conversation, user, issue),
             )
 
+    def start_independent_issue(self, user, conversation, message):
+        """切换独立故障时，仅保留本轮已经写入并关联的新问题，不删除旧问题事件。"""
+        with self.connect() as db:
+            db.execute(
+                "DELETE FROM issue_links WHERE user_id=? AND conversation_id=? AND NOT EXISTS ("
+                "SELECT 1 FROM issue_events e WHERE e.issue_id=issue_links.issue_id "
+                "AND e.user_id=issue_links.user_id "
+                "AND e.conversation_id=issue_links.conversation_id "
+                "AND e.message_id=? AND e.kind='statement' AND e.source='user_statement')",
+                (user, conversation, message),
+            )
+
     def linked(self, user, conversation):
         with self.connect() as db:
             row = db.execute(
@@ -96,6 +113,7 @@ class IssueRepository:
 
     def get(self, user, issue):
         with self.connect() as db:
+            db.execute("BEGIN")
             row = db.execute(
                 "SELECT * FROM issues WHERE id=? AND user_id=?", (issue, user)
             ).fetchone()
@@ -105,7 +123,7 @@ class IssueRepository:
                 dict(r)
                 for r in db.execute(
                     "SELECT * FROM issue_events WHERE issue_id=? AND user_id=? "
-                    "ORDER BY created_at,id",
+                    "ORDER BY created_at,rowid",
                     (issue, user),
                 )
             ]
@@ -119,7 +137,9 @@ class IssueRepository:
                 "signals": [e for e in events if e["kind"] == "signal"][-3:],
                 "next_step": next(
                     (e["payload"] for e in reversed(events) if e["kind"] == "clarification"), None
-                ),
+                )
+                if row["status"] == "waiting_user"
+                else None,
             }
 
     def append(self, user, issue, kind, payload, source, key, conversation=None, message=None):
@@ -142,7 +162,14 @@ class IssueRepository:
                     same_payload = {k: v for k, v in previous.items() if k != "request_id"} == {
                         k: v for k, v in payload.items() if k != "request_id"
                     }
-                if old["kind"] != kind or not same_payload or (issue and old["issue_id"] != issue):
+                if (
+                    old["kind"] != kind
+                    or not same_payload
+                    or (issue and old["issue_id"] != issue)
+                    or old["source"] != source
+                    or old["conversation_id"] != conversation
+                    or (kind != "service_closed" and old["message_id"] != message)
+                ):
                     raise ValueError("ISSUE_EVENT_KEY_CONFLICT")
                 return old["issue_id"]
             now = time.time()
@@ -153,7 +180,7 @@ class IssueRepository:
                 if not row:
                     raise LookupError("问题不存在或无权访问")
             else:
-                if kind in {"resolved", "reopen"}:
+                if kind in {"resolved", "reopen", "service_closed"}:
                     raise ValueError("ISSUE_ID_REQUIRED")
                 issue = uuid4().hex
                 db.execute(
@@ -187,6 +214,11 @@ class IssueRepository:
                 "clarification": "waiting_user",
                 "reopen": "processing",
             }.get(kind)
+            if kind in {"advice", "feedback", "supplement", "correction"}:
+                db.execute(
+                    "UPDATE issues SET status='processing' WHERE id=? AND status='waiting_user'",
+                    (issue,),
+                )
             if kind == "service_closed" and row["status"] == "user_confirmed_resolved":
                 status = None
             if (

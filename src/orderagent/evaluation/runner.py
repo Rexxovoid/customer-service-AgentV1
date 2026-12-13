@@ -521,6 +521,7 @@ def _run_case(
                     messages,
                     gateway,
                     issue_repository=issue_store,
+                    conversation_id=session_id,
                     user_id=case.user_id,
                 )
                 all_checks.extend(checks)

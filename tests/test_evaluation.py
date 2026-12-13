@@ -115,6 +115,20 @@ def test_issue_checks_read_current_message_database_events_not_tool_calls(tmp_pa
         checks, state, [], EvaluationReturns(), issue_repository=repo, user_id="OTHER"
     )[0]["passed"]
     assert not check_turn(checks, state, [], EvaluationReturns())[0]["passed"]
+    # 另一会话重复使用相同客户端消息号，不得借用上一会话的已解决状态。
+    repo.append(
+        "U", None, "statement", {"text": "耳机又没声了"}, "user_statement", "new", "C2", "M"
+    )
+    other_session = check_turn(
+        checks,
+        state,
+        [],
+        EvaluationReturns(),
+        issue_repository=repo,
+        user_id="U",
+        conversation_id="C2",
+    )
+    assert [row["actual"] for row in other_session] == [False, "processing"]
     state["messages"][0] = HumanMessage(content="谢谢", id="OTHER-MESSAGE")
     assert not check_turn(
         checks, state, [], EvaluationReturns(), issue_repository=repo, user_id="U"

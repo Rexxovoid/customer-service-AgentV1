@@ -108,11 +108,11 @@ function renderOverview() {
   if (!overview) return;
   const m = overview.metrics;
   const cards = [
-    {label: "累计分析问题", value: String(m.scanned_issues), sub: `共 ${m.scanned_events} 条脱敏事件`, cls: ""},
-    {label: "总体解决率", value: pct(m.overall_resolution_rate), sub: `已解决 ${m.resolved_issues} 起`, cls: "ok", ratio: m.overall_resolution_rate},
+    {label: "累计分析问题", value: String(m.scanned_issues), sub: `共 ${m.scanned_events} 条问题事件`, cls: ""},
+    {label: "当前确认解决率", value: pct(m.overall_resolution_rate), sub: `已解决 ${m.resolved_issues} 起`, cls: "ok", ratio: m.overall_resolution_rate},
     {label: "转人工率", value: pct(m.overall_handoff_rate), sub: `转人工 ${m.handoff_issues} · 无效反馈 ${m.feedback_events}`, cls: m.overall_handoff_rate >= 0.4 ? "warn" : "", ratio: m.overall_handoff_rate, warn: true},
     {label: "已调优权重方案", value: `${m.tuned_weights}/${m.tracked_knowledge}`, sub: "Tier 1 自动排序调优", cls: "info"},
-    {label: "已发布生效经验", value: String(m.published), sub: `回滚 ${m.rolled_back} · 驳回 ${m.rejected}`, cls: "ok"},
+    {label: "本地已发布经验", value: String(m.published), sub: `回滚 ${m.rolled_back} · 驳回 ${m.rejected}`, cls: "ok"},
     {label: "待审核草案", value: String(m.draft), sub: m.last_run_at ? `最近分析 ${formatTime(m.last_run_at)}` : "尚未运行分析", cls: m.draft > 0 ? "warn" : ""},
   ];
   $("#admin-kpis").replaceChildren(...cards.map(c => {
@@ -151,6 +151,7 @@ function renderProposals() {
       el("span", "dev-tag", categoryNames[p.category] || p.category),
       el("span", "mono", `v${p.version} · ${p.sample_count} 案例`),
     );
+    if (p.status === "draft" && p.manual_edit) meta.append(el("span", "dev-tag", "保留人工编辑"));
     if (p.target_knowledge_id) meta.append(el("span", "dev-tag", `目标 ${p.target_knowledge_id}`));
     head.append(meta, el("span", "mono", formatTime(p.updated_at)));
 
@@ -158,6 +159,8 @@ function renderProposals() {
     const evBox = el("div", "proposal-evidence");
     (p.evidence_summary || []).forEach(sample => evBox.append(el("span", "", `脱敏样本：${sample}`)));
 
+    if (p.required_context?.length) evBox.append(el("span", "", "必要条件：" + p.required_context.map(g => g.join(" / ")).join("；")));
+    if (p.incompatible_context?.length) evBox.append(el("span", "", "排除环境：" + p.incompatible_context.join("、")));
     const editor = el("div", "proposal-editor");
     const mkField = (labelText, tag, value, full = false) => {
       const lbl = el("label", full ? "full" : "");
@@ -199,7 +202,7 @@ function renderProposals() {
     if (p.status !== "published") {
       const pub = el("button", "btn success small", "批准发布");
       pub.type = "button";
-      pub.addEventListener("click", () => submitReview("publish", "发布并在线生效"));
+      pub.addEventListener("click", () => submitReview("publish", "发布到本地经验库"));
       btns.append(pub);
     }
     const save = el("button", "btn small", "保存修改");
@@ -266,7 +269,7 @@ function renderWeights() {
   if (!rows.length) {
     const tr = el("tr");
     const td = el("td", "", "暂无方案权重记录，请先点击「运行演化分析」。");
-    td.colSpan = 10;
+    td.colSpan = 11;
     tr.append(td);
     tbody.replaceChildren(tr);
     return;
@@ -295,6 +298,7 @@ function renderWeights() {
       el("td", "", categoryNames[s.category] || s.category || "—"),
       el("td", "", s.title),
       el("td", "mono", String(s.advice_count)),
+      el("td", "mono", String(s.outcome_count ?? "—")),
       el("td", "mono", String(s.resolved_count)),
       el("td", "mono", String(s.feedback_count)),
       el("td", "mono", String(s.reopen_count)),
@@ -319,11 +323,13 @@ function renderRuns() {
   }
   tbody.replaceChildren(...rows.map(r => {
     const tr = el("tr");
+    const counts = r.summary?.refinement;
+    const label = counts ? "润色成功 " + counts.succeeded + "/" + counts.attempted : "已启用润色";
     tr.append(
       el("td", "mono", r.id),
       el("td", "mono", formatTime(r.created_at)),
       el("td", "", r.trigger),
-      el("td", "", r.use_llm ? "统计 + LLM" : "离线统计"),
+      el("td", "", r.use_llm ? label : "离线统计"),
       el("td", "mono", String(r.min_frequency)),
       el("td", "mono", String(r.scanned_issues)),
       el("td", "mono", String(r.scanned_events)),
@@ -382,7 +388,7 @@ $("#evo-run").addEventListener("click", async () => {
     overview = res.overview;
     renderOverview();
     const r = res.run;
-    toast(`分析完成：调优权重 ${r.weights_updated} 项，新增草案 ${r.proposals_created} 条${res.llm_fallback ? "（未配模型密钥，已回退离线模板）" : ""}`);
+    toast(`分析完成：调优权重 ${r.weights_updated} 项，新增草案 ${r.proposals_created} 条${res.llm_fallback ? "（未完成的润色已回退到离线模板）" : ""}`);
   } catch (error) {
     toast(error.message || "演化分析失败");
   } finally {
@@ -417,7 +423,7 @@ $("#sandbox-form").addEventListener("submit", async event => {
     });
     const box = $("#sandbox-result");
     if (!res.matched) {
-      box.replaceChildren(el("div", "empty", "未命中任何知识或已发布经验 → 在线 Agent 将按规则转接人工客服。"));
+      box.replaceChildren(el("div", "empty", "本地知识和已发布经验均未命中。远程检索结果可能不同。"));
       return;
     }
     const r = res.result;

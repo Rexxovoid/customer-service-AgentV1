@@ -18,7 +18,7 @@ uv run orderagent-eval run --cases data/evaluation/memory_cases.jsonl --ids E93,
 
 E109检查同句分开保存纠正和反馈，E110检查未尝试／计划不写成反馈，E111检查部分改善／假设／引用不闭环。仍是真实主模型、固定知识，未实际运行不能声称真实模型语义通过。
 
-issue_event的key为事件类型，按当前用户、本轮真实消息ID查SQLite，value为true/false；issue_status的key留空，仅本轮事件唯一关联问题时取当前状态。数据库不可读或缺消息ID不能通过。E95/E106解决可由程序入口保存，不再强求模型重复调用工具；E93/E103/E107仍检查实际保存。
+issue_event的key为事件类型，按当前用户、实际会话ID和本轮真实消息ID查SQLite，value为true/false；issue_status的key留空，仅本轮事件唯一关联问题时取当前状态。数据库不可读或缺消息ID不能通过。E95/E106解决可由程序入口保存，不再强求模型重复调用工具；E93/E103/E107仍检查实际保存。
 
 在evidence.json/diagnostics看memory_diagnostic的提案／校验／保存类型、validation_code及policy_version；数据库看原文、消息摘要和request_id。saved为null或needs_clarification不能当成已保存；on_fail=continue只用于留证。分类仍有模型与规则局限，并行被拒等故障留待独立处理，本期不放宽并行。
 

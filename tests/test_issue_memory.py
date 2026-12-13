@@ -440,3 +440,101 @@ def test_memory_read_is_not_terminal_reply_when_user_wants_solution(tmp_path):
         "recall_issue_memory",
         "query_quality_support",
     ]
+
+
+def test_same_message_id_is_scoped_to_conversation_and_legacy_events_replay(tmp_path):
+    repo = IssueRepository(tmp_path / "chat.sqlite3")
+    _, write = create_issue_tools(repo)
+
+    def send(conversation, text):
+        runtime = SimpleNamespace(
+            context=ToolContext(user_id="u", conversation_id=conversation),
+            state={"messages": [HumanMessage(content=text, id="1")]},
+        )
+        return write.func(runtime, text=text, quote=text)
+
+    first = send("c1", "我的耳机左边没声了")
+    with repo.connect() as db:
+        db.execute("UPDATE issue_events SET event_key='auto:1:statement'")
+    assert send("c1", "我的耳机左边没声了")["memory_status"] == "already_saved"
+    second = send("c2", "我的鼠标老是双击")
+    assert second["ok"] and first["issue_id"] != second["issue_id"]
+    assert repo.linked("u", "c2") == second["issue_id"]
+    assert send("c2", "我的鼠标老是双击")["memory_status"] == "already_saved"
+    assert send("c2", "我的键盘没反应了")["code"] == "ISSUE_EVENT_KEY_CONFLICT"
+
+
+def test_sensitive_quote_and_unverified_association_are_not_persisted(tmp_path):
+    repo = IssueRepository(tmp_path / "chat.sqlite3")
+    _, write = create_issue_tools(repo)
+    text = "密码是测试值，我耳机没声了"
+    runtime = SimpleNamespace(
+        context=ToolContext(user_id="u", conversation_id="c"),
+        state={"messages": [HumanMessage(content=text, id="1")]},
+    )
+    assert (
+        write.func(runtime, text="我耳机没声了", quote=text)["code"]
+        == "MEMORY_SENSITIVE_TEXT_REJECTED"
+    )
+    assert not write.func(
+        runtime, text="我耳机没声了", quote="我耳机没声了", association_quote="另外一笔订单"
+    )["ok"]
+    assert not repo.list("u")
+
+
+@pytest.mark.parametrize("record_new", [True, False])
+def test_independent_quality_issue_never_writes_advice_to_old_problem(tmp_path, record_new):
+    from tests.fake_chat_model import tool_call
+    from tests.test_tool_execution_policy import graph_for, invoke, quality
+
+    text = "另外一副耳机左耳没声音了，播放设备支持声道平衡"
+    call = quality(order="")
+    call.tool_calls[0]["args"]["new_issue"] = True
+    responses = [call]
+    if record_new:
+        responses.insert(
+            0, tool_call("record_issue_memory", {"text": text, "quote": text}, "write")
+        )
+    graph, _, repo = graph_for(tmp_path, responses)
+    user = "DEMO-U-004"
+    key = repo.append(
+        user,
+        None,
+        "statement",
+        {"text": "我的耳机有杂音", "auto_link": True},
+        "user_statement",
+        "old",
+        "C",
+        "old",
+    )
+    invoke(graph, text)
+    assert not repo.get(user, key)["provided_solutions"]
+    selected = repo.linked(user, "C")
+    if record_new:
+        assert selected != key and len(repo.get(user, selected)["provided_solutions"]) == 1
+    else:
+        assert selected is None
+
+
+def test_service_close_without_issue_does_not_create_orphan(tmp_path):
+    repo = IssueRepository(tmp_path / "chat.sqlite3")
+    with pytest.raises(ValueError, match="ISSUE_ID_REQUIRED"):
+        repo.append("u", None, "service_closed", {}, "service_result", "end")
+    assert not repo.list("u")
+
+
+def test_old_clarification_is_not_the_next_step_after_advice(tmp_path):
+    repo = IssueRepository(tmp_path / "chat.sqlite3")
+    issue = repo.append("u", None, "statement", {"text": "耳机没声音了"}, "user_statement", "q")
+    repo.append("u", issue, "clarification", {"text": "连接手机还是电脑？"}, "tool_result", "ask")
+    assert repo.get("u", issue)["next_step"]["text"] == "连接手机还是电脑？"
+    repo.append("u", issue, "supplement", {"text": "我连的电脑"}, "user_statement", "details")
+    repo.append("u", issue, "advice", {"text": "先看看左右声道平衡"}, "tool_result", "a")
+    snapshot = repo.get("u", issue)
+    assert snapshot["next_step"] is None and snapshot["status"] == "processing"
+    assert [event["kind"] for event in snapshot["events"]] == [
+        "statement",
+        "clarification",
+        "supplement",
+        "advice",
+    ]

@@ -281,3 +281,202 @@ def test_concurrent_evolution_creates_one_draft_and_counts_later_feedback(tmp_pa
     assert len(drafts) == 2
     assert sum(r["proposals_created"] for r in runs) == len(drafts)
     assert sum(r["proposals_updated"] for r in runs) == 3 * len(drafts)
+
+
+@pytest.fixture
+def evolution(tmp_path):
+    return EvolutionEngine(
+        IssueRepository(tmp_path / "chat.sqlite3"),
+        EvolutionRepository(tmp_path / "experience.sqlite3"),
+    )
+
+
+def test_credit_belongs_to_latest_solution_and_recurrence_revokes_success(evolution, monkeypatch):
+    monkeypatch.setattr("orderagent.repositories.issue_repository.time.time", lambda: 1000)
+    repo = evolution.issues
+    issue = repo.append(
+        "u", None, "statement", {"text": "我的耳机左边没声音"}, "user_statement", "1"
+    )
+
+    def add(kind, source, **data):
+        repo.append("u", issue, kind, data, source, str(repo.get("u", issue)["version"] + 1))
+
+    add("advice", "tool_result", knowledge_id="HP-A")
+    add("feedback", "user_statement", text="调了声道还是没声音")
+    add("advice", "tool_result", knowledge_id="HP-B")
+    add("resolved", "user_action")
+    rows = {r["knowledge_id"]: r for r in evolution.analyze_signals()["knowledge_outcomes"]}
+    assert rows["HP-A"]["resolved_count"] == 0
+    assert rows["HP-A"]["feedback_count"] == rows["HP-B"]["resolved_count"] == 1
+    add("reopen", "user_statement", text="左边又没声音了")
+    signals = evolution.analyze_signals()
+    assert signals["resolved_issues"] == signals["frequent_clusters"][0]["resolved_count"] == 0
+    rows = {r["knowledge_id"]: r for r in signals["knowledge_outcomes"]}
+    assert rows["HP-A"]["reopen_count"] == rows["HP-B"]["resolved_count"] == 0
+    assert rows["HP-B"]["reopen_count"] == 1
+    add("advice", "tool_result", knowledge_id="HP-C")
+    add("resolved", "user_action")
+    signals = evolution.analyze_signals()
+    assert signals["resolved_issues"] == 1
+    assert [r["knowledge_id"] for r in signals["knowledge_outcomes"] if r["resolved_count"]] == [
+        "HP-C"
+    ]
+
+
+def test_unknown_outcomes_are_neutral_and_handoff_does_not_earn_credit(evolution):
+    repo = evolution.issues
+    for n, feedback in enumerate(["", "重启后好了一些", "重启后恢复正常了", "试过了，没用"]):
+        user = str(n)
+        issue = repo.append(
+            user, None, "statement", {"text": "耳机没声音了"}, "user_statement", "q"
+        )
+        repo.append(user, issue, "advice", {"knowledge_id": "HP-A"}, "tool_result", "a")
+        if feedback:
+            repo.append(user, issue, "feedback", {"text": feedback}, "user_statement", "f")
+        if n == 2:
+            row = evolution.analyze_signals()["knowledge_outcomes"][0]
+            assert row["weight"] == 1 and row["feedback_count"] == row["resolved_count"] == 0
+    repo.append(user, issue, "handoff", {}, "tool_result", "h")
+    repo.append(user, issue, "resolved", {}, "user_action", "r")
+    signals = evolution.analyze_signals()
+    row = signals["knowledge_outcomes"][0]
+    assert signals["resolved_issues"] == 1 and row["resolved_count"] == 0
+    assert row["feedback_count"] == row["handoff_count"] == 1
+    assert row["weight"] < 1
+
+
+def test_chinese_adjacent_identifiers_never_enter_generated_experience(evolution, tmp_path):
+    text = (
+        "我的订单DEMO-HP-O-0004左耳没声音，账号demo_DEMO-U-004邮箱abc@example.com电话138-1234-5678"
+    )
+    evolution.issues.append("u", None, "statement", {"text": text}, "user_statement", "q")
+    evolution.run_evolution(min_frequency=1)
+    (proposal,) = evolution.evolution.list_proposals()
+    evolution.evolution.review_proposal(proposal["id"], "publish")
+    output = (
+        json.dumps(evolution.overview(), ensure_ascii=False)
+        + evolution.export_ragflow(tmp_path)["preview"]
+    )
+    for secret in ("DEMO-HP", "DEMO-U", "abc@", "138-1234"):
+        assert secret not in output
+    assert "左耳没声音" in output
+
+
+def test_admin_draft_survives_reanalysis_and_blank_alias_cannot_match_everything(evolution):
+    repo = evolution.issues
+    repo.append("u", None, "statement", {"text": "我的鼠标滚轮老是回滚"}, "user_statement", "q")
+    evolution.run_evolution(min_frequency=1)
+    (item,) = evolution.evolution.list_proposals()
+    store = evolution.evolution
+    store.review_proposal(item["id"], "update", edits={"answer": "先换台电脑试一下。"})
+    repo.append("v", None, "statement", {"text": "我的鼠标滚轮也老是回滚"}, "user_statement", "q")
+    evolution.run_evolution(min_frequency=1)
+    saved = EvolutionRepository(store.path).get_proposal(item["id"])
+    assert saved["answer"] == "先换台电脑试一下。" and saved["sample_count"] == 2
+    with pytest.raises(ValueError):
+        store.review_proposal(item["id"], "publish", edits={"aliases": ["？？"]})
+    assert store.get_proposal(item["id"])["status"] == "draft"
+
+
+def test_optimized_experience_inherits_incompatible_context(evolution, tmp_path):
+    path = tmp_path / "support.json"
+    _write_support(
+        path,
+        [
+            {
+                "id": "MS-A",
+                "category": "mice",
+                "question": "鼠标左键没反应",
+                "answer": "重新连接接收器",
+                "applicability": "Windows 有线鼠标",
+                "required_context": [["windows"]],
+                "incompatible_context": ["蓝牙"],
+                "source": {"handling": "basic_troubleshooting"},
+                "data_origin": "local",
+            }
+        ],
+    )
+    evolution.support_knowledge_path = path
+    repo = evolution.issues
+    issue = repo.append("u", None, "statement", {"text": "鼠标左键没反应"}, "user_statement", "q")
+    repo.append("u", issue, "advice", {"knowledge_id": "MS-A"}, "tool_result", "a")
+    repo.append("u", issue, "feedback", {"text": "换了接口没用"}, "user_statement", "f")
+    evolution.run_evolution(min_frequency=1)
+    store = evolution.evolution
+    proposal = next(p for p in store.list_proposals() if p["target_knowledge_id"])
+    store.review_proposal(proposal["id"], "publish")
+    lookup = JsonSupportRepository([path], evolution_repository=store)
+    assert (
+        lookup.find(
+            SupportQuery(category="mice", issue="鼠标左键没反应", environment="Windows蓝牙")
+        )
+        is None
+    )
+    assert (
+        lookup.find(
+            SupportQuery(category="mice", issue="鼠标左键没反应", environment="Windows有线")
+        ).id
+        == proposal["id"]
+    )
+
+
+def test_protected_proposal_skips_model_and_failed_refinements_are_counted(evolution):
+    evolution.issues.append(
+        "u", None, "statement", {"text": "我的键盘背光灯不亮了"}, "user_statement", "q"
+    )
+    evolution.model = Mock()
+    invoke = evolution.model.with_structured_output.return_value.invoke
+    invoke.side_effect = RuntimeError
+    run = evolution.run_evolution(min_frequency=1, use_llm=True)["run"]
+    assert run["summary"]["refinement"] == {"attempted": 1, "succeeded": 0}
+    (draft,) = evolution.evolution.list_proposals()
+    evolution.evolution.review_proposal(draft["id"], "publish")
+    run = evolution.run_evolution(min_frequency=1, use_llm=True)["run"]
+    assert run["summary"]["refinement"] == {"attempted": 0, "succeeded": 0}
+    assert invoke.call_count == 1
+
+
+def test_old_schema_preserves_pending_review_and_totals_over_fifteen(evolution):
+    repo = evolution.evolution
+    evolution.issues.append(
+        "u", None, "statement", {"text": "键盘背光不亮了"}, "user_statement", "q"
+    )
+    evolution.run_evolution(min_frequency=1)
+    with repo.connect() as db:
+        db.execute("ALTER TABLE experience_proposals DROP COLUMN manual_edit")
+        db.execute("ALTER TABLE experience_proposals DROP COLUMN incompatible_context")
+        db.execute("ALTER TABLE knowledge_stats DROP COLUMN outcome_count")
+        db.execute("UPDATE experience_proposals SET answer='先调一下背光亮度。'")
+    evolution.evolution = EvolutionRepository(repo.path)
+    for _ in range(15):
+        evolution.run_evolution(min_frequency=1)
+    view = evolution.overview()
+    assert len(view["runs"]) == 15 and view["metrics"]["run_count"] == 16
+    assert view["proposals"][0]["answer"] == "先调一下背光亮度。"
+
+
+def test_corrected_symptom_changes_cluster_and_invalid_resolution_is_ignored(evolution):
+    repo = evolution.issues
+    key = repo.append("u", None, "statement", {"text": "鼠标左键双击了"}, "user_statement", "q")
+    repo.append(
+        "u", key, "correction", {"text": "我说错了，是鼠标滚轮回滚"}, "user_statement", "fix"
+    )
+    repo.append("u", key, "resolved", {}, "user_action", "r")
+    with repo.connect() as db:
+        db.execute("UPDATE issue_events SET source='model' WHERE kind='resolved'")
+    signals = evolution.analyze_signals()
+    assert signals["resolved_issues"] == 0
+    assert "滚轮" in signals["frequent_clusters"][0]["label"]
+
+
+@pytest.mark.parametrize(
+    ("text", "label"),
+    [
+        ("我耳机的麦克风没声音了", "麦克风"),
+        ("我的左耳有电流声", "杂音"),
+        ("右耳的降噪没反应", "降噪"),
+    ],
+)
+def test_specific_symptom_takes_precedence_over_ear_position(evolution, text, label):
+    evolution.issues.append("u", None, "statement", {"text": text}, "user_statement", "q")
+    assert label in evolution.analyze_signals()["frequent_clusters"][0]["label"]

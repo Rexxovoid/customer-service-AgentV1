@@ -23,6 +23,7 @@ class JsonSupportRepository:
             error="故障知识无法加载，请检查文件、字段和重复ID。",
         )
         self._records = list(records.values())
+        self._by_id = records
 
     def find(self, query: SupportQuery) -> SupportKnowledge | None:
         """优先匹配上下文条件更具体的知识，同具体度按经验权重排序，无适用记录返回None。"""
@@ -38,9 +39,31 @@ class JsonSupportRepository:
                 existing_ids = {r.id for r in records}
                 for item in self._evolution.published_knowledge():
                     if item.id not in existing_ids:
+                        # 旧草案可能尚未保存排除项，当前静态知识收紧条件也必须立即生效。
+                        target = self._by_id.get(item.source.get("target_knowledge_id"))
+                        if target:
+                            groups = item.required_context + [
+                                group
+                                for group in target.required_context
+                                if group not in item.required_context
+                            ]
+                            item = item.model_copy(
+                                update={
+                                    "required_context": groups,
+                                    "incompatible_context": list(
+                                        dict.fromkeys(
+                                            [
+                                                *target.incompatible_context,
+                                                *item.incompatible_context,
+                                            ]
+                                        )
+                                    ),
+                                }
+                            )
                         records.append(item)
                         existing_ids.add(item.id)
             except Exception:
+                records = list(self._records)
                 weights = {}
         ordered = sorted(
             records,
@@ -57,7 +80,8 @@ class JsonSupportRepository:
             if any(term.casefold() in environment for term in row.incompatible_context):
                 continue
             if not any(
-                normalize_issue(alias) in issue for alias in [row.question, *row.aliases] if alias
+                term and term in issue
+                for term in map(normalize_issue, [row.question, *row.aliases])
             ):
                 continue
             if row.required_context:

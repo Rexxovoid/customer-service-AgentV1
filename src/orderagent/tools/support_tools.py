@@ -101,7 +101,7 @@ def create_support_tools(
 ) -> list[BaseTool]:
     """通过官方工具和Command实现咨询、交接与结束，不持久化质量登记。"""
 
-    def command(runtime, update, result):
+    def command(runtime, update, result, *, allow_advice_write=True):
         """提交官方状态增量和对应的工具消息。"""
         name = next(
             c["name"]
@@ -125,7 +125,9 @@ def create_support_tools(
                     None,
                 )
                 selected = (
-                    issue_repository.linked(context.user_id, conversation) if conversation else None
+                    issue_repository.linked(context.user_id, conversation)
+                    if conversation and allow_advice_write
+                    else None
                 )
                 if selected and current and current.id:
                     issue_repository.append(
@@ -233,6 +235,7 @@ def create_support_tools(
         多个候选先确认目标或读取明确关联的问题详情，不默认最近一笔；来源不足先核对，不编造来源。
         同一故障未解决时继续用本工具，不能仅因已给方案就人工；不能用商品工具找维修方案。
         首次问题及同问题继续求解is_question=true；只补信息或查询进度为false。
+        独立新故障先单独用record_issue_memory登记本轮statement，未关联时不沿用旧故障方案。
         明确换成新的独立故障才令new_issue=true，不清楚先询问，禁止为规避次数伪造新问题。
         程序计数：第4、5次建议人工，第6次自动人工；补信息不增加次数。
         相关规则缺必要信息时只问缺项；无适用规则、冲突或异常立即人工，不凭常识编方案。
@@ -399,6 +402,19 @@ def create_support_tools(
             support_handoff={},
             support_result={},
         )
+        allow_advice_write = True
+        conversation = getattr(runtime.context, "conversation_id", None)
+        if new_issue and issue_repository is not None and conversation:
+            current = next(
+                (m for m in reversed(state["messages"]) if isinstance(m, HumanMessage)), None
+            )
+            try:
+                issue_repository.start_independent_issue(
+                    runtime.context.user_id, conversation, current.id if current else None
+                )
+            except Exception:
+                # 不能确定新问题的归属时继续业务，但不读取或写入上一个问题的方案。
+                allow_advice_write = False
         key = state["support_problem_key"]
         if key != runtime.state.get("support_problem_key"):
             state["support_advice"] = {}
@@ -408,7 +424,9 @@ def create_support_tools(
             return handoff(runtime, state, "同一质量问题第6次有效求解仍未解决，自动转人工")
         history = {k: list(v) for k, v in state.get("support_advice_history", {}).items()}
         historical = getattr(runtime.context, "historical_attempts", ())
-        if issue_repository is not None and getattr(runtime.context, "conversation_id", None):
+        if new_issue:
+            historical = ()
+        if allow_advice_write and issue_repository is not None and conversation:
             try:
                 selected = issue_repository.linked(
                     runtime.context.user_id, runtime.context.conversation_id
@@ -476,7 +494,9 @@ def create_support_tools(
             support_phase=phase,
             support_result=result,
         )
-        return command(runtime, state, ToolResult(ok=True, data=result))
+        return command(
+            runtime, state, ToolResult(ok=True, data=result), allow_advice_write=allow_advice_write
+        )
 
     @tool("handoff_to_human")
     def handoff_to_human(

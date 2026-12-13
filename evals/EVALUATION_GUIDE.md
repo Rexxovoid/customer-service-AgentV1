@@ -8,7 +8,7 @@
 
 ## E92/E97/E98/E102/E110修复复测
 
-运行`uv run orderagent-eval run --cases data/evaluation/memory_cases.jsonl --ids E92,E97,E98,E102,E110 --repeat 1 --concurrency 1`。每轮ToolContext.conversation_id现在始终等于实际thread_id，单会话也可以登记关联与已给方案；切换仍保留案例数据库、不恢复旧图。
+运行`uv run orderagent-eval run --cases data/evaluation/memory_cases.jsonl --ids E92,E97,E98,E102,E110 --repeat 1 --concurrency 1`。每轮ToolContext.conversation_id等于实际thread_id，issue_event与issue_status按用户、会话和消息ID共同核对，单会话也可以登记关联与已给方案；切换仍保留案例数据库、不恢复旧图。
 
 看memory_diagnostic中的write与provided_advice分别核对用户事件和实际建议；source_failure_reasons定位原文摘录问题。E98机器仅检查格式标签、左右耳/正常词项及工具边界，必须人工确认最初左耳、改为右耳、左耳正常的时间关系；不把“最初：说的是左耳”误判为失败，也不把词项通过当语义证明。E102应读取真实已给方案，不以重新查询知识冒充回忆；E110未尝试补充必须实际保存。
 

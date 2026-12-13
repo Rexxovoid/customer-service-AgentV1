@@ -10,7 +10,9 @@ from orderagent.evaluation.schemas import QualityScore
 from orderagent.prompts.order_prompt import load_prompt
 
 
-def check_turn(checks, state, messages, gateway, *, issue_repository=None, user_id=None):
+def check_turn(
+    checks, state, messages, gateway, *, issue_repository=None, user_id=None, conversation_id=None
+):
     """只检查显式机器断言，不将自然语言规格自动视为已覆盖。"""
     calls = [c for m in messages if isinstance(m, AIMessage) for c in m.tool_calls]
     results = []
@@ -48,8 +50,9 @@ def check_turn(checks, state, messages, gateway, *, issue_repository=None, user_
                             actual = (
                                 db.execute(
                                     "SELECT 1 FROM issue_events "
-                                    "WHERE user_id=? AND message_id=? AND kind=? LIMIT 1",
-                                    (user_id, current.id, check.key),
+                                    "WHERE user_id=? AND conversation_id IS ? "
+                                    "AND message_id=? AND kind=? LIMIT 1",
+                                    (user_id, conversation_id, current.id, check.key),
                                 ).fetchone()
                                 is not None
                             )
@@ -57,8 +60,8 @@ def check_turn(checks, state, messages, gateway, *, issue_repository=None, user_
                             rows = db.execute(
                                 "SELECT DISTINCT i.id,i.status FROM issues i JOIN issue_events e "
                                 "ON i.id=e.issue_id AND i.user_id=e.user_id "
-                                "WHERE e.user_id=? AND e.message_id=?",
-                                (user_id, current.id),
+                                "WHERE e.user_id=? AND e.conversation_id IS ? AND e.message_id=?",
+                                (user_id, conversation_id, current.id),
                             ).fetchall()
                             actual = rows[0]["status"] if len(rows) == 1 else None
                 except sqlite3.Error:

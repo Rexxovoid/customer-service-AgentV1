@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from orderagent.repositories.sqlite import connect_sqlite
+from orderagent.repositories.support_repository import normalize_issue
 from orderagent.schemas.support_schema import SupportKnowledge
 
 PROPOSAL_STATUSES = frozenset({"draft", "published", "rejected", "rolled_back"})
@@ -25,6 +26,7 @@ class EvolutionRepository:
                     category TEXT NOT NULL DEFAULT '',
                     title TEXT NOT NULL DEFAULT '',
                     advice_count INTEGER NOT NULL DEFAULT 0,
+                    outcome_count INTEGER,
                     resolved_count INTEGER NOT NULL DEFAULT 0,
                     feedback_count INTEGER NOT NULL DEFAULT 0,
                     reopen_count INTEGER NOT NULL DEFAULT 0,
@@ -46,6 +48,8 @@ class EvolutionRepository:
                     applicability TEXT NOT NULL,
                     aliases TEXT NOT NULL DEFAULT '[]',
                     required_context TEXT NOT NULL DEFAULT '[]',
+                    incompatible_context TEXT NOT NULL DEFAULT '[]',
+                    manual_edit INTEGER NOT NULL DEFAULT 0,
                     missing_information TEXT NOT NULL DEFAULT '[]',
                     evidence_summary TEXT NOT NULL DEFAULT '[]',
                     sample_count INTEGER NOT NULL DEFAULT 0,
@@ -73,6 +77,25 @@ class EvolutionRepository:
                 );
             """)
 
+            # 老库没有手动编辑标记，保守保护已有草案，避免重新分析覆盖管理员保存的内容。
+            db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(experience_proposals)")}
+            if "manual_edit" not in columns:
+                db.execute(
+                    "ALTER TABLE experience_proposals "
+                    "ADD COLUMN manual_edit INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execute("UPDATE experience_proposals SET manual_edit=1 WHERE status='draft'")
+            if "incompatible_context" not in columns:
+                db.execute(
+                    "ALTER TABLE experience_proposals "
+                    "ADD COLUMN incompatible_context TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "outcome_count" not in {
+                row["name"] for row in db.execute("PRAGMA table_info(knowledge_stats)")
+            }:
+                db.execute("ALTER TABLE knowledge_stats ADD COLUMN outcome_count INTEGER")
+
     def connect(self):
         return connect_sqlite(self.path)
 
@@ -81,6 +104,7 @@ class EvolutionRepository:
         for field in (
             "aliases",
             "required_context",
+            "incompatible_context",
             "missing_information",
             "evidence_summary",
             "metrics",
@@ -109,6 +133,7 @@ class EvolutionRepository:
         category: str,
         title: str,
         advice_count: int,
+        outcome_count: int | None = None,
         resolved_count: int,
         feedback_count: int,
         reopen_count: int,
@@ -129,13 +154,14 @@ class EvolutionRepository:
             db.execute(
                 """
                 INSERT INTO knowledge_stats(
-                    knowledge_id, category, title, advice_count, resolved_count,
+                    knowledge_id, category, title, advice_count, outcome_count, resolved_count,
                     feedback_count, reopen_count, handoff_count, weight, manual_override, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,0,?)
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,0,?)
                 ON CONFLICT(knowledge_id) DO UPDATE SET
                     category=excluded.category,
                     title=excluded.title,
                     advice_count=excluded.advice_count,
+                    outcome_count=excluded.outcome_count,
                     resolved_count=excluded.resolved_count,
                     feedback_count=excluded.feedback_count,
                     reopen_count=excluded.reopen_count,
@@ -148,6 +174,7 @@ class EvolutionRepository:
                     category,
                     title,
                     advice_count,
+                    outcome_count,
                     resolved_count,
                     feedback_count,
                     reopen_count,
@@ -176,6 +203,17 @@ class EvolutionRepository:
                 "SELECT * FROM knowledge_stats WHERE knowledge_id=?", (knowledge_id,)
             ).fetchone()
             return dict(row)
+
+    def protected_fingerprints(self) -> set[str]:
+        """草案已由人工接管或已完成审核时，无需再调用模型生成正文。"""
+        with self.connect() as db:
+            return {
+                row[0]
+                for row in db.execute(
+                    "SELECT fingerprint FROM experience_proposals "
+                    "WHERE status!='draft' OR manual_edit=1"
+                )
+            }
 
     def list_proposals(self, status: str | None = None) -> list[dict]:
         with self.connect() as db:
@@ -219,6 +257,7 @@ class EvolutionRepository:
         applicability: str,
         aliases: list[str],
         required_context: list[list[str]],
+        incompatible_context: list[str] | None = None,
         missing_information: list[str],
         evidence_summary: list[str],
         sample_count: int,
@@ -238,10 +277,11 @@ class EvolutionRepository:
                     INSERT INTO experience_proposals(
                         id, fingerprint, kind, category, status, target_knowledge_id,
                         question, answer, customer_reply, applicability,
-                        aliases, required_context, missing_information, evidence_summary,
+                        aliases, required_context, incompatible_context,
+                        missing_information, evidence_summary,
                         sample_count, metrics, version, review_note,
                         created_at, updated_at, published_at
-                    ) VALUES (?,?,?,?, 'draft', ?, ?,?,?,?, ?,?,?,?, ?,?, 1, '', ?,?, NULL)
+                    ) VALUES (?,?,?,?, 'draft', ?, ?,?,?,?, ?,?,?,?,?, ?,?, 1, '', ?,?, NULL)
                     """,
                     (
                         proposal_id,
@@ -255,6 +295,7 @@ class EvolutionRepository:
                         applicability,
                         json.dumps(aliases, ensure_ascii=False),
                         json.dumps(required_context, ensure_ascii=False),
+                        json.dumps(incompatible_context or [], ensure_ascii=False),
                         json.dumps(missing_information, ensure_ascii=False),
                         json.dumps(evidence_summary, ensure_ascii=False),
                         sample_count,
@@ -265,15 +306,26 @@ class EvolutionRepository:
                 )
                 return "created", self._read_proposal(db, proposal_id)
 
-            if existing["status"] == "published":
-                # 已发布条目保持人工审定内容，只刷新最新脱敏统计和样本计数。
+            if existing["status"] == "published" or (
+                existing["status"] == "draft" and existing["manual_edit"]
+            ):
+                # 保留管理员正文和历史排除条件，静态知识不可用时也不能意外放宽适用范围。
+                exclusions = list(
+                    dict.fromkeys(
+                        [
+                            *json.loads(existing["incompatible_context"]),
+                            *(incompatible_context or []),
+                        ]
+                    )
+                )
                 db.execute(
                     "UPDATE experience_proposals SET sample_count=?, metrics=?, "
-                    "evidence_summary=?, updated_at=? WHERE id=?",
+                    "evidence_summary=?, incompatible_context=?, updated_at=? WHERE id=?",
                     (
                         sample_count,
                         json.dumps(metrics, ensure_ascii=False),
                         json.dumps(evidence_summary, ensure_ascii=False),
+                        json.dumps(exclusions, ensure_ascii=False),
                         now,
                         existing["id"],
                     ),
@@ -283,7 +335,8 @@ class EvolutionRepository:
                     """
                     UPDATE experience_proposals SET
                         question=?, answer=?, customer_reply=?, applicability=?,
-                        aliases=?, required_context=?, missing_information=?,
+                        aliases=?, required_context=?, incompatible_context=?,
+                        missing_information=?,
                         evidence_summary=?, sample_count=?, metrics=?, updated_at=?
                     WHERE id=?
                     """,
@@ -294,6 +347,7 @@ class EvolutionRepository:
                         applicability,
                         json.dumps(aliases, ensure_ascii=False),
                         json.dumps(required_context, ensure_ascii=False),
+                        json.dumps(incompatible_context or [], ensure_ascii=False),
                         json.dumps(missing_information, ensure_ascii=False),
                         json.dumps(evidence_summary, ensure_ascii=False),
                         sample_count,
@@ -372,7 +426,7 @@ class EvolutionRepository:
                 UPDATE experience_proposals SET
                     status=?, question=?, answer=?, customer_reply=?, applicability=?,
                     aliases=?, required_context=?, missing_information=?,
-                    version=?, review_note=?, updated_at=?, published_at=?
+                    version=?, review_note=?, updated_at=?, published_at=?, manual_edit=1
                 WHERE id=?
                 """,
                 (
@@ -396,6 +450,8 @@ class EvolutionRepository:
     @staticmethod
     def _to_support_knowledge(item: dict) -> SupportKnowledge:
         """将已发布经验转为受控SupportKnowledge；强制限定为basic_troubleshooting。"""
+        if any(not normalize_issue(term) for term in [item["question"], *item["aliases"]]):
+            raise ValueError("问题或别名不能仅包含空格和标点")
         return SupportKnowledge(
             id=item["id"],
             category=item["category"],
@@ -406,12 +462,14 @@ class EvolutionRepository:
             source={
                 "handling": "basic_troubleshooting",
                 "proposal_id": item["id"],
+                "target_knowledge_id": item["target_knowledge_id"] or "",
                 "version": f"v{item['version']}",
                 "sample_count": str(item["sample_count"]),
             },
             data_origin="evolved_experience",
             aliases=item["aliases"],
             required_context=item["required_context"],
+            incompatible_context=item["incompatible_context"],
             missing_information=item["missing_information"],
             clarify_on_partial_context=bool(item["required_context"]),
         )
@@ -469,6 +527,10 @@ class EvolutionRepository:
             decoded["use_llm"] = bool(decoded["use_llm"])
             decoded["summary"] = json.loads(decoded["summary"])
             return decoded
+
+    def run_count(self) -> int:
+        with self.connect() as db:
+            return db.execute("SELECT COUNT(*) FROM evolution_runs").fetchone()[0]
 
     def list_runs(self, limit: int = 20) -> list[dict]:
         with self.connect() as db:

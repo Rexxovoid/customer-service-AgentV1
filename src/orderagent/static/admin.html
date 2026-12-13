@@ -68,7 +68,7 @@
       <section class="toolbar">
         <div class="controls">
           <label class="field">
-            <span>最小频次阈值</span>
+            <span>生成草案的最小样本数</span>
             <input type="number" id="evo-min-freq" min="1" max="100" value="2">
           </label>
           <label class="check">
@@ -83,11 +83,13 @@
         </div>
       </section>
 
+      <p class="sandbox-hint">手动运行分析后更新本地权重。新方案按问题数筛选，优化方案按有结果的问题数筛选。草案须审核发布，RAGFlow 需另行导出和同步。</p>
+
       <nav class="tabs" role="tablist">
         <button type="button" class="tab active" data-tab="proposals" role="tab" aria-selected="true">经验草案与审核 <em id="tab-count-proposals">0</em></button>
         <button type="button" class="tab" data-tab="clusters" role="tab" aria-selected="false">高频问题与盲区 <em id="tab-count-clusters">0</em></button>
         <button type="button" class="tab" data-tab="weights" role="tab" aria-selected="false">方案效果与权重 <em id="tab-count-weights">0</em></button>
-        <button type="button" class="tab" data-tab="sandbox" role="tab" aria-selected="false">在线匹配沙盒调试</button>
+        <button type="button" class="tab" data-tab="sandbox" role="tab" aria-selected="false">本地匹配沙盒</button>
         <button type="button" class="tab" data-tab="runs" role="tab" aria-selected="false">演化运行轨迹 <em id="tab-count-runs">0</em></button>
       </nav>
 
@@ -115,15 +117,16 @@
 
       <!-- Tab 3: 方案效果与权重 -->
       <section class="panel" id="panel-weights" hidden>
+        <p class="sandbox-hint">同一问题的同一方案只计一次。无结果不降权。反馈归到最近给出的方案，复发撤销该次解决。未重新分析的旧记录用「—」表示未知。</p>
         <div class="table-wrap">
           <table class="dev-table">
-            <thead><tr><th>知识 ID</th><th>品类</th><th>方案摘要</th><th>给出</th><th>解决</th><th>无效</th><th>复发</th><th>转人工</th><th>排序权重</th><th>操作</th></tr></thead>
+            <thead><tr><th>知识 ID</th><th>品类</th><th>方案摘要</th><th>给出</th><th>有结果</th><th>解决</th><th>无效</th><th>复发</th><th>转人工</th><th>排序权重</th><th>操作</th></tr></thead>
             <tbody id="weight-tbody"></tbody>
           </table>
         </div>
       </section>
 
-      <!-- Tab 4: 在线匹配沙盒调试 -->
+      <!-- Tab 4: 本地匹配沙盒 -->
       <section class="panel" id="panel-sandbox" hidden>
         <div class="sandbox-grid">
           <form class="sandbox-form" id="sandbox-form">
@@ -148,7 +151,7 @@
             <button type="submit" class="btn primary" id="sim-submit">立即测试命中</button>
           </form>
           <div class="sandbox-result" id="sandbox-result">
-            <div class="empty">在左侧输入用户口语化售后问题，点击「立即测试命中」查看当前 Agent 会选中的方案、来源与权重。</div>
+            <div class="empty">在左侧输入用户口语化售后问题，点击「立即测试命中」查看本地检索器会选中的方案、来源与权重。</div>
           </div>
         </div>
       </section>
