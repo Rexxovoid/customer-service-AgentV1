@@ -27,44 +27,53 @@ class JsonSupportRepository:
 
     def find(self, query: SupportQuery) -> SupportKnowledge | None:
         """优先匹配上下文条件更具体的知识，同具体度按经验权重排序，无适用记录返回None。"""
+        published, weights = [], {}
+        if self._evolution is not None and query.task == "quality":
+            try:
+                published = self._evolution.published_knowledge()
+                weights = self._evolution.weight_map()
+            except Exception:
+                published, weights = [], {}
+        return self.match(query, published, weights)
+
+    @property
+    def static_records(self):
+        return tuple(self._records)
+
+    def match(self, query, published, weights):
+        """在线检索和离线回放共用匹配规则。快照由调用者提供，不修改知识。"""
         issue = normalize_issue(query.issue)
         environment = query.environment.casefold()
         related = None
         records = list(self._records)
-        weights: dict[str, float] = {}
-        # 仅质量排查融合已发布经验与权重；退货规则与资格判定绝不受经验库影响。
-        if self._evolution is not None and query.task == "quality":
-            try:
-                weights = self._evolution.weight_map()
-                existing_ids = {r.id for r in records}
-                for item in self._evolution.published_knowledge():
-                    if item.id not in existing_ids:
-                        # 旧草案可能尚未保存排除项，当前静态知识收紧条件也必须立即生效。
-                        target = self._by_id.get(item.source.get("target_knowledge_id"))
-                        if target:
-                            groups = item.required_context + [
-                                group
-                                for group in target.required_context
-                                if group not in item.required_context
-                            ]
-                            item = item.model_copy(
-                                update={
-                                    "required_context": groups,
-                                    "incompatible_context": list(
-                                        dict.fromkeys(
-                                            [
-                                                *target.incompatible_context,
-                                                *item.incompatible_context,
-                                            ]
-                                        )
-                                    ),
-                                }
-                            )
-                        records.append(item)
-                        existing_ids.add(item.id)
-            except Exception:
-                records = list(self._records)
-                weights = {}
+        if query.task != "quality":
+            published, weights = [], {}
+        existing_ids = {r.id for r in records}
+        for item in published:
+            if item.id not in existing_ids:
+                # 旧草案可能尚未保存排除项，当前静态知识收紧条件也必须立即生效。
+                target = self._by_id.get(item.source.get("target_knowledge_id"))
+                if target:
+                    groups = item.required_context + [
+                        group
+                        for group in target.required_context
+                        if group not in item.required_context
+                    ]
+                    item = item.model_copy(
+                        update={
+                            "required_context": groups,
+                            "incompatible_context": list(
+                                dict.fromkeys(
+                                    [
+                                        *target.incompatible_context,
+                                        *item.incompatible_context,
+                                    ]
+                                )
+                            ),
+                        }
+                    )
+                records.append(item)
+                existing_ids.add(item.id)
         ordered = sorted(
             records,
             key=lambda row: (

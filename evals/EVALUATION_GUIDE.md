@@ -250,3 +250,10 @@ uv run orderagent-eval run --ids E01 --judge --upload
 配置LANGSMITH_API_KEY后，官方Client创建新案例集，上传所选测试语句和预期；运行详情inputs/outputs/metadata隐藏，云端保留步骤、耗时、硬规则与维度反馈。本地保留完整脱敏记录。云端权限尚未实际验证，上传前核对数据。
 
 不加--upload时，执行器显式关闭远程tracing，即使环境配置开启；普通CLI追踪不受此测评开关代替。结果记录提交/脏状态、代码/提示词/数据哈希、模型参数和可获取响应。远端知识无快照、动态模型别名变化时不能保证完全复现。本工具不是HTTP容量压测，也不提供真实平台退款成功率。
+
+
+## 经验回放与记忆回归
+
+`uv run pytest -q tests/test_evolution.py tests/test_memory_evolution.py tests/test_web.py` 使用临时库、脚本模型和模拟检索。覆盖独立用户数、纠正、过期、清除、权限、自动检查和发布拒绝。RAGFlow 对照先核对 retrieved 原顺序，再检查 experience_rerank 的 order_changed 和实际传给选择器的证据，纯检索和退货跳过权重。测评隔离库不继承日常经验库。
+
+管理员用「发布前对比」检查当前编辑，或运行 `uv run orderagent-evolve review <草案ID> --action preview`。before_hits 和 after_hits 为正例检索覆盖，candidate_hits 为其中候选实际命中，regressions 为回退与误覆盖。环境由必要条件构造，样本来自已有问题，不是独立线上实验。另行核对适用范围、回复事实与安全性。

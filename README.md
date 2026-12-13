@@ -2,7 +2,7 @@
 
 正常咨询由Agent自动提取问题事件并按本轮依据关联历史问题，网页不提供手动登记或问题管理入口；歧义通过对话确认。成功订单查询保留可核查关联，当前状态仍查业务接口。边界见[问题记忆指南](docs/issue-memory-guide.md)。不自动恢复Agent检查点、不因历史人工改变新咨询路由。
 
-演化分析由管理员在 `/admin` 或通过 `uv run orderagent-evolve run` 手动触发。仅本地质量排查使用更新后的权重及审核发布的经验。远程 RAGFlow 需要另行导出同步。
+Web 默认每 5 分钟检查记忆变化，离线更新质量方案权重与待审草案。管理员可在 `/admin` 运行语义分析、对比检索结果并审核发布。RAGFlow 质量候选可直接使用本地权重，新文档仍需导出同步。见[记忆与演化](docs/issue-memory-guide.md)。
 
 基于 LangChain 官方 **Deep Agents / LangGraph**，使用 DeepSeek、RAGFlow 和 uv，面向耳机、鼠标、键盘，支持本地网页聊天和命令行对话。
 
@@ -33,7 +33,7 @@ uv run orderagent-accounts init-admin --apply
 uv run orderagent-web
 ```
 
-打开 **http://127.0.0.1:8000** 进入「极物 GEEKMART」演示商城：未登录可浏览商品与品牌店铺，点击「联系客服/问客服」登录后在右侧客服窗口对话（所有店铺客服均为同一个 OrderAgent），Enter发送、Shift+Enter换行。打开独立的开发者调试台 **http://127.0.0.1:8000/admin** 并使用 `admin` 管理员账号登录，可专注查看高频售后问题聚类、方案解决率与权重、运行演化分析、在线编辑审核/发布/回滚经验草案、使用沙盒试查实时验证命中效果以及导出 RAGFlow 知识文档；也可通过命令行 `uv run orderagent-evolve run|status|list|review|export` 管理。端口被占用可加`--port 8001`。停止服务在终端按Ctrl+C。
+打开 **http://127.0.0.1:8000** 进入「极物 GEEKMART」演示商城：未登录可浏览商品与品牌店铺，点击「联系客服/问客服」登录后在右侧客服窗口对话（所有店铺客服均为同一个 OrderAgent），Enter发送、Shift+Enter换行。打开独立的开发者调试台 **http://127.0.0.1:8000/admin** 并使用 `admin` 管理员账号登录，可专注查看高频售后问题聚类、方案解决率与权重、运行演化分析、在线编辑审核/发布/回滚经验草案、使用沙盒试查实时验证命中效果以及导出 RAGFlow 知识文档；也可通过命令行 `uv run orderagent-evolve run|status|list|review|export|prune` 管理。端口被占用可加`--port 8001`。停止服务在终端按Ctrl+C。
 
 网页使用账号密码登录，账号与已有订单user_id关联。演示密码仅在本机[runtime/auth/demo_credentials.json](runtime/auth/demo_credentials.json)查看和复制，不提交或公开该文件；账号存储于独立SQLite。初始化重复执行只补新账号，不覆盖密码。操作与重置说明见[演示账号指南](docs/accounts-guide.md)。
 

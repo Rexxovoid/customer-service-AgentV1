@@ -26,6 +26,10 @@ class Settings(BaseModel):
     support_path: Path = PROJECT_ROOT / "data" / "support_knowledge.json"
     after_sales_db_path: Path = PROJECT_ROOT / "runtime" / "after_sales.sqlite3"
     evolution_db_path: Path | None = None
+    memory_retention_days: int = Field(default=180, ge=1, le=3650)
+    evolution_min_users: int = Field(default=2, ge=1, le=100)
+    evolution_interval_seconds: int = Field(default=300, ge=0, le=86400)
+    ragflow_experience_rerank: bool = True
     ragflow_api_url: str = ""
     ragflow_api_key: SecretStr = SecretStr("")
     ragflow_timeout_seconds: float = Field(default=60, gt=0, le=120)
@@ -131,6 +135,13 @@ class Settings(BaseModel):
                 after_sales_db_path=Path(
                     value("AFTER_SALES_DB_PATH", str(cls().after_sales_db_path))
                 ).resolve(),
+                memory_retention_days=value("MEMORY_RETENTION_DAYS", "180"),
+                evolution_min_users=value("EVOLUTION_MIN_USERS", "2"),
+                evolution_interval_seconds=value("EVOLUTION_INTERVAL_SECONDS", "300"),
+                evolution_db_path=Path(value("EVOLUTION_DB_PATH")).resolve()
+                if value("EVOLUTION_DB_PATH")
+                else None,
+                ragflow_experience_rerank=value("RAGFLOW_EXPERIENCE_RERANK", "true"),
                 ragflow_api_url=value("RAGFLOW_API_URL"),
                 ragflow_api_key=SecretStr(value("RAGFLOW_API_KEY")),
                 ragflow_timeout_seconds=value("RAGFLOW_TIMEOUT_SECONDS", "60"),

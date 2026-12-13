@@ -337,6 +337,27 @@ def test_web_admin_evolution_rbac_and_workflow(web):
     assert sim.status_code == 200
     assert "matched" in sim.json()
 
+    # 通过真实管理员入口试算本次编辑，预览不发布。发布重新验证，不信任前端结果。
+    from orderagent.repositories.issue_repository import IssueRepository
+
+    repo = IssueRepository(web[-1].after_sales_db_path.parent / "chat" / "chat.sqlite3")
+    for user in ("DEMO-U-004", "OTHER"):
+        repo.append(
+            user, None, "statement", {"text": "我的键盘背光灯不亮了"}, "user_statement", "q"
+        )
+    overview = client.post("/api/admin/evolution/run", json={}).json()["overview"]
+    (draft,) = overview["proposals"]
+    url = f"/api/admin/evolution/proposals/{draft['id']}/review"
+    res = client.post(url, json={"action": "preview", "aliases": ["灯不亮了"]}).json()
+    assert res["proposal"]["comparison"]["passed"]
+    assert res["overview"]["proposals"][0]["status"] == "draft"
+    assert (
+        client.post(url, json={"action": "publish", "aliases": ["订单", "灯不亮了"]}).status_code
+        == 400
+    )
+    approved = client.post(url, json={"action": "publish", "aliases": ["灯不亮了"]})
+    assert approved.json()["proposal"]["comparison"]["passed"]
+
 
 def test_web_error_is_not_retried_or_exposed(web):
     client, _, _, model, _ = web
@@ -620,3 +641,35 @@ def test_web_logs_tool_result_and_rag_diagnostics_without_evidence_text(web, mon
     assert completed["seconds"] >= 0
     assert row["memory_diagnostics"][0]["saved_event_type"] == "correction"
     assert "PRIVATE" not in json.dumps(row)
+
+
+def test_forget_scoped_to_authenticated_user_and_ends_sessions(web):
+    from orderagent.repositories.issue_repository import IssueRepository
+
+    client, _, _, _, settings = web
+    repo = IssueRepository(settings.after_sales_db_path.parent / "chat" / "chat.sqlite3")
+    for user in ("DEMO-U-004", "OTHER"):
+        repo.append(user, None, "statement", {"text": "我的鼠标老是双击"}, "user_statement", "s")
+    endpoint = "/api/memory/forget"
+    body = {"confirm": "forget_my_memory"}
+    assert client.post(endpoint, json={**body, "user_id": "OTHER"}).status_code == 422
+    assert client.post(endpoint, json={}).status_code == 422
+    assert client.post(endpoint, json=body, headers={"X-CSRF-Token": "wrong"}).status_code == 403
+    assert client.post(endpoint, json=body).json() == {
+        "issues": 1,
+        "remembered_orders": 0,
+        "recomputed": True,
+    }
+    assert not repo.list("DEMO-U-004") and repo.list("OTHER")
+    assert client.post(endpoint, json=body).status_code == 401
+
+
+def test_lifespan_analyzes_only_local_changes_and_stops(tmp_path, monkeypatch):
+    from orderagent.evolution.engine import EvolutionEngine
+
+    done = Event()
+    monkeypatch.setattr(EvolutionEngine, "run_if_changed", lambda self: done.set())
+    settings = Settings(after_sales_db_path=tmp_path / "state.db", evolution_interval_seconds=1)
+    app = create_web_app(settings, graph=object(), accounts=AccountStore(tmp_path / "accounts.db"))
+    with TestClient(app, base_url="http://127.0.0.1"):
+        assert done.wait(4)

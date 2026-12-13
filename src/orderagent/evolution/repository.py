@@ -5,22 +5,28 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from orderagent.evolution.comparison import compare_retrieval
 from orderagent.repositories.sqlite import connect_sqlite
 from orderagent.repositories.support_repository import normalize_issue
 from orderagent.schemas.support_schema import SupportKnowledge
 
 PROPOSAL_STATUSES = frozenset({"draft", "published", "rejected", "rolled_back"})
-REVIEW_ACTIONS = frozenset({"publish", "reject", "rollback", "update"})
+REVIEW_ACTIONS = frozenset({"preview", "publish", "reject", "rollback", "update"})
 
 
 class EvolutionRepository:
     """管理售后经验权重与草案生命周期；不读写订单终态或用户私密信息。"""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, support_path=None, min_users=2):
+        self.support_path = support_path
+        self.min_users = max(1, min_users)
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS semantic_labels (
+                    digest TEXT PRIMARY KEY, label TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS knowledge_stats (
                     knowledge_id TEXT PRIMARY KEY,
                     category TEXT NOT NULL DEFAULT '',
@@ -96,6 +102,20 @@ class EvolutionRepository:
             }:
                 db.execute("ALTER TABLE knowledge_stats ADD COLUMN outcome_count INTEGER")
 
+            if "comparison" not in columns:
+                db.execute(
+                    "ALTER TABLE experience_proposals ADD COLUMN comparison "
+                    "TEXT NOT NULL DEFAULT '{}'"
+                )
+            if "independent_users" not in {
+                r["name"] for r in db.execute("PRAGMA table_info(knowledge_stats)")
+            }:
+                db.execute(
+                    "ALTER TABLE knowledge_stats ADD COLUMN independent_users "
+                    "INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execute("UPDATE knowledge_stats SET weight=1 WHERE manual_override=0")
+
     def connect(self):
         return connect_sqlite(self.path)
 
@@ -108,6 +128,7 @@ class EvolutionRepository:
             "missing_information",
             "evidence_summary",
             "metrics",
+            "comparison",
         ):
             item[field] = json.loads(item[field])
         return item
@@ -120,11 +141,67 @@ class EvolutionRepository:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def weight_map(self) -> dict[str, float]:
-        """返回知识ID到排序权重的映射；异常或空表返回空字典，不影响主查询。"""
+    def semantic_labels(self):
         with self.connect() as db:
-            rows = db.execute("SELECT knowledge_id, weight FROM knowledge_stats").fetchall()
-            return {row["knowledge_id"]: float(row["weight"]) for row in rows}
+            return dict(db.execute("SELECT digest,label FROM semantic_labels").fetchall())
+
+    def reconcile(self, knowledge_ids, fingerprints, labels):
+        """只保留本轮有效证据，保留人工锁定和审核正文。"""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM semantic_labels")
+            db.executemany("INSERT INTO semantic_labels VALUES(?,?)", labels.items())
+            for row in db.execute(
+                "SELECT knowledge_id,manual_override FROM knowledge_stats"
+            ).fetchall():
+                if row[0] in knowledge_ids:
+                    continue
+                if row[1]:
+                    db.execute(
+                        "UPDATE knowledge_stats SET title='',advice_count=0,"
+                        "outcome_count=0,independent_users=0,"
+                        "resolved_count=0,feedback_count=0,reopen_count=0,handoff_count=0 "
+                        "WHERE knowledge_id=?",
+                        (row[0],),
+                    )
+                else:
+                    db.execute("DELETE FROM knowledge_stats WHERE knowledge_id=?", (row[0],))
+            stale = [
+                (r[0],)
+                for r in db.execute(
+                    "SELECT fingerprint FROM experience_proposals WHERE sample_count>0"
+                )
+                if r[0] not in fingerprints
+            ]
+            db.executemany(
+                "UPDATE experience_proposals SET evidence_summary='[]', metrics='{}',"
+                "sample_count=0 "
+                "WHERE fingerprint=?",
+                stale,
+            )
+
+    def candidate_weights(self, category, ids):
+        if not ids:
+            return {}
+        params = ",".join("?" for _ in ids)
+        with self.connect() as db:
+            return self._weights(
+                db, f"AND category=? AND knowledge_id IN ({params})", (category, *ids)
+            )
+
+    def _weights(self, db, clause="", args=()):
+        return dict(
+            db.execute(
+                "SELECT knowledge_id, CASE WHEN manual_override=1 OR independent_users>=? "
+                "THEN weight ELSE 1.0 END FROM knowledge_stats WHERE 1=1 " + clause,
+                (self.min_users, *args),
+            ).fetchall()
+        )
+
+    def weight_map(self) -> dict[str, float]:
+        """读取可信样本权重和人工锁定值。查询异常由检索器降级。"""
+        with self.connect() as db:
+            return self._weights(db)
 
     def upsert_stat(
         self,
@@ -155,13 +232,15 @@ class EvolutionRepository:
                 """
                 INSERT INTO knowledge_stats(
                     knowledge_id, category, title, advice_count, outcome_count, resolved_count,
-                    feedback_count, reopen_count, handoff_count, weight, manual_override, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,0,?)
+                    feedback_count, reopen_count, handoff_count, weight,
+                    manual_override, updated_at, independent_users
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,0,?,?)
                 ON CONFLICT(knowledge_id) DO UPDATE SET
                     category=excluded.category,
                     title=excluded.title,
                     advice_count=excluded.advice_count,
                     outcome_count=excluded.outcome_count,
+                    independent_users=excluded.independent_users,
                     resolved_count=excluded.resolved_count,
                     feedback_count=excluded.feedback_count,
                     reopen_count=excluded.reopen_count,
@@ -181,6 +260,7 @@ class EvolutionRepository:
                     handoff_count,
                     final_weight,
                     now,
+                    outcome_count or 0,
                     final_weight,
                 ),
             )
@@ -262,6 +342,7 @@ class EvolutionRepository:
         evidence_summary: list[str],
         sample_count: int,
         metrics: dict,
+        preserve_draft: bool = False,
     ) -> tuple[str, dict]:
         """按指纹幂等写入或刷新草案；已发布条目只刷新统计指标，不覆盖人工审定正文。"""
         now = time.time()
@@ -307,7 +388,7 @@ class EvolutionRepository:
                 return "created", self._read_proposal(db, proposal_id)
 
             if existing["status"] == "published" or (
-                existing["status"] == "draft" and existing["manual_edit"]
+                existing["status"] == "draft" and (existing["manual_edit"] or preserve_draft)
             ):
                 # 保留管理员正文和历史排除条件，静态知识不可用时也不能意外放宽适用范围。
                 exclusions = list(
@@ -359,9 +440,16 @@ class EvolutionRepository:
             else:
                 # rejected/rolled_back条目只更新统计，不自动复活为draft或published。
                 db.execute(
-                    "UPDATE experience_proposals SET sample_count=?, metrics=?, updated_at=? "
+                    "UPDATE experience_proposals SET sample_count=?, metrics=?, "
+                    "evidence_summary=?, updated_at=? "
                     "WHERE id=?",
-                    (sample_count, json.dumps(metrics, ensure_ascii=False), now, existing["id"]),
+                    (
+                        sample_count,
+                        json.dumps(metrics, ensure_ascii=False),
+                        json.dumps(evidence_summary, ensure_ascii=False),
+                        now,
+                        existing["id"],
+                    ),
                 )
             return "updated", self._read_proposal(db, existing["id"])
 
@@ -400,6 +488,40 @@ class EvolutionRepository:
                     ]
                     item["required_context"] = [g for g in item["required_context"] if g]
 
+            if action in {"preview", "publish"} or (
+                action == "update" and item["status"] == "published"
+            ):
+                candidate = self._to_support_knowledge(item)
+                published = [
+                    self._decode_proposal(r)
+                    for r in db.execute(
+                        "SELECT * FROM experience_proposals WHERE status='published' "
+                        "ORDER BY sample_count DESC,updated_at DESC"
+                    )
+                ]
+                # 模拟写入后的样本量、更新时间排序，保持与在线同分选择一致。
+                rank = sum(
+                    p["id"] != item["id"] and p["sample_count"] > item["sample_count"]
+                    for p in published
+                )
+                comparison = compare_retrieval(
+                    self.support_path,
+                    [self._to_support_knowledge(p) for p in published],
+                    self._weights(db),
+                    candidate,
+                    item,
+                    self.min_users,
+                    rank,
+                )
+                if action == "preview":
+                    return {**item, "comparison": comparison}
+                if not comparison["passed"]:
+                    raise ValueError("发布前对比未通过：" + "；".join(comparison["reasons"]))
+                db.execute(
+                    "UPDATE experience_proposals SET comparison=? WHERE id=?",
+                    (json.dumps(comparison, ensure_ascii=False), proposal_id),
+                )
+
             next_status = item["status"]
             published_at = item["published_at"]
             version = int(item["version"])
@@ -407,18 +529,14 @@ class EvolutionRepository:
                 next_status = "published"
                 published_at = now
                 version += 1 if item["status"] != "draft" else 0
-                # 发布前按在线知识Schema强校验，避免无效结构污染排查工具。
-                self._to_support_knowledge({**item, "status": next_status, "version": version})
             elif action == "reject":
                 next_status = "rejected"
             elif action == "rollback":
                 if item["status"] != "published":
                     raise ValueError("仅已发布的经验支持回滚")
                 next_status = "rolled_back"
-            elif action == "update":
-                if item["status"] == "published":
-                    version += 1
-                    self._to_support_knowledge({**item, "version": version})
+            elif action == "update" and item["status"] == "published":
+                version += 1
 
             note = review_note.strip() if review_note else item["review_note"]
             db.execute(

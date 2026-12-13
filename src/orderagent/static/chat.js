@@ -726,6 +726,15 @@ $("#login-form").addEventListener("submit", async event => {
     button.textContent = "登录";
   }
 });
+$("#forget-memory").addEventListener("click", async () => {
+  $("#user-dropdown").hidden = true;
+  if (busy || !window.confirm("永久删除本账号的售后问题、事件和记住的订单，并退出本账号的所有登录。聊天记录、业务台账和已审核经验仍保留。确定清除？")) return;
+  try {
+    const result = await request("/api/memory/forget", {confirm: "forget_my_memory"});
+    window.alert(result.recomputed ? "长期记忆已清除，请重新登录。" : "长期记忆已清除，经验统计待管理员重新分析。");
+    window.location.reload();
+  } catch (error) { toast(error.message); }
+});
 $("#logout").addEventListener("click", async () => {
   $("#user-dropdown").hidden = true;
   if (busy || !window.confirm("退出登录？当前聊天不会在下次登录时自动恢复。")) return;

@@ -1,10 +1,13 @@
 """本地聊天页面接入：HTTP会话连接现有官方Agent图，不重新定义业务规则。"""
 
 import argparse
+import asyncio
 import json
+import logging
 import re
 import secrets
 import time
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -91,6 +94,8 @@ RAG_DIAGNOSTIC_FIELDS = (
     "chunk_id",
     "document",
     "candidate_count",
+    "weighted_count",
+    "order_changed",
     "completed",
     "raw_candidate_count",
     "nonempty_candidate_count",
@@ -306,6 +311,11 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
 
+class ForgetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: Literal["forget_my_memory"]
+
+
 class EvolutionRunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     min_frequency: int = Field(default=2, ge=1, le=100)
@@ -314,7 +324,7 @@ class EvolutionRunRequest(BaseModel):
 
 class ProposalReviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["publish", "reject", "rollback", "update"]
+    action: Literal["preview", "publish", "reject", "rollback", "update"]
     review_note: str = Field(default="", max_length=500)
     question: str | None = Field(default=None, max_length=200)
     answer: str | None = Field(default=None, max_length=2000)
@@ -379,8 +389,12 @@ def create_web_app(
         else ChatRepository(settings.after_sales_db_path.parent / "chat" / "chat.sqlite3")
     )
     human_gateway = MockHumanChatGateway(human_scenario, development)
-    issues = IssueRepository(chats.path)
-    evolution_repo = EvolutionRepository(settings.resolved_evolution_db_path())
+    issues = IssueRepository(chats.path, retention_days=settings.memory_retention_days)
+    evolution_repo = EvolutionRepository(
+        settings.resolved_evolution_db_path(),
+        support_path=settings.support_path,
+        min_users=settings.evolution_min_users,
+    )
     evolution_engine = EvolutionEngine(
         issues, evolution_repo, support_knowledge_path=settings.support_path
     )
@@ -469,7 +483,38 @@ def create_web_app(
             "cause_category": "timeout" if "Timeout" in name else "execution_error",
         }
 
+    def automatic_analysis():
+        if not evolution_lock.acquire(blocking=False):
+            return
+        try:
+            evolution_engine.run_if_changed()
+        except Exception as exc:
+            logging.getLogger(__name__).warning("自动演化失败，下周期重试 (%s)", type(exc).__name__)
+        finally:
+            evolution_lock.release()
+
+    @asynccontextmanager
+    async def lifespan(app):
+        interval = settings.evolution_interval_seconds
+        stop = asyncio.Event()
+
+        async def periodic():
+            while not stop.is_set():
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=interval)
+                except TimeoutError:
+                    await asyncio.to_thread(automatic_analysis)
+
+        task = asyncio.create_task(periodic()) if interval else None
+        try:
+            yield
+        finally:
+            stop.set()
+            if task:
+                await task
+
     app = FastAPI(
+        lifespan=lifespan,
         title="OrderAgent 本地聊天",
         docs_url=None,
         redoc_url=None,
@@ -1068,10 +1113,43 @@ def create_web_app(
             "memory_status": record_service_end(session, key, request.state.request_id),
         }
 
+    @app.post("/api/memory/forget")
+    def forget_memory(body: ForgetRequest, session: BrowserSession = Depends(current_session)):
+        """按服务端身份清除长期记忆，使同账号旧图线程不再可续聊。"""
+        with ExitStack() as locks:
+            acquire_or_conflict(evolution_lock, "正在分析经验，请稍后再试。")
+            locks.callback(evolution_lock.release)
+            with registry_lock:
+                owned = [
+                    (token, s) for token, s in sessions.items() if s.user_id == session.user_id
+                ]
+                if not any(s is session for _, s in owned):
+                    raise HTTPException(401, "请重新登录")
+                for _, s in owned:
+                    acquire_or_conflict(s.lock, "该账号正在处理消息，请稍后再试。")
+                    locks.callback(s.lock.release)
+                counts = issues.forget(user=session.user_id, expired_only=False, apply=True)
+                for token, _ in owned:
+                    sessions.pop(token, None)
+            try:
+                evolution_engine.run_evolution(trigger="forget")
+            except Exception as exc:
+                logging.getLogger(__name__).warning("遗忘后聚合待刷新 (%s)", type(exc).__name__)
+                return {**counts, "recomputed": False}
+            return {**counts, "recomputed": True}
+
+    def admin_overview():
+        snapshot = evolution_engine.overview()
+        snapshot["metrics"].update(
+            auto_interval=settings.evolution_interval_seconds,
+            remote_rerank=bool(settings.ragflow_api_url and settings.ragflow_experience_rerank),
+        )
+        return snapshot
+
     # ---------- 管理员：Agent 经验演化可视化后台 API ----------
     @app.get("/api/admin/evolution/overview")
     def admin_evolution_overview(_: BrowserSession = Depends(current_admin)):
-        return evolution_engine.overview()
+        return admin_overview()
 
     @app.post("/api/admin/evolution/run")
     def admin_evolution_run(body: EvolutionRunRequest, _: BrowserSession = Depends(current_admin)):
@@ -1098,8 +1176,9 @@ def create_web_app(
             return {
                 "run": result["run"],
                 "llm_fallback": bool(body.use_llm and not llm_used)
-                or refinement["attempted"] > refinement["succeeded"],
-                "overview": evolution_engine.overview(),
+                or refinement["attempted"] > refinement["succeeded"]
+                or result["run"]["summary"]["semantic"]["failed"],
+                "overview": admin_overview(),
             }
         finally:
             evolution_lock.release()
@@ -1123,13 +1202,16 @@ def create_web_app(
             )
             if getattr(body, k) is not None
         }
+        acquire_or_conflict(evolution_lock, "正在分析经验，请稍后再试。")
         try:
             proposal = evolution_repo.review_proposal(
                 proposal_id, body.action, edits=edits or None, review_note=body.review_note
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
-        return {"proposal": proposal, "overview": evolution_engine.overview()}
+        finally:
+            evolution_lock.release()
+        return {"proposal": proposal, "overview": admin_overview()}
 
     @app.post("/api/admin/evolution/weights/{knowledge_id}/reset")
     def admin_evolution_weight_reset(
@@ -1141,7 +1223,7 @@ def create_web_app(
             stat = evolution_repo.reset_weight(knowledge_id, weight=body.weight, lock=body.lock)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
-        return {"stat": stat, "overview": evolution_engine.overview()}
+        return {"stat": stat, "overview": admin_overview()}
 
     @app.post("/api/admin/evolution/export-ragflow")
     def admin_evolution_export(_: BrowserSession = Depends(current_admin)):

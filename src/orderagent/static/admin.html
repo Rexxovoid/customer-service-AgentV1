@@ -73,7 +73,7 @@
           </label>
           <label class="check">
             <input type="checkbox" id="evo-use-llm">
-            <span>调用 LLM 润色草案（DeepSeek，耗时较长）</span>
+            <span>使用 DeepSeek 做语义归类和草案润色（会发送脱敏样本）</span>
           </label>
           <button type="button" class="btn primary" id="evo-run">运行演化分析</button>
         </div>
@@ -83,7 +83,8 @@
         </div>
       </section>
 
-      <p class="sandbox-hint">手动运行分析后更新本地权重。新方案按问题数筛选，优化方案按有结果的问题数筛选。草案须审核发布，RAGFlow 需另行导出和同步。</p>
+      <p class="sandbox-hint" id="evo-policy"></p>
+      <p class="sandbox-hint">发布前自动对比本地检索结果。对比不衡量真实解决率。发布到 RAGFlow 仍需导出并同步文档。</p>
 
       <nav class="tabs" role="tablist">
         <button type="button" class="tab active" data-tab="proposals" role="tab" aria-selected="true">经验草案与审核 <em id="tab-count-proposals">0</em></button>
@@ -109,7 +110,7 @@
       <section class="panel" id="panel-clusters" hidden>
         <div class="table-wrap">
           <table class="dev-table">
-            <thead><tr><th>品类</th><th>归一化问题聚类</th><th>频次</th><th>解决率</th><th>转人工率</th><th>状态</th><th>脱敏代表原话</th></tr></thead>
+            <thead><tr><th>品类</th><th>归一化问题聚类</th><th>问题 / 人数</th><th>解决率</th><th>转人工率</th><th>状态</th><th>脱敏代表原话</th></tr></thead>
             <tbody id="cluster-tbody"></tbody>
           </table>
         </div>
@@ -117,10 +118,10 @@
 
       <!-- Tab 3: 方案效果与权重 -->
       <section class="panel" id="panel-weights" hidden>
-        <p class="sandbox-hint">同一问题的同一方案只计一次。无结果不降权。反馈归到最近给出的方案，复发撤销该次解决。未重新分析的旧记录用「—」表示未知。</p>
+        <p class="sandbox-hint">同一用户同一方案只取最近一次有结果的问题。无结果不降权。反馈归到最近给出的方案，复发撤销该次解决。未重新分析的旧记录用「—」表示未知。</p>
         <div class="table-wrap">
           <table class="dev-table">
-            <thead><tr><th>知识 ID</th><th>品类</th><th>方案摘要</th><th>给出</th><th>有结果</th><th>解决</th><th>无效</th><th>复发</th><th>转人工</th><th>排序权重</th><th>操作</th></tr></thead>
+            <thead><tr><th>知识 ID</th><th>品类</th><th>方案摘要</th><th>给出</th><th>有结果人数</th><th>解决</th><th>无效</th><th>复发</th><th>转人工</th><th>排序权重</th><th>操作</th></tr></thead>
             <tbody id="weight-tbody"></tbody>
           </table>
         </div>

@@ -1,4 +1,5 @@
 import json
+import math
 import re
 import time
 from difflib import unified_diff
@@ -225,6 +226,39 @@ class RagflowKnowledge:
         finally:
             self._diagnostic({"stage": "rag_finished", "seconds": time.perf_counter() - started})
 
+    def _rank_quality(self, evidence, chunks, category):
+        """只在已召回证据中做有限重排。质量统计失效时保留 RAGFlow 原序。"""
+        store = getattr(self, "evolution", None)
+        if store is None or len(evidence) < 2:
+            return evidence
+        try:
+            weights = store.candidate_weights(category, list(evidence))
+            if not weights or all(w == 1 for w in weights.values()):
+                return evidence
+            if any(not 0.5 <= weight <= 1.5 for weight in weights.values()):
+                return evidence
+            scores = {str(c.id): float(c.similarity) for c in chunks[:5] if str(c.id) in evidence}
+            if any(not math.isfinite(v) or not 0 <= v <= 1 for v in scores.values()):
+                return evidence
+            if sorted(evidence, key=scores.get, reverse=True) != list(evidence):
+                return evidence
+            # 远端原序优先，同分稳定；权重只调整接近的候选，不影响证据内容及资格。
+            ranked = sorted(
+                evidence, key=lambda k: scores[k] + 0.08 * (weights.get(k, 1.0) - 1), reverse=True
+            )
+            self._diagnostic(
+                {
+                    "stage": "experience_rerank",
+                    "candidate_count": len(ranked),
+                    "order_changed": ranked != list(evidence),
+                    "weighted_count": len(weights),
+                }
+            )
+            return {k: evidence[k] for k in ranked}
+        except Exception:
+            self._diagnostic({"stage": "experience_rerank_unavailable"})
+            return evidence
+
     def _find(self, query, *, retrieval_only=False, vector_weight=None):
         """官方检索与结构化选择，失败以稳定诊断码交给业务处理。"""
         vector_weight = (
@@ -330,6 +364,8 @@ class RagflowKnowledge:
             raise ValueError("RAG_NO_CANDIDATES")
         if self.selector is None:
             raise ValueError("RAG_SELECTION_ERROR")
+        if query.task == "quality" and not query.issue.startswith("退货规则与适用条件"):
+            evidence = self._rank_quality(evidence, chunks, query.category)
         # 编号仅对本次实际候选有效；偏移保留原始换行及段间空白。
         paragraph_spans = {}
         numbered_evidence = {}

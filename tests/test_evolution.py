@@ -255,7 +255,7 @@ def test_draft_refinement_preserves_defaults_and_falls_back_on_failure(tmp_path)
 
 def test_concurrent_evolution_creates_one_draft_and_counts_later_feedback(tmp_path):
     issues = IssueRepository(tmp_path / "chat.sqlite3")
-    evo = EvolutionRepository(tmp_path / "experience.sqlite3")
+    evo = EvolutionRepository(tmp_path / "experience.sqlite3", min_users=1)
     engine = EvolutionEngine(issues, evo)
     issue = issues.append(
         "u", None, "statement", {"text": "我的耳机左边听不见了"}, "user_statement", "start"
@@ -287,7 +287,7 @@ def test_concurrent_evolution_creates_one_draft_and_counts_later_feedback(tmp_pa
 def evolution(tmp_path):
     return EvolutionEngine(
         IssueRepository(tmp_path / "chat.sqlite3"),
-        EvolutionRepository(tmp_path / "experience.sqlite3"),
+        EvolutionRepository(tmp_path / "experience.sqlite3", min_users=1),
     )
 
 

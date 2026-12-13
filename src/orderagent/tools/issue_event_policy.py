@@ -25,7 +25,7 @@ RESOLUTION_PHRASES = frozenset(
 POLICY_VERSION = "issue-event-v1"
 # 仓储抛出的可公开写入失败码；其余ValueError统一为ISSUE_MEMORY_WRITE_FAILED。
 ISSUE_WRITE_ERROR_CODES = frozenset(
-    {"ISSUE_NOT_RESOLVED", "ISSUE_EVENT_KEY_CONFLICT", "ISSUE_ID_REQUIRED"}
+    {"ISSUE_FACT_CONFLICT", "ISSUE_NOT_RESOLVED", "ISSUE_EVENT_KEY_CONFLICT", "ISSUE_ID_REQUIRED"}
 )
 
 
@@ -52,6 +52,9 @@ def validate_issue_event(message, quote, event_type, relation, issue=None):
         "suggested_event_type": None,
     }
     if event_type == "resolved":
+        if (issue or {}).get("conflicts"):
+            result["validation_code"] = "ISSUE_FACT_CONFLICT"
+            return result
         if message.strip().rstrip("。.!！") not in RESOLUTION_PHRASES:
             result["validation_code"] = "RESOLUTION_CONFIRMATION_REQUIRED"
             return result
@@ -184,15 +187,8 @@ def save_resolution_before_end(repository, context, messages, *, config=None):
         target = target or context.issue_id
         if conversation:
             with repository.connect() as db:
-                ids = {
-                    r[0]
-                    for r in db.execute(
-                        "SELECT DISTINCT issue_id FROM issue_events "
-                        "WHERE user_id=? AND conversation_id=?",
-                        (user, conversation),
-                    )
-                }
-            if len(ids) > 1:
+                ambiguous = repository.has_multiple_issues(db, user, conversation)
+            if ambiguous:
                 status, code = "needs_clarification", "ISSUE_ASSOCIATION_AMBIGUOUS"
                 return {"memory_status": status, "code": code}
         if not target and not conversation:

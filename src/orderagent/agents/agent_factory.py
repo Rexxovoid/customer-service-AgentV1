@@ -43,7 +43,8 @@ def create_order_agent(
     order_repository = JsonOrderRepository(settings.orders_path, after_sales)
     agent_model = model if model is not None else create_deepseek_model(settings)
     issue_repository = issue_repository or IssueRepository(
-        settings.after_sales_db_path.parent / "chat" / "chat.sqlite3"
+        settings.after_sales_db_path.parent / "chat" / "chat.sqlite3",
+        retention_days=settings.memory_retention_days,
     )
     query_tool = create_order_query_tool(order_repository, issue_repository)
     product_tool = ProductQueryTool(JsonProductRepository(settings.products_path))
@@ -53,12 +54,18 @@ def create_order_agent(
         else MockHandoffGateway(settings.mock_handoff_scenario)
     )
     if support_repository is None:
+        evo = evolution_repository or EvolutionRepository(
+            settings.resolved_evolution_db_path(),
+            support_path=settings.support_path,
+            min_users=settings.evolution_min_users,
+        )
         if settings.ragflow_api_url:
             if not settings.ragflow_api_key.get_secret_value():
                 raise ValueError("缺少RAGFLOW_API_KEY")
             support_repository = RagflowKnowledge(settings, agent_model)
+            if settings.ragflow_experience_rerank:
+                support_repository.evolution = evo
         else:
-            evo = evolution_repository or EvolutionRepository(settings.resolved_evolution_db_path())
             support_repository = JsonSupportRepository(
                 [settings.support_path], evolution_repository=evo
             )
@@ -85,10 +92,7 @@ def create_order_agent(
             product_tool.as_langchain_tool(),
             *support_tools,
             return_tool,
-            *create_issue_tools(
-                issue_repository
-                or IssueRepository(settings.after_sales_db_path.parent / "chat" / "chat.sqlite3")
-            ),
+            *create_issue_tools(issue_repository),
         ],
         system_prompt=ORDER_SYSTEM_PROMPT,
         context_schema=ToolContext,

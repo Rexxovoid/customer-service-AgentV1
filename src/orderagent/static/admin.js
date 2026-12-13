@@ -107,8 +107,10 @@ async function refreshOverview() {
 function renderOverview() {
   if (!overview) return;
   const m = overview.metrics;
+  const schedule = m.auto_interval ? "每 " + m.auto_interval + " 秒检查变化" : "自动分析已关闭";
+  $("#evo-policy").textContent = [schedule, "最少 " + m.min_users + " 位独立用户", "记忆保留 " + m.retention_days + " 天", "待核对冲突 " + m.conflicted_issues + " 起", m.remote_rerank ? "RAGFlow 质量重排已启用" : "远程重排未开启"].join(" · ");
   const cards = [
-    {label: "累计分析问题", value: String(m.scanned_issues), sub: `共 ${m.scanned_events} 条问题事件`, cls: ""},
+    {label: "保留期内问题", value: String(m.scanned_issues), sub: `共 ${m.scanned_events} 条问题事件`, cls: ""},
     {label: "当前确认解决率", value: pct(m.overall_resolution_rate), sub: `已解决 ${m.resolved_issues} 起`, cls: "ok", ratio: m.overall_resolution_rate},
     {label: "转人工率", value: pct(m.overall_handoff_rate), sub: `转人工 ${m.handoff_issues} · 无效反馈 ${m.feedback_events}`, cls: m.overall_handoff_rate >= 0.4 ? "warn" : "", ratio: m.overall_handoff_rate, warn: true},
     {label: "已调优权重方案", value: `${m.tuned_weights}/${m.tracked_knowledge}`, sub: "Tier 1 自动排序调优", cls: "info"},
@@ -159,6 +161,7 @@ function renderProposals() {
     const evBox = el("div", "proposal-evidence");
     (p.evidence_summary || []).forEach(sample => evBox.append(el("span", "", `脱敏样本：${sample}`)));
 
+    (p.metrics.samples || []).forEach(sample => evBox.append(el("span", "", "回放样本：" + sample)));
     if (p.required_context?.length) evBox.append(el("span", "", "必要条件：" + p.required_context.map(g => g.join(" / ")).join("；")));
     if (p.incompatible_context?.length) evBox.append(el("span", "", "排除环境：" + p.incompatible_context.join("、")));
     const editor = el("div", "proposal-editor");
@@ -187,9 +190,25 @@ function renderProposals() {
       review_note: fNote.ctrl.value.trim(),
     });
 
+    const report = el("p", "sandbox-hint");
+    report.setAttribute("aria-live", "polite");
+    function showComparison(c, label) {
+      report.textContent = label + (c.passed ? "通过" : "未通过") +
+        " · 检索覆盖 " + c.before_hits + " → " + c.after_hits + "（共 " + c.positive_count + " 条）" +
+        " · 新方案命中 " + c.candidate_hits + "/" + c.positive_count +
+        " · 对照 " + c.control_count + " · 回退 " + c.regressions +
+        (c.reasons.length ? " · " + c.reasons.join("；") : "");
+    }
+    if (p.comparison?.positive_count) showComparison(p.comparison, "上次发布对比");
+    editor.addEventListener("input", () => { report.textContent = "内容已调整，请重新对比。"; });
     const submitReview = async (action, label) => {
       try {
-        const res = await request(`/api/admin/evolution/proposals/${encodeURIComponent(p.id)}/review`, {action, ...readEdits()});
+        const edits = readEdits();
+        const res = await request(`/api/admin/evolution/proposals/${encodeURIComponent(p.id)}/review`, {action, ...edits});
+        if (action === "preview") {
+          if (JSON.stringify(edits) === JSON.stringify(readEdits())) showComparison(res.proposal.comparison, "当前编辑对比");
+          return;
+        }
         overview = res.overview;
         renderOverview();
         toast(`${p.id} 已${label}`);
@@ -197,8 +216,13 @@ function renderProposals() {
     };
 
     const actions = el("div", "proposal-actions");
-    const info = el("span", "mono", `指标：${JSON.stringify(p.metrics || {})}`);
+    const info = el("span", "mono", "独立用户 " + (p.metrics.user_count || 0) + " 人 · " +
+      (p.metrics.expires_at ? "最早证据到期 " + formatTime(p.metrics.expires_at) : "样本不足或待重新分析"));
     const btns = el("div", "proposal-btns");
+    const preview = el("button", "btn small", "发布前对比");
+    preview.type = "button";
+    preview.addEventListener("click", () => submitReview("preview"));
+    btns.append(preview);
     if (p.status !== "published") {
       const pub = el("button", "btn success small", "批准发布");
       pub.type = "button";
@@ -222,7 +246,7 @@ function renderProposals() {
       btns.append(rej);
     }
     actions.append(info, btns);
-    card.append(head, title, evBox, editor, actions);
+    card.append(head, title, evBox, editor, report, actions);
     return card;
   }));
 }
@@ -253,7 +277,7 @@ function renderClusters() {
     tr.append(
       el("td", "", c.category_name),
       el("td", "", c.label),
-      el("td", "mono", String(c.issue_count)),
+      el("td", "mono", c.issue_count + " / " + c.user_count),
       resTd,
       hoTd,
       stateTd,
@@ -329,7 +353,7 @@ function renderRuns() {
       el("td", "mono", r.id),
       el("td", "mono", formatTime(r.created_at)),
       el("td", "", r.trigger),
-      el("td", "", r.use_llm ? label : "离线统计"),
+      el("td", "", r.use_llm ? label + " · 语义归类 " + (r.summary.semantic?.matched || 0) : "离线统计"),
       el("td", "mono", String(r.min_frequency)),
       el("td", "mono", String(r.scanned_issues)),
       el("td", "mono", String(r.scanned_events)),
@@ -388,7 +412,7 @@ $("#evo-run").addEventListener("click", async () => {
     overview = res.overview;
     renderOverview();
     const r = res.run;
-    toast(`分析完成：调优权重 ${r.weights_updated} 项，新增草案 ${r.proposals_created} 条${res.llm_fallback ? "（未完成的润色已回退到离线模板）" : ""}`);
+    toast(`分析完成：调优权重 ${r.weights_updated} 项，新增草案 ${r.proposals_created} 条${res.llm_fallback ? "（未完成的模型步骤已使用离线结果）" : ""}`);
   } catch (error) {
     toast(error.message || "演化分析失败");
   } finally {

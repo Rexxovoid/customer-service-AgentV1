@@ -238,7 +238,8 @@ def create_support_tools(
         独立新故障先单独用record_issue_memory登记本轮statement，未关联时不沿用旧故障方案。
         明确换成新的独立故障才令new_issue=true，不清楚先询问，禁止为规避次数伪造新问题。
         程序计数：第4、5次建议人工，第6次自动人工；补信息不增加次数。
-        相关规则缺必要信息时只问缺项；无适用规则、冲突或异常立即人工，不凭常识编方案。
+        用户历史陈述冲突先请本人明确纠正；规则缺信息时只问缺项。
+        无适用规则、规则冲突或异常立即人工，不凭常识编方案。
         用户只看整理后的步骤和必要提醒；原文、文档名、分块ID及内部流程仅供诊断，不向用户展示。
         明确要人工用handoff_to_human(request_human=true)；明确退货用handle_return。
         已解决或结束咨询用end_support_session。本工具单独调用；已无效的方案不重复推荐。
@@ -418,30 +419,48 @@ def create_support_tools(
         key = state["support_problem_key"]
         if key != runtime.state.get("support_problem_key"):
             state["support_advice"] = {}
+        snapshot = None
+        if allow_advice_write and issue_repository is not None and conversation:
+            try:
+                selected = issue_repository.linked(runtime.context.user_id, conversation)
+                if selected:
+                    snapshot = issue_repository.get(runtime.context.user_id, selected)
+            except Exception:
+                snapshot = None
         if state.get("support_handoff_history", {}).get(f"quality:{key}"):
             return handoff(runtime, state, "当前问题已转人工，复用交接结果")
         if state["support_question_count"] >= AUTO_HANDOFF_FROM:
             return handoff(runtime, state, "同一质量问题第6次有效求解仍未解决，自动转人工")
         history = {k: list(v) for k, v in state.get("support_advice_history", {}).items()}
+        if snapshot and snapshot.get("conflicts"):
+            fields = list(snapshot["conflicts"])
+            message = (
+                "你前后提到的"
+                + "、".join(fields)
+                + "不一致，请说明这次的情况。如果前面说错了，请明确指出要更正的内容。"
+            )
+            result = {
+                "action": "clarification",
+                "message": message,
+                "missing_information": fields,
+                "request_count": state["support_question_count"],
+            }
+            state.update(
+                support_phase="awaiting_information",
+                support_result=result,
+                support_advice={},
+                support_error_code="ISSUE_FACT_CONFLICT",
+            )
+            return command(runtime, state, ToolResult(ok=True, data=result))
         historical = getattr(runtime.context, "historical_attempts", ())
         if new_issue:
             historical = ()
-        if allow_advice_write and issue_repository is not None and conversation:
-            try:
-                selected = issue_repository.linked(
-                    runtime.context.user_id, runtime.context.conversation_id
-                )
-                historical = tuple(
-                    e["payload"]["text"]
-                    for e in (
-                        issue_repository.get(runtime.context.user_id, selected)["events"]
-                        if selected
-                        else []
-                    )
-                    if e["kind"] == "advice"
-                )[-5:]
-            except Exception:
-                historical = ()
+        if issue_repository is not None and conversation:
+            historical = tuple(
+                item["text"]
+                for item in (snapshot or {}).get("provided_solutions", [])
+                if item.get("text")
+            )
         attempts = list(dict.fromkeys([*historical, *history.get(key, [])]))
         query = query.model_copy(update={"attempted_solutions": attempts})
         state["support_error_code"] = ""

@@ -347,6 +347,7 @@ def _run_case(
     isolated = settings.model_copy(
         update={
             "after_sales_db_path": work / "state.sqlite3",
+            "evolution_db_path": None,
             "ragflow_vector_weight": 0.5 if vector_weight is None else vector_weight,
             "mock_handoff_scenario": (
                 "error" if case.fixture == "handoff_error_and_no_rule" else "success"
@@ -445,7 +446,9 @@ def _run_case(
                 AfterSalesRepository(isolated.after_sales_db_path).record(
                     case.user_id, "DEMO-HP-O-0004", "refunded", "eval-initial-state"
                 )
-            issue_store = IssueRepository(work / "chat" / "chat.sqlite3")
+            issue_store = IssueRepository(
+                work / "chat" / "chat.sqlite3", retention_days=settings.memory_retention_days
+            )
             graph = create_order_agent(
                 isolated,
                 return_gateway=gateway,
