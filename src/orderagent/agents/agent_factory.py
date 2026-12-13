@@ -7,6 +7,7 @@ from langchain.agents.middleware import ModelCallLimitMiddleware, ToolCallLimitM
 from langchain_core.language_models.chat_models import BaseChatModel
 from langgraph.checkpoint.memory import InMemorySaver
 
+from orderagent.evolution.repository import EvolutionRepository
 from orderagent.integrations.handoff import HandoffGateway, MockHandoffGateway
 from orderagent.integrations.ragflow import RagflowKnowledge
 from orderagent.integrations.returns import MockReturnGateway, ReturnGateway
@@ -35,6 +36,7 @@ def create_order_agent(
     return_clock: Callable[[], datetime] | None = None,
     support_repository=None,
     issue_repository=None,
+    evolution_repository=None,
 ):
     """组装官方Agent图、业务工具、中间件和内存检查点，支持注入测试模型或客服适配器。"""
     after_sales = AfterSalesRepository(settings.after_sales_db_path)
@@ -56,7 +58,12 @@ def create_order_agent(
                 raise ValueError("缺少RAGFLOW_API_KEY")
             support_repository = RagflowKnowledge(settings, agent_model)
         else:
-            support_repository = JsonSupportRepository([settings.support_path])
+            evo = evolution_repository or EvolutionRepository(
+                settings.resolved_evolution_db_path()
+            )
+            support_repository = JsonSupportRepository(
+                [settings.support_path], evolution_repository=evo
+            )
     support_tools = create_support_tools(
         support_repository,
         gateway,

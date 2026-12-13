@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
+from typing import Literal
 from uuid import uuid4
 
 import uvicorn
@@ -26,11 +27,16 @@ from orderagent.accounts import DEFAULT_DB, AccountStore
 from orderagent.agents.agent_factory import create_order_agent
 from orderagent.diagnostics import redact_json_text
 from orderagent.evaluation.runner import Collector, flatten_runs
+from orderagent.evolution.engine import EvolutionEngine
+from orderagent.evolution.repository import EvolutionRepository
 from orderagent.integrations.handoff import HandoffResponse, MockHumanChatGateway
+from orderagent.models import create_deepseek_model
 from orderagent.observability import get_observability
 from orderagent.repositories.chat_repository import ChatConflict, ChatRepository
 from orderagent.repositories.issue_repository import IssueRepository
+from orderagent.repositories.support_repository import JsonSupportRepository
 from orderagent.schemas.order_schema import ToolContext
+from orderagent.schemas.support_schema import SupportQuery
 from orderagent.settings import PROJECT_ROOT, Settings
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -202,6 +208,40 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
 
+class EvolutionRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    min_frequency: int = Field(default=2, ge=1, le=100)
+    use_llm: bool = False
+
+
+class ProposalReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["publish", "reject", "rollback", "update"]
+    review_note: str = Field(default="", max_length=500)
+    question: str | None = Field(default=None, max_length=200)
+    answer: str | None = Field(default=None, max_length=2000)
+    customer_reply: str | None = Field(default=None, max_length=1800)
+    applicability: str | None = Field(default=None, max_length=300)
+    aliases: list[str] | None = Field(default=None, max_length=20)
+    required_context: list[list[str]] | None = Field(default=None, max_length=10)
+    missing_information: list[str] | None = Field(default=None, max_length=10)
+
+
+class WeightResetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    weight: float = Field(default=1.0, ge=0.5, le=1.5)
+    lock: bool = False
+
+
+class EvolutionSimulateRequest(BaseModel):
+    """管理员只读沙盒试查：测试当前经验库与权重对给定症状的命中结果，不写业务状态。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    category: Literal["headphones", "mice", "keyboards"]
+    issue: str = Field(min_length=1, max_length=500)
+    environment: str = Field(default="", max_length=200)
+
+
 @dataclass
 class BrowserSession:
     """服务端会话信息；锁覆盖聊天、读取和重置，避免同线程交叉更新。"""
@@ -212,6 +252,7 @@ class BrowserSession:
     lock: Lock = field(default_factory=Lock)
     username: str | None = None
     user_id: str | None = None
+    role: str = "user"
     account_version: int = 0
     conversation_id: str | None = None
     expires_at: float = field(default_factory=lambda: time.time() + 3600)
@@ -241,11 +282,22 @@ def create_web_app(
     )
     human_gateway = MockHumanChatGateway(human_scenario, development)
     issues = IssueRepository(chats.path)
+    evolution_repo = EvolutionRepository(settings.resolved_evolution_db_path())
+    evolution_engine = EvolutionEngine(
+        issues, evolution_repo, support_knowledge_path=settings.support_path
+    )
+    evolution_lock = Lock()
     agent_threads = {}
     failures = {}
     catalog = load_catalog(settings.products_path)
     auth_lock = Lock()
-    agent = graph if graph is not None else create_order_agent(settings)
+    agent = (
+        graph
+        if graph is not None
+        else create_order_agent(
+            settings, issue_repository=issues, evolution_repository=evolution_repo
+        )
+    )
     observability = get_observability(settings)
     sessions: dict[str, BrowserSession] = {}
     registry_lock = Lock()
@@ -517,9 +569,22 @@ def create_web_app(
             raise HTTPException(401, "请重新登录。")
         return session
 
+    def current_admin(request: Request) -> BrowserSession:
+        """仅role='admin'的已认证管理员会话可访问经验演化后台，普通用户返回403。"""
+        session = current_session(request)
+        account = accounts.get(session.username) if session.username else None
+        if session.role != "admin" or not account or account.get("role") != "admin":
+            raise HTTPException(403, "仅管理员账号可访问经验演化后台。")
+        return session
+
     @app.get("/")
     def index():
         return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/admin")
+    def admin_page():
+        """独立的Agent经验演化调试台页面，与购物商城前端完全分离。"""
+        return FileResponse(STATIC_DIR / "admin.html")
 
     @app.get("/api/catalog")
     def catalog_list(request: Request):
@@ -563,6 +628,7 @@ def create_web_app(
                 "authenticated": authenticated,
                 "username": session.username if authenticated else None,
                 "user_id": session.user_id if authenticated else None,
+                "role": session.role if authenticated else None,
                 "csrf_token": session.csrf,
                 **snapshot,
             }
@@ -612,6 +678,7 @@ def create_web_app(
                 fresh = BrowserSession(
                     username=account["username"],
                     user_id=account["user_id"],
+                    role=account.get("role", "user"),
                     account_version=account["version"],
                 )
                 new_token = secrets.token_urlsafe(32)
@@ -961,6 +1028,119 @@ def create_web_app(
         return {
             **view(session, key),
             "memory_status": record_service_end(session, key, request.state.request_id),
+        }
+
+    # ---------- 管理员：Agent 经验演化可视化后台 API ----------
+    @app.get("/api/admin/evolution/overview")
+    def admin_evolution_overview(_: BrowserSession = Depends(current_admin)):
+        return evolution_engine.overview()
+
+    @app.post("/api/admin/evolution/run")
+    def admin_evolution_run(
+        body: EvolutionRunRequest, _: BrowserSession = Depends(current_admin)
+    ):
+        acquire_or_conflict(evolution_lock, "经验演化分析正在运行中，请稍候。")
+        try:
+            llm_used = False
+            model = None
+            if body.use_llm and settings.api_key.get_secret_value().strip():
+                try:
+                    model = create_deepseek_model(settings)
+                    llm_used = True
+                except Exception:
+                    model = None
+            runner = EvolutionEngine(
+                issues,
+                evolution_repo,
+                support_knowledge_path=settings.support_path,
+                model=model,
+            )
+            result = runner.run_evolution(
+                min_frequency=body.min_frequency, use_llm=llm_used, trigger="web_admin"
+            )
+            return {
+                "run": result["run"],
+                "llm_fallback": bool(body.use_llm and not llm_used),
+                "overview": evolution_engine.overview(),
+            }
+        finally:
+            evolution_lock.release()
+
+    @app.post("/api/admin/evolution/proposals/{proposal_id}/review")
+    def admin_evolution_review(
+        proposal_id: str,
+        body: ProposalReviewRequest,
+        _: BrowserSession = Depends(current_admin),
+    ):
+        edits = {
+            k: getattr(body, k)
+            for k in (
+                "question",
+                "answer",
+                "customer_reply",
+                "applicability",
+                "aliases",
+                "required_context",
+                "missing_information",
+            )
+            if getattr(body, k) is not None
+        }
+        try:
+            proposal = evolution_repo.review_proposal(
+                proposal_id, body.action, edits=edits or None, review_note=body.review_note
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return {"proposal": proposal, "overview": evolution_engine.overview()}
+
+    @app.post("/api/admin/evolution/weights/{knowledge_id}/reset")
+    def admin_evolution_weight_reset(
+        knowledge_id: str,
+        body: WeightResetRequest,
+        _: BrowserSession = Depends(current_admin),
+    ):
+        try:
+            stat = evolution_repo.reset_weight(knowledge_id, weight=body.weight, lock=body.lock)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return {"stat": stat, "overview": evolution_engine.overview()}
+
+    @app.post("/api/admin/evolution/export-ragflow")
+    def admin_evolution_export(_: BrowserSession = Depends(current_admin)):
+        return evolution_engine.export_ragflow(
+            settings.resolved_evolution_db_path().parent / "ragflow_export"
+        )
+
+    @app.post("/api/admin/evolution/simulate")
+    def admin_evolution_simulate(
+        body: EvolutionSimulateRequest, _: BrowserSession = Depends(current_admin)
+    ):
+        """只读模拟本地质量知识检索（融合已发布经验与权重），供管理员即时验证演化效果。"""
+        repo = JsonSupportRepository([settings.support_path], evolution_repository=evolution_repo)
+        query = SupportQuery(
+            category=body.category,
+            issue=body.issue,
+            environment=body.environment,
+            task="quality",
+        )
+        matched = repo.find(query)
+        weights = evolution_repo.weight_map()
+        if matched is None:
+            return {"matched": False, "result": None}
+        return {
+            "matched": True,
+            "result": {
+                "id": matched.id,
+                "category": matched.category,
+                "question": matched.question,
+                "answer": matched.answer,
+                "customer_reply": matched.customer_reply,
+                "applicability": matched.applicability,
+                "data_origin": matched.data_origin,
+                "handling": matched.source.get("handling", "basic_troubleshooting"),
+                "weight": weights.get(matched.id, 1.0),
+                "missing_information": matched.missing_information,
+            },
         }
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

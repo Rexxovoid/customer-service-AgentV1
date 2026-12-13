@@ -25,6 +25,7 @@ class Settings(BaseModel):
     products_path: Path = PROJECT_ROOT / "data" / "products.json"
     support_path: Path = PROJECT_ROOT / "data" / "support_knowledge.json"
     after_sales_db_path: Path = PROJECT_ROOT / "runtime" / "after_sales.sqlite3"
+    evolution_db_path: Path | None = None
     ragflow_api_url: str = ""
     ragflow_api_key: SecretStr = SecretStr("")
     ragflow_timeout_seconds: float = Field(default=60, gt=0, le=120)
@@ -54,6 +55,12 @@ class Settings(BaseModel):
     langfuse_base_url: str = "https://cloud.langfuse.com"
     langfuse_content_enabled: bool = False
     langfuse_plan: Literal["unknown", "hobby", "core", "pro", "enterprise"] = "unknown"
+
+    def resolved_evolution_db_path(self) -> Path:
+        """经验演化库路径；未显式配置时跟随售后台账目录，确保测试自动隔离。"""
+        if self.evolution_db_path is not None:
+            return self.evolution_db_path
+        return self.after_sales_db_path.parent / "evolution" / "experience.sqlite3"
 
     def secret_values(self) -> list[str]:
         """返回需在日志/诊断中脱敏的全部密钥明文（可能为空字符串）。"""

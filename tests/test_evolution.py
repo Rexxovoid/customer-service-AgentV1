@@ -1,0 +1,207 @@
+"""测试售后经验自我进化闭环：脱敏聚合、权重自动排序、审核发布/回滚、退货边界隔离与RAGFlow导出。"""
+
+import json
+
+import pytest
+
+from orderagent.evolution.engine import EvolutionEngine, sanitize_experience_text
+from orderagent.evolution.repository import EvolutionRepository
+from orderagent.repositories.issue_repository import IssueRepository
+from orderagent.repositories.support_repository import JsonSupportRepository
+from orderagent.schemas.support_schema import SupportQuery
+
+
+def _write_support(path, rows):
+    path.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+
+
+def test_sanitize_experience_text_strips_pii_and_order_ids():
+    raw = (
+        "我的订单 DEMO-HP-O-0001 用户 DEMO-U-004 账号 demo_demo-u-004 "
+        "电话 13812345678 邮箱 a@b.com 左耳没声音"
+    )
+    cleaned = sanitize_experience_text(raw)
+    assert "DEMO-HP-O-0001" not in cleaned
+    assert "DEMO-U-004" not in cleaned
+    assert "demo_demo-u-004" not in cleaned
+    assert "13812345678" not in cleaned
+    assert "a@b.com" not in cleaned
+    assert "左耳没声音" in cleaned
+
+
+def test_tier1_weight_auto_tuning_reorders_same_specificity_solutions(tmp_path):
+    issues = IssueRepository(tmp_path / "chat.sqlite3")
+    evo = EvolutionRepository(tmp_path / "experience.sqlite3")
+    support_path = tmp_path / "support.json"
+    _write_support(
+        support_path,
+        [
+            {
+                "id": "HP-LOW",
+                "category": "headphones",
+                "question": "耳机左耳没声音",
+                "answer": "旧方案：重启蓝牙开关",
+                "applicability": "通用低风险",
+                "source": {"handling": "basic_troubleshooting"},
+                "data_origin": "local",
+                "aliases": ["左耳没声音"],
+            },
+            {
+                "id": "HP-HIGH",
+                "category": "headphones",
+                "question": "耳机左耳没声音备用",
+                "answer": "高有效方案：长按充电盒重置并重新配对",
+                "applicability": "通用低风险",
+                "source": {"handling": "basic_troubleshooting"},
+                "data_origin": "local",
+                "aliases": ["左耳没声音"],
+            },
+        ],
+    )
+
+    # 模拟 3 位用户：HP-LOW 均无效且转人工，HP-HIGH 均明确解决
+    for i in range(3):
+        iid_low = issues.append(
+            f"U-L-{i}",
+            None,
+            "statement",
+            {"text": "我的耳机左耳没声音了"},
+            "user_statement",
+            f"s-l-{i}",
+        )
+        issues.append(
+            f"U-L-{i}",
+            iid_low,
+            "advice",
+            {"knowledge_id": "HP-LOW", "category": "headphones", "text": "旧方案"},
+            "tool_result",
+            f"a-l-{i}",
+        )
+        issues.append(
+            f"U-L-{i}", iid_low, "feedback", {"text": "试了没用"}, "user_statement", f"f-l-{i}"
+        )
+        issues.append(f"U-L-{i}", iid_low, "handoff", {"text": "转人工"}, "tool_result", f"h-l-{i}")
+
+        iid_high = issues.append(
+            f"U-H-{i}",
+            None,
+            "statement",
+            {"text": "耳机左耳突然没声音"},
+            "user_statement",
+            f"s-h-{i}",
+        )
+        issues.append(
+            f"U-H-{i}",
+            iid_high,
+            "advice",
+            {"knowledge_id": "HP-HIGH", "category": "headphones", "text": "高有效方案"},
+            "tool_result",
+            f"a-h-{i}",
+        )
+        issues.append(
+            f"U-H-{i}",
+            iid_high,
+            "resolved",
+            {"text": "重置之后好了，谢谢", "resolution_validated": True},
+            "user_statement",
+            f"r-h-{i}",
+        )
+
+    engine = EvolutionEngine(issues, evo, support_knowledge_path=support_path)
+    result = engine.run_evolution(min_frequency=2, use_llm=False)
+    assert result["run"]["weights_updated"] >= 2
+    weights = evo.weight_map()
+    assert weights["HP-HIGH"] > weights["HP-LOW"]
+
+    # 在线查询同一症状时，权重更高的 HP-HIGH 自动排在前面
+    repo = JsonSupportRepository([support_path], evolution_repository=evo)
+    found = repo.find(SupportQuery(category="headphones", issue="我的耳机左耳没声音"))
+    assert found is not None
+    assert found.id == "HP-HIGH"
+
+    # 同时为高失效的 HP-LOW 生成了待审优化草案（不会自动生效）
+    drafts = evo.list_proposals(status="draft")
+    assert any(p["target_knowledge_id"] == "HP-LOW" for p in drafts)
+
+
+def test_tier2_proposal_review_publish_rollback_and_return_isolation(tmp_path):
+    issues = IssueRepository(tmp_path / "chat.sqlite3")
+    evo = EvolutionRepository(tmp_path / "experience.sqlite3")
+    support_path = tmp_path / "support.json"
+    _write_support(support_path, [])
+
+    # 3 位不同用户反馈键盘背光不亮且均转人工（含敏感订单号/手机号）
+    for i in range(3):
+        iid = issues.append(
+            f"U-KB-{i}",
+            None,
+            "statement",
+            {"text": f"订单 DEMO-KB-O-000{i} 手机 1390000111{i}，键盘背光灯不亮了"},
+            "user_statement",
+            f"kb-s-{i}",
+        )
+        issues.append(
+            f"U-KB-{i}", iid, "handoff", {"text": "未命中知识转人工"}, "tool_result", f"kb-h-{i}"
+        )
+
+    engine = EvolutionEngine(issues, evo, support_knowledge_path=support_path)
+    engine.run_evolution(min_frequency=2)
+    drafts = evo.list_proposals(status="draft")
+    assert len(drafts) == 1
+    draft = drafts[0]
+    assert draft["category"] == "keyboards"
+    # 脱敏核验：草案与样本中不能包含任何订单号、手机号或用户ID
+    serialized = json.dumps(draft, ensure_ascii=False)
+    assert "DEMO-KB-O-000" not in serialized
+    assert "1390000111" not in serialized
+    assert "U-KB-" not in serialized
+
+    # 未发布前在线查询不到
+    repo = JsonSupportRepository([support_path], evolution_repository=evo)
+    assert repo.find(SupportQuery(category="keyboards", issue="键盘背光灯不亮")) is None
+
+    # 管理员审核编辑并发布
+    published = evo.review_proposal(
+        draft["id"],
+        "publish",
+        edits={
+            "question": "键盘背光不亮怎么排查",
+            "answer": "先按 Fn+方向键 调节亮度，再检查是否开启了节能模式。",
+            "customer_reply": "可以先按 Fn+上方向键调高亮度，并确认未处于省电模式。",
+            "aliases": ["背光不亮", "灯不亮"],
+        },
+        review_note="人工审核通过",
+    )
+    assert published["status"] == "published"
+
+    # 发布后：质量排查立刻命中，且标记为 evolved_experience
+    found = repo.find(SupportQuery(category="keyboards", issue="我的键盘背光不亮了"))
+    assert found is not None
+    assert found.id == draft["id"]
+    assert found.data_origin == "evolved_experience"
+    assert found.source["handling"] == "basic_troubleshooting"
+
+    # 边界：退货/退货规则查询绝不读取经验库
+    assert (
+        repo.find(SupportQuery(category="keyboards", issue="我的键盘背光不亮了", task="return"))
+        is None
+    )
+    assert (
+        repo.find(
+            SupportQuery(category="keyboards", issue="我的键盘背光不亮了", task="return_policy")
+        )
+        is None
+    )
+
+    # 导出 RAGFlow 文档
+    exported = engine.export_ragflow(tmp_path / "ragflow_export")
+    assert exported["count"] == 1
+    assert draft["id"] in exported["preview"]
+
+    # 一键回滚后立即在线下线
+    rolled = evo.review_proposal(draft["id"], "rollback", review_note="发现边界问题，下线")
+    assert rolled["status"] == "rolled_back"
+    assert repo.find(SupportQuery(category="keyboards", issue="我的键盘背光不亮了")) is None
+
+    with pytest.raises(ValueError):
+        evo.review_proposal(draft["id"], "rollback")

@@ -260,8 +260,16 @@ def test_web_catalog_is_public_whitelisted_and_isolated(web, tmp_path):
     assert data["items"] and "历史参考价" in data["price_notice"]
     item = data["items"][0]
     assert set(item) == {
-        "id", "name", "brand", "model", "category", "category_name",
-        "description", "historical_price", "currency", "specs",
+        "id",
+        "name",
+        "brand",
+        "model",
+        "category",
+        "category_name",
+        "description",
+        "historical_price",
+        "currency",
+        "specs",
     }
     assert client.get("/api/catalog", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
     broken = Settings(
@@ -273,6 +281,61 @@ def test_web_catalog_is_public_whitelisted_and_isolated(web, tmp_path):
     with TestClient(app, base_url="http://127.0.0.1") as other:
         assert other.get("/api/catalog").status_code == 503
         assert other.get("/").status_code == 200
+
+
+def test_web_admin_evolution_rbac_and_workflow(web):
+    client, app, _, _, _ = web
+    # 独立管理员调试台页面与静态资源可访问
+    assert client.get("/admin").status_code == 200
+    for asset in ("admin.css", "admin.js"):
+        assert client.get(f"/static/{asset}").status_code == 200
+
+    # 普通演示账号访问管理员接口一律 403
+    assert client.get("/api/session").json()["role"] == "user"
+    assert client.get("/api/admin/evolution/overview").status_code == 403
+    assert client.post("/api/admin/evolution/run", json={"min_frequency": 1}).status_code == 403
+    assert (
+        client.post(
+            "/api/admin/evolution/simulate",
+            json={"category": "headphones", "issue": "左耳没声音"},
+        ).status_code
+        == 403
+    )
+
+    # 创建并登录 admin 账号
+    app.state.accounts.ensure_admin("admin", "admin-pass-123")
+    assert client.post("/api/logout").status_code == 200
+    csrf = client.get("/api/session").json()["csrf_token"]
+    client.headers["X-CSRF-Token"] = csrf
+    assert (
+        client.post(
+            "/api/login", json={"username": "admin", "password": "admin-pass-123"}
+        ).status_code
+        == 200
+    )
+    session = client.get("/api/session").json()
+    assert session["role"] == "admin"
+    client.headers["X-CSRF-Token"] = session["csrf_token"]
+
+    # 管理员可查看总览、触发演化分析并导出 RAGFlow 文档
+    overview = client.get("/api/admin/evolution/overview")
+    assert overview.status_code == 200
+    assert "metrics" in overview.json()
+
+    run = client.post("/api/admin/evolution/run", json={"min_frequency": 1, "use_llm": False})
+    assert run.status_code == 200
+    assert run.json()["run"]["trigger"] == "web_admin"
+
+    exported = client.post("/api/admin/evolution/export-ragflow", json={})
+    assert exported.status_code == 200
+    assert exported.json()["count"] == 0
+
+    sim = client.post(
+        "/api/admin/evolution/simulate",
+        json={"category": "headphones", "issue": "我的耳机左耳没声音"},
+    )
+    assert sim.status_code == 200
+    assert "matched" in sim.json()
 
 
 def test_web_error_is_not_retried_or_exposed(web):

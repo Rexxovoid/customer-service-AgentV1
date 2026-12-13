@@ -27,6 +27,7 @@ orderagent = "orderagent.cli:main"
 orderagent-eval = "orderagent.evaluation.cli:main"
 orderagent-web = "orderagent.web:main"
 orderagent-accounts = "orderagent.accounts:main"
+orderagent-evolve = "orderagent.evolution.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8,<10", "ruff>=0.9,<1"]

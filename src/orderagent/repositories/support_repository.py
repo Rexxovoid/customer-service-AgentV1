@@ -14,9 +14,10 @@ def normalize_issue(text: str) -> str:
 class JsonSupportRepository:
     """按症状及别名进行保守匹配，受知识来源声明的适用条件约束。"""
 
-    def __init__(self, paths: list[Path]):
-        """读取指定知识文件，校验记录结构及跨文件ID唯一性。"""
+    def __init__(self, paths: list[Path], *, evolution_repository=None):
+        """读取指定知识文件，校验记录结构及跨文件ID唯一性；可选挂载经验演化库。"""
         self._records: list[SupportKnowledge] = []
+        self._evolution = evolution_repository
         try:
             for path in paths:
                 rows = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -29,11 +30,33 @@ class JsonSupportRepository:
             raise DataLoadError("故障知识无法加载，请检查文件、字段和重复ID。") from None
 
     def find(self, query: SupportQuery) -> SupportKnowledge | None:
-        """优先匹配上下文条件更具体的知识，无适用记录时返回None以触发交接。"""
+        """优先匹配上下文条件更具体的知识，同具体度按经验权重排序，无适用记录返回None。"""
         issue = normalize_issue(query.issue)
         environment = query.environment.casefold()
         related = None
-        for row in sorted(self._records, key=lambda row: len(row.required_context), reverse=True):
+        records = list(self._records)
+        weights: dict[str, float] = {}
+        # 仅质量排查融合已发布经验与权重；退货规则与资格判定绝不受经验库影响。
+        if self._evolution is not None and query.task == "quality":
+            try:
+                weights = self._evolution.weight_map()
+                existing_ids = {r.id for r in records}
+                for item in self._evolution.published_knowledge():
+                    if item.id not in existing_ids:
+                        records.append(item)
+                        existing_ids.add(item.id)
+            except Exception:
+                weights = {}
+        ordered = sorted(
+            records,
+            key=lambda row: (
+                len(row.required_context),
+                weights.get(row.id, 1.0),
+                1 if row.data_origin == "evolved_experience" else 0,
+            ),
+            reverse=True,
+        )
+        for row in ordered:
             if row.category != query.category:
                 continue
             if any(term.casefold() in environment for term in row.incompatible_context):

@@ -136,6 +136,7 @@ def create_support_tools(
                             "text": result.data["answer"],
                             "customer_reply": result.data["message"],
                             "knowledge_id": result.data.get("id"),
+                            "category": result.data.get("category"),
                         },
                         "tool_result",
                         f"advice:{conversation}:{current.id}",

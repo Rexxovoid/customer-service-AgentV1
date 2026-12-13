@@ -31,7 +31,11 @@ class AccountStore:
                 username TEXT PRIMARY KEY, user_id TEXT UNIQUE NOT NULL,
                 password_hash TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
                 version INTEGER NOT NULL DEFAULT 1, synthetic INTEGER NOT NULL DEFAULT 1,
-                created_at REAL NOT NULL, updated_at REAL NOT NULL)""")
+                created_at REAL NOT NULL, updated_at REAL NOT NULL,
+                role TEXT NOT NULL DEFAULT 'user')""")
+            columns = {r["name"] for r in db.execute("PRAGMA table_info(accounts)")}
+            if "role" not in columns:
+                db.execute("ALTER TABLE accounts ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
 
     def connect(self):
         return connect_sqlite(self.path)
@@ -60,6 +64,29 @@ class AccountStore:
             )
             if cursor.rowcount != 1:
                 raise ValueError("模拟账号不存在")
+
+    def ensure_admin(self, username="admin", password=None, user_id="ADMIN-001"):
+        """创建或确认本地管理员模拟账号；已存在时不覆盖密码，返回(账号记录, 新密码或None)。"""
+        existing = self.get(username)
+        if existing:
+            if existing.get("role") != "admin":
+                with self.connect() as db:
+                    db.execute(
+                        "UPDATE accounts SET role='admin', updated_at=? WHERE username=?",
+                        (time.time(), username),
+                    )
+                existing = self.get(username)
+            return existing, None
+        raw_password = password or secrets.token_urlsafe(18)
+        now = time.time()
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO accounts("
+                "username,user_id,password_hash,enabled,version,synthetic,created_at,updated_at,role"
+                ") VALUES (?,?,?,?,?,?,?,?,?)",
+                (username, user_id, self.passwords.hash(raw_password), 1, 1, 1, now, now, "admin"),
+            )
+        return self.get(username), raw_password
 
 
 def inspect_users(data_dir):
@@ -143,7 +170,9 @@ def initialize(store, users, credentials, apply=False):
             username = "demo_" + user.lower()
             now = time.time()
             db.execute(
-                "INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?)",
+                "INSERT INTO accounts("
+                "username,user_id,password_hash,enabled,version,synthetic,created_at,updated_at,role"
+                ") VALUES (?,?,?,?,?,?,?,?,?)",
                 (
                     username,
                     user,
@@ -153,6 +182,7 @@ def initialize(store, users, credentials, apply=False):
                     1,
                     now,
                     now,
+                    "user",
                 ),
             )
             rows.append(
@@ -174,7 +204,7 @@ def initialize(store, users, credentials, apply=False):
 def main():
     """开发专用显式初始化/重置；预览不会创建账号，输出仅含统计。"""
     parser = argparse.ArgumentParser(description="模拟账号管理（仅本地开发）")
-    parser.add_argument("action", choices=["init", "reset"])
+    parser.add_argument("action", choices=["init", "reset", "init-admin"])
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--username")
     args = parser.parse_args()
@@ -187,6 +217,45 @@ def main():
             if issues and args.apply:
                 parser.error("存在数据异常，未生成账号；请先核对预览")
             print(json.dumps(initialize(store, users, DEFAULT_CREDENTIALS, args.apply)))
+        elif args.action == "init-admin":
+            username = args.username or "admin"
+            existing = store.get(username)
+            if not args.apply:
+                print(
+                    json.dumps(
+                        {
+                            "username": username,
+                            "exists": bool(existing),
+                            "planned_new": int(not existing),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+            account, password = store.ensure_admin(username=username)
+            if password is not None:
+                rows = (
+                    json.loads(DEFAULT_CREDENTIALS.read_text(encoding="utf-8"))
+                    if DEFAULT_CREDENTIALS.exists()
+                    else []
+                )
+                rows = [x for x in rows if x["username"] != username]
+                rows.append(
+                    {
+                        "username": username,
+                        "password": password,
+                        "user_id": account["user_id"],
+                        "role": "admin",
+                        "synthetic": True,
+                        "order_count": 0,
+                        "example_order_ids": [],
+                        "generated_at": account["created_at"],
+                    }
+                )
+                save_credentials(DEFAULT_CREDENTIALS, rows)
+                print("管理员模拟账号已创建；密码仅见本地凭据清单。")
+            else:
+                print("管理员模拟账号已存在，密码未变更。")
         else:
             if not args.username or not args.apply:
                 parser.error("重置需指定--username及--apply，仅限本地模拟账号")
@@ -206,6 +275,7 @@ def main():
                 {
                     "username": args.username,
                     "user_id": row["user_id"],
+                    "role": row.get("role", "user"),
                     "password": password,
                     "synthetic": True,
                     **users.get(row["user_id"], {"order_count": 0, "example_order_ids": []}),

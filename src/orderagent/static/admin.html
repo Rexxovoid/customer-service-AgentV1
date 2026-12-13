@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>OrderAgent · 经验演化调试台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/admin.css">
+  <script src="/static/admin.js" defer></script>
+</head>
+<body>
+  <!-- 管理员专属登录屏（未登录或当前为普通用户时展示） -->
+  <main class="auth-screen" id="auth-screen">
+    <section class="auth-card">
+      <div class="auth-brand">
+        <span class="dev-badge">DEV</span>
+        <div>
+          <h1>OrderAgent · 经验演化调试台</h1>
+          <p>独立于购物商城前端，专注于 Agent 售后经验聚合、权重调优、草案审核与匹配调试。</p>
+        </div>
+      </div>
+
+      <div class="auth-warn" id="non-admin-box" hidden>
+        <p id="non-admin-text">当前登录的是普通用户账号，无权访问经验演化调试台。</p>
+        <div class="auth-warn-actions">
+          <button type="button" class="btn danger" id="switch-to-admin">退出当前账号并切换管理员</button>
+          <a class="btn ghost" href="/">返回购物商城</a>
+        </div>
+      </div>
+
+      <form id="admin-login-form" class="auth-form">
+        <label for="admin-username">管理员账号</label>
+        <input id="admin-username" name="username" autocomplete="username" maxlength="120" required value="admin" placeholder="admin">
+        <label for="admin-password">密码</label>
+        <input id="admin-password" name="password" type="password" autocomplete="current-password" maxlength="256" required placeholder="密码见 runtime/auth/demo_credentials.json">
+        <button id="admin-login-btn" class="btn primary block" type="submit">进入经验演化调试台</button>
+        <p id="admin-login-error" class="auth-error" role="status"></p>
+      </form>
+
+      <footer class="auth-foot">
+        <span>本地模拟管理员认证 · 初始化命令：<code>uv run orderagent-accounts init-admin --apply</code></span>
+        <a href="/">前往购物商城 ↗</a>
+      </footer>
+    </section>
+  </main>
+
+  <!-- 管理员：独立经验演化调试台主界面 -->
+  <div class="console" id="console" hidden>
+    <header class="topbar">
+      <div class="brand">
+        <span class="dev-badge">DEV</span>
+        <div>
+          <strong>OrderAgent · 经验演化调试台</strong>
+          <small>独立调试入口 <code>/admin</code> · Tier 1 权重自动调优 · Tier 2 草案审核发布 · 退货边界严格隔离</small>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span class="user-pill" id="admin-user-pill">admin</span>
+        <a class="btn ghost" href="/" target="_blank" rel="noopener">新标签打开商城 ↗</a>
+        <button type="button" class="btn ghost" id="admin-logout">退出登录</button>
+      </div>
+    </header>
+
+    <main class="body">
+      <section class="kpi-grid" id="admin-kpis" aria-label="演化指标总览"></section>
+
+      <section class="toolbar">
+        <div class="controls">
+          <label class="field">
+            <span>最小频次阈值</span>
+            <input type="number" id="evo-min-freq" min="1" max="100" value="2">
+          </label>
+          <label class="check">
+            <input type="checkbox" id="evo-use-llm">
+            <span>调用 LLM 润色草案（DeepSeek，耗时较长）</span>
+          </label>
+          <button type="button" class="btn primary" id="evo-run">运行演化分析</button>
+        </div>
+        <div class="controls">
+          <button type="button" class="btn" id="evo-export">导出 RAGFlow 文档</button>
+          <button type="button" class="btn" id="evo-refresh">刷新数据</button>
+        </div>
+      </section>
+
+      <nav class="tabs" role="tablist">
+        <button type="button" class="tab active" data-tab="proposals" role="tab" aria-selected="true">经验草案与审核 <em id="tab-count-proposals">0</em></button>
+        <button type="button" class="tab" data-tab="clusters" role="tab" aria-selected="false">高频问题与盲区 <em id="tab-count-clusters">0</em></button>
+        <button type="button" class="tab" data-tab="weights" role="tab" aria-selected="false">方案效果与权重 <em id="tab-count-weights">0</em></button>
+        <button type="button" class="tab" data-tab="sandbox" role="tab" aria-selected="false">在线匹配沙盒调试</button>
+        <button type="button" class="tab" data-tab="runs" role="tab" aria-selected="false">演化运行轨迹 <em id="tab-count-runs">0</em></button>
+      </nav>
+
+      <!-- Tab 1: 经验草案与审核 -->
+      <section class="panel" id="panel-proposals">
+        <div class="proposal-filters" id="proposal-filters">
+          <button type="button" class="pfilter active" data-status="">全部</button>
+          <button type="button" class="pfilter" data-status="draft">待审核</button>
+          <button type="button" class="pfilter" data-status="published">已发布</button>
+          <button type="button" class="pfilter" data-status="rolled_back">已回滚</button>
+          <button type="button" class="pfilter" data-status="rejected">已驳回</button>
+        </div>
+        <div class="proposal-list" id="proposal-list"></div>
+      </section>
+
+      <!-- Tab 2: 高频问题与盲区 -->
+      <section class="panel" id="panel-clusters" hidden>
+        <div class="table-wrap">
+          <table class="dev-table">
+            <thead><tr><th>品类</th><th>归一化问题聚类</th><th>频次</th><th>解决率</th><th>转人工率</th><th>状态</th><th>脱敏代表原话</th></tr></thead>
+            <tbody id="cluster-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Tab 3: 方案效果与权重 -->
+      <section class="panel" id="panel-weights" hidden>
+        <div class="table-wrap">
+          <table class="dev-table">
+            <thead><tr><th>知识 ID</th><th>品类</th><th>方案摘要</th><th>给出</th><th>解决</th><th>无效</th><th>复发</th><th>转人工</th><th>排序权重</th><th>操作</th></tr></thead>
+            <tbody id="weight-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Tab 4: 在线匹配沙盒调试 -->
+      <section class="panel" id="panel-sandbox" hidden>
+        <div class="sandbox-grid">
+          <form class="sandbox-form" id="sandbox-form">
+            <h3>沙盒试查（只读，不写入业务状态）</h3>
+            <p class="sandbox-hint">直接调用本地排查检索器（融合当前已发布经验与排序权重），发布、修改或回滚经验后可立刻验证命中结果。</p>
+            <label>
+              <span>商品品类</span>
+              <select id="sim-category">
+                <option value="headphones">耳机（headphones）</option>
+                <option value="mice">鼠标（mice）</option>
+                <option value="keyboards">键盘（keyboards）</option>
+              </select>
+            </label>
+            <label>
+              <span>模拟用户口语提问 / 症状</span>
+              <textarea id="sim-issue" rows="3" maxlength="500" required placeholder="例如：我的耳机左耳突然没声音了，怎么办？"></textarea>
+            </label>
+            <label>
+              <span>已知环境信息（可选）</span>
+              <input id="sim-env" maxlength="200" placeholder="例如：罗技 Windows 11 蓝牙">
+            </label>
+            <button type="submit" class="btn primary" id="sim-submit">立即测试命中</button>
+          </form>
+          <div class="sandbox-result" id="sandbox-result">
+            <div class="empty">在左侧输入用户口语化售后问题，点击「立即测试命中」查看当前 Agent 会选中的方案、来源与权重。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 5: 演化运行轨迹 -->
+      <section class="panel" id="panel-runs" hidden>
+        <div class="table-wrap">
+          <table class="dev-table">
+            <thead><tr><th>运行 ID</th><th>时间</th><th>触发源</th><th>模式</th><th>阈值</th><th>扫描问题</th><th>扫描事件</th><th>调优权重</th><th>新增草案</th><th>刷新草案</th></tr></thead>
+            <tbody id="run-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- RAGFlow 导出预览弹窗 -->
+  <div class="modal" id="export-modal" hidden>
+    <div class="modal-backdrop" id="export-backdrop"></div>
+    <article class="modal-card" role="dialog" aria-modal="true" aria-labelledby="export-title">
+      <div class="modal-head">
+        <h2 id="export-title">RAGFlow 经验知识导出完成</h2>
+        <button type="button" class="btn ghost small" id="export-close">关闭</button>
+      </div>
+      <p class="export-meta" id="export-meta"></p>
+      <pre class="export-preview" id="export-preview"></pre>
+    </article>
+  </div>
+
+  <div class="toast" id="toast" role="status" hidden></div>
+</body>
+</html>

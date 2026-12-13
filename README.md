@@ -27,10 +27,11 @@ uv run orderagent --user-id DEMO-U-004
 ```powershell
 uv run orderagent-accounts init
 uv run orderagent-accounts init --apply
+uv run orderagent-accounts init-admin --apply
 uv run orderagent-web
 ```
 
-打开 **http://127.0.0.1:8000** 进入「极物 GEEKMART」演示商城：未登录可浏览商品与品牌店铺，点击「联系客服/问客服」登录后在右侧客服窗口对话（所有店铺客服均为同一个 OrderAgent），Enter发送、Shift+Enter换行。端口被占用可加`--port 8001`。停止服务在终端按Ctrl+C。
+打开 **http://127.0.0.1:8000** 进入「极物 GEEKMART」演示商城：未登录可浏览商品与品牌店铺，点击「联系客服/问客服」登录后在右侧客服窗口对话（所有店铺客服均为同一个 OrderAgent），Enter发送、Shift+Enter换行。打开独立的开发者调试台 **http://127.0.0.1:8000/admin** 并使用 `admin` 管理员账号登录，可专注查看高频售后问题聚类、方案解决率与权重、运行演化分析、在线编辑审核/发布/回滚经验草案、使用沙盒试查实时验证命中效果以及导出 RAGFlow 知识文档；也可通过命令行 `uv run orderagent-evolve run|status|list|review|export` 管理。端口被占用可加`--port 8001`。停止服务在终端按Ctrl+C。
 
 网页使用账号密码登录，账号与已有订单user_id关联。演示密码仅在本机[runtime/auth/demo_credentials.json](runtime/auth/demo_credentials.json)查看和复制，不提交或公开该文件；账号存储于独立SQLite。初始化重复执行只补新账号，不覆盖密码。操作与重置说明见[演示账号指南](docs/accounts-guide.md)。
 

@@ -1,0 +1,481 @@
+"use strict";
+
+/*
+ * OrderAgent · 独立经验演化调试台前端（/admin）。
+ * 与购物商城前端完全分离；仅允许 role === "admin" 访问，
+ * 所有服务端返回文本只经 textContent / value 渲染，禁止 HTML 注入。
+ */
+
+const $ = selector => document.querySelector(selector);
+const categoryNames = {headphones: "耳机", mice: "鼠标", keyboards: "键盘"};
+const statusLabels = {draft: "待审核", published: "已发布", rejected: "已驳回", rolled_back: "已回滚"};
+const kindLabels = {new_solution: "高频盲区新增", optimize_existing: "已有方案优化"};
+
+let csrf = "";
+let overview = null;
+let proposalFilter = "";
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function pct(value) {
+  return `${Math.round((Number(value) || 0) * 100)}%`;
+}
+
+function formatTime(seconds) {
+  if (!seconds) return "—";
+  const date = new Date(seconds * 1000);
+  const pad = n => String(n).padStart(2, "0");
+  const t = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return date.toDateString() === new Date().toDateString() ? t : `${date.getMonth() + 1}-${date.getDate()} ${t}`;
+}
+
+function bar(ratio, warn = false) {
+  const wrap = el("div", `kpi-bar${warn ? " warn" : ""}`);
+  const fill = el("i");
+  fill.style.width = `${Math.min(100, Math.max(0, Math.round((Number(ratio) || 0) * 100)))}%`;
+  wrap.append(fill);
+  return wrap;
+}
+
+function toast(text) {
+  const node = $("#toast");
+  node.textContent = text;
+  node.hidden = false;
+  window.clearTimeout(toast.timer);
+  toast.timer = window.setTimeout(() => { node.hidden = true; }, 2800);
+}
+
+async function request(path, body) {
+  const response = await fetch(path, {
+    method: body === undefined ? "GET" : "POST",
+    credentials: "same-origin",
+    headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
+    ...(body === undefined ? {} : {body: JSON.stringify(body)}),
+  });
+  let data = {};
+  try { data = await response.json(); } catch { /* 非JSON响应 */ }
+  if (!response.ok) {
+    const id = data.request_id || response.headers.get("X-Request-ID");
+    const msg = typeof data.detail === "string" ? data.detail : "请求失败，请稍后重试。";
+    const error = new Error(`${msg}${id ? ` 问题编号：${id}` : ""}`);
+    error.status = response.status;
+    throw error;
+  }
+  return data;
+}
+
+async function connect() {
+  try {
+    const session = await request("/api/session");
+    csrf = session.csrf_token;
+    const isAdmin = Boolean(session.authenticated && session.role === "admin");
+    $("#console").hidden = !isAdmin;
+    $("#auth-screen").hidden = isAdmin;
+    if (!isAdmin) {
+      const nonAdmin = Boolean(session.authenticated && session.role !== "admin");
+      $("#non-admin-box").hidden = !nonAdmin;
+      $("#admin-login-form").hidden = nonAdmin;
+      if (nonAdmin) {
+        $("#non-admin-text").textContent = `当前已登录普通账号 ${session.username}，无权访问经验演化调试台。`;
+      } else {
+        $("#admin-password").focus();
+      }
+      return;
+    }
+    $("#admin-user-pill").textContent = session.username;
+    await refreshOverview();
+  } catch (error) {
+    $("#admin-login-error").textContent = error.message || "无法连接本地服务";
+  }
+}
+
+async function refreshOverview() {
+  try {
+    overview = await request("/api/admin/evolution/overview");
+    renderOverview();
+  } catch (error) {
+    if (error.status === 401 || error.status === 403) await connect();
+    else toast(error.message || "加载演化数据失败");
+  }
+}
+
+function renderOverview() {
+  if (!overview) return;
+  const m = overview.metrics;
+  const cards = [
+    {label: "累计分析问题", value: String(m.scanned_issues), sub: `共 ${m.scanned_events} 条脱敏事件`, cls: ""},
+    {label: "总体解决率", value: pct(m.overall_resolution_rate), sub: `已解决 ${m.resolved_issues} 起`, cls: "ok", ratio: m.overall_resolution_rate},
+    {label: "转人工率", value: pct(m.overall_handoff_rate), sub: `转人工 ${m.handoff_issues} · 无效反馈 ${m.feedback_events}`, cls: m.overall_handoff_rate >= 0.4 ? "warn" : "", ratio: m.overall_handoff_rate, warn: true},
+    {label: "已调优权重方案", value: `${m.tuned_weights}/${m.tracked_knowledge}`, sub: "Tier 1 自动排序调优", cls: "info"},
+    {label: "已发布生效经验", value: String(m.published), sub: `回滚 ${m.rolled_back} · 驳回 ${m.rejected}`, cls: "ok"},
+    {label: "待审核草案", value: String(m.draft), sub: m.last_run_at ? `最近分析 ${formatTime(m.last_run_at)}` : "尚未运行分析", cls: m.draft > 0 ? "warn" : ""},
+  ];
+  $("#admin-kpis").replaceChildren(...cards.map(c => {
+    const node = el("article", `kpi-card ${c.cls}`);
+    node.append(el("small", "", c.label), el("strong", "", c.value));
+    if (typeof c.ratio === "number") node.append(bar(c.ratio, c.warn));
+    node.append(el("span", "kpi-sub", c.sub));
+    return node;
+  }));
+
+  $("#tab-count-proposals").textContent = overview.proposals.length;
+  $("#tab-count-clusters").textContent = overview.frequent_clusters.length;
+  $("#tab-count-weights").textContent = overview.knowledge_stats.length;
+  $("#tab-count-runs").textContent = overview.runs.length;
+  renderProposals();
+  renderClusters();
+  renderWeights();
+  renderRuns();
+}
+
+function renderProposals() {
+  const container = $("#proposal-list");
+  const list = (overview?.proposals || []).filter(p => !proposalFilter || p.status === proposalFilter);
+  if (!list.length) {
+    container.replaceChildren(el("div", "empty", "当前筛选条件下暂无经验草案。可点击上方「运行演化分析」扫描高频售后问题。"));
+    return;
+  }
+  container.replaceChildren(...list.map(p => {
+    const card = el("article", "proposal-card");
+    const head = el("div", "proposal-head");
+    const meta = el("div", "proposal-meta");
+    meta.append(
+      el("span", "mono", p.id),
+      el("span", `dev-tag ${p.status}`, statusLabels[p.status] || p.status),
+      el("span", "dev-tag", kindLabels[p.kind] || p.kind),
+      el("span", "dev-tag", categoryNames[p.category] || p.category),
+      el("span", "mono", `v${p.version} · ${p.sample_count} 案例`),
+    );
+    if (p.target_knowledge_id) meta.append(el("span", "dev-tag", `目标 ${p.target_knowledge_id}`));
+    head.append(meta, el("span", "mono", formatTime(p.updated_at)));
+
+    const title = el("h3", "proposal-title", p.question);
+    const evBox = el("div", "proposal-evidence");
+    (p.evidence_summary || []).forEach(sample => evBox.append(el("span", "", `脱敏样本：${sample}`)));
+
+    const editor = el("div", "proposal-editor");
+    const mkField = (labelText, tag, value, full = false) => {
+      const lbl = el("label", full ? "full" : "");
+      lbl.append(document.createTextNode(labelText));
+      const ctrl = document.createElement(tag);
+      ctrl.value = value || "";
+      lbl.append(ctrl);
+      return {lbl, ctrl};
+    };
+    const fQuestion = mkField("问题标题", "input", p.question);
+    const fApplicability = mkField("适用条件", "input", p.applicability);
+    const fAnswer = mkField("标准排查方案（知识依据）", "textarea", p.answer, true);
+    const fReply = mkField("客服回复话术（用户可见）", "textarea", p.customer_reply, true);
+    const fAliases = mkField("口语别名（逗号分隔）", "input", (p.aliases || []).join("，"));
+    const fNote = mkField("审核备注", "input", p.review_note || "");
+    editor.append(fQuestion.lbl, fApplicability.lbl, fAnswer.lbl, fReply.lbl, fAliases.lbl, fNote.lbl);
+
+    const readEdits = () => ({
+      question: fQuestion.ctrl.value.trim(),
+      applicability: fApplicability.ctrl.value.trim(),
+      answer: fAnswer.ctrl.value.trim(),
+      customer_reply: fReply.ctrl.value.trim(),
+      aliases: fAliases.ctrl.value.split(/[,，、]/).map(s => s.trim()).filter(Boolean),
+      review_note: fNote.ctrl.value.trim(),
+    });
+
+    const submitReview = async (action, label) => {
+      try {
+        const res = await request(`/api/admin/evolution/proposals/${encodeURIComponent(p.id)}/review`, {action, ...readEdits()});
+        overview = res.overview;
+        renderOverview();
+        toast(`${p.id} 已${label}`);
+      } catch (error) { toast(error.message || "操作失败"); }
+    };
+
+    const actions = el("div", "proposal-actions");
+    const info = el("span", "mono", `指标：${JSON.stringify(p.metrics || {})}`);
+    const btns = el("div", "proposal-btns");
+    if (p.status !== "published") {
+      const pub = el("button", "btn success small", "批准发布");
+      pub.type = "button";
+      pub.addEventListener("click", () => submitReview("publish", "发布并在线生效"));
+      btns.append(pub);
+    }
+    const save = el("button", "btn small", "保存修改");
+    save.type = "button";
+    save.addEventListener("click", () => submitReview("update", "保存"));
+    btns.append(save);
+    if (p.status === "published") {
+      const rb = el("button", "btn warn small", "一键回滚");
+      rb.type = "button";
+      rb.addEventListener("click", () => submitReview("rollback", "回滚下线"));
+      btns.append(rb);
+    }
+    if (p.status === "draft") {
+      const rej = el("button", "btn danger small", "驳回");
+      rej.type = "button";
+      rej.addEventListener("click", () => submitReview("reject", "驳回"));
+      btns.append(rej);
+    }
+    actions.append(info, btns);
+    card.append(head, title, evBox, editor, actions);
+    return card;
+  }));
+}
+
+function renderClusters() {
+  const tbody = $("#cluster-tbody");
+  const rows = overview?.frequent_clusters || [];
+  if (!rows.length) {
+    const tr = el("tr");
+    const td = el("td", "", "暂无售后问题聚类数据（用户在商城咨询质量问题后将自动沉淀）。");
+    td.colSpan = 7;
+    tr.append(td);
+    tbody.replaceChildren(tr);
+    return;
+  }
+  tbody.replaceChildren(...rows.map(c => {
+    const tr = el("tr");
+    const resTd = el("td");
+    const resBox = el("div", "rate-cell");
+    resBox.append(el("span", "mono", pct(c.resolution_rate)), bar(c.resolution_rate));
+    resTd.append(resBox);
+    const hoTd = el("td");
+    const hoBox = el("div", "rate-cell");
+    hoBox.append(el("span", "mono", pct(c.handoff_rate)), bar(c.handoff_rate, true));
+    hoTd.append(hoBox);
+    const stateTd = el("td");
+    stateTd.append(el("span", `dev-tag ${c.blind_spot ? "blind" : "healthy"}`, c.blind_spot ? "盲区/低效" : "正常"));
+    tr.append(
+      el("td", "", c.category_name),
+      el("td", "", c.label),
+      el("td", "mono", String(c.issue_count)),
+      resTd,
+      hoTd,
+      stateTd,
+      el("td", "", (c.samples || []).join("；") || "—"),
+    );
+    return tr;
+  }));
+}
+
+function renderWeights() {
+  const tbody = $("#weight-tbody");
+  const rows = overview?.knowledge_stats || [];
+  if (!rows.length) {
+    const tr = el("tr");
+    const td = el("td", "", "暂无方案权重记录，请先点击「运行演化分析」。");
+    td.colSpan = 10;
+    tr.append(td);
+    tbody.replaceChildren(tr);
+    return;
+  }
+  tbody.replaceChildren(...rows.map(s => {
+    const tr = el("tr");
+    const w = Number(s.weight);
+    const wCls = w > 1.02 ? "up" : w < 0.98 ? "down" : "";
+    const wTd = el("td");
+    wTd.append(el("span", `weight-badge ${wCls}`, w.toFixed(3)));
+    if (s.manual_override) wTd.append(document.createTextNode(" "), el("span", "dev-tag", "锁定"));
+    const opTd = el("td");
+    const resetBtn = el("button", "btn small", "重置 1.0");
+    resetBtn.type = "button";
+    resetBtn.addEventListener("click", async () => {
+      try {
+        const res = await request(`/api/admin/evolution/weights/${encodeURIComponent(s.knowledge_id)}/reset`, {weight: 1.0, lock: false});
+        overview = res.overview;
+        renderOverview();
+        toast(`${s.knowledge_id} 权重已重置为 1.000`);
+      } catch (error) { toast(error.message || "重置失败"); }
+    });
+    opTd.append(resetBtn);
+    tr.append(
+      el("td", "mono", s.knowledge_id),
+      el("td", "", categoryNames[s.category] || s.category || "—"),
+      el("td", "", s.title),
+      el("td", "mono", String(s.advice_count)),
+      el("td", "mono", String(s.resolved_count)),
+      el("td", "mono", String(s.feedback_count)),
+      el("td", "mono", String(s.reopen_count)),
+      el("td", "mono", String(s.handoff_count)),
+      wTd,
+      opTd,
+    );
+    return tr;
+  }));
+}
+
+function renderRuns() {
+  const tbody = $("#run-tbody");
+  const rows = overview?.runs || [];
+  if (!rows.length) {
+    const tr = el("tr");
+    const td = el("td", "", "尚未运行演化分析。");
+    td.colSpan = 10;
+    tr.append(td);
+    tbody.replaceChildren(tr);
+    return;
+  }
+  tbody.replaceChildren(...rows.map(r => {
+    const tr = el("tr");
+    tr.append(
+      el("td", "mono", r.id),
+      el("td", "mono", formatTime(r.created_at)),
+      el("td", "", r.trigger),
+      el("td", "", r.use_llm ? "统计 + LLM" : "离线统计"),
+      el("td", "mono", String(r.min_frequency)),
+      el("td", "mono", String(r.scanned_issues)),
+      el("td", "mono", String(r.scanned_events)),
+      el("td", "mono", String(r.weights_updated)),
+      el("td", "mono", String(r.proposals_created)),
+      el("td", "mono", String(r.proposals_updated)),
+    );
+    return tr;
+  }));
+}
+
+// ---------- 事件绑定 ----------
+$("#admin-login-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const btn = $("#admin-login-btn");
+  btn.disabled = true;
+  btn.textContent = "登录中…";
+  $("#admin-login-error").textContent = "";
+  try {
+    await request("/api/login", {
+      username: $("#admin-username").value.trim(),
+      password: $("#admin-password").value,
+    });
+    $("#admin-password").value = "";
+    await connect();
+  } catch (error) {
+    $("#admin-login-error").textContent = error.message;
+    if (error.status === 401 || error.status === 403) await connect();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "进入经验演化调试台";
+  }
+});
+
+async function doLogout() {
+  try {
+    await request("/api/logout", {});
+    overview = null;
+    await connect();
+    toast("已退出登录");
+  } catch (error) { toast(error.message || "退出失败"); }
+}
+
+$("#admin-logout").addEventListener("click", doLogout);
+$("#switch-to-admin").addEventListener("click", doLogout);
+$("#evo-refresh").addEventListener("click", refreshOverview);
+
+$("#evo-run").addEventListener("click", async () => {
+  const btn = $("#evo-run");
+  btn.disabled = true;
+  btn.textContent = "分析中…";
+  try {
+    const minFreq = Math.max(1, Math.min(100, Number($("#evo-min-freq").value) || 2));
+    const useLlm = $("#evo-use-llm").checked;
+    const res = await request("/api/admin/evolution/run", {min_frequency: minFreq, use_llm: useLlm});
+    overview = res.overview;
+    renderOverview();
+    const r = res.run;
+    toast(`分析完成：调优权重 ${r.weights_updated} 项，新增草案 ${r.proposals_created} 条${res.llm_fallback ? "（未配模型密钥，已回退离线模板）" : ""}`);
+  } catch (error) {
+    toast(error.message || "演化分析失败");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "运行演化分析";
+  }
+});
+
+$("#evo-export").addEventListener("click", async () => {
+  try {
+    const res = await request("/api/admin/evolution/export-ragflow", {});
+    $("#export-meta").textContent = `已导出 ${res.count} 条已发布经验 → ${res.markdown_path}`;
+    $("#export-preview").textContent = res.preview;
+    $("#export-modal").hidden = false;
+  } catch (error) { toast(error.message || "导出失败"); }
+});
+
+["#export-close", "#export-backdrop"].forEach(id => {
+  $(id).addEventListener("click", () => { $("#export-modal").hidden = true; });
+});
+
+$("#sandbox-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const btn = $("#sim-submit");
+  btn.disabled = true;
+  btn.textContent = "测试中…";
+  try {
+    const res = await request("/api/admin/evolution/simulate", {
+      category: $("#sim-category").value,
+      issue: $("#sim-issue").value.trim(),
+      environment: $("#sim-env").value.trim(),
+    });
+    const box = $("#sandbox-result");
+    if (!res.matched) {
+      box.replaceChildren(el("div", "empty", "未命中任何知识或已发布经验 → 在线 Agent 将按规则转接人工客服。"));
+      return;
+    }
+    const r = res.result;
+    const card = el("div", "sim-card");
+    const head = el("div", "sim-head");
+    head.append(
+      el("span", "mono", r.id),
+      el("span", `dev-tag ${r.data_origin === "evolved_experience" ? "published" : ""}`, r.data_origin === "evolved_experience" ? "已发布进化经验" : `静态知识 (${r.data_origin})`),
+      el("span", "dev-tag", `handling: ${r.handling}`),
+      el("span", "weight-badge", `weight ${Number(r.weight).toFixed(3)}`),
+    );
+    card.append(
+      head,
+      el("h3", "proposal-title", r.question),
+      el("div", "sim-label", "适用条件"),
+      el("div", "sim-block", r.applicability),
+      el("div", "sim-label", "标准排查方案（知识依据）"),
+      el("div", "sim-block", r.answer),
+    );
+    if (r.customer_reply) {
+      card.append(el("div", "sim-label", "客服回复话术"), el("div", "sim-block", r.customer_reply));
+    }
+    if (r.missing_information && r.missing_information.length) {
+      card.append(el("div", "sim-label", "待补充信息"), el("div", "sim-block", r.missing_information.join("\n")));
+    }
+    box.replaceChildren(card);
+  } catch (error) {
+    toast(error.message || "沙盒测试失败");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "立即测试命中";
+  }
+});
+
+document.querySelectorAll(".tab").forEach(tab => {
+  tab.addEventListener("click", () => {
+    const target = tab.dataset.tab;
+    document.querySelectorAll(".tab").forEach(t => {
+      const active = t === tab;
+      t.classList.toggle("active", active);
+      t.setAttribute("aria-selected", String(active));
+    });
+    ["proposals", "clusters", "weights", "sandbox", "runs"].forEach(name => {
+      $(`#panel-${name}`).hidden = name !== target;
+    });
+  });
+});
+
+document.querySelectorAll("#proposal-filters .pfilter").forEach(btn => {
+  btn.addEventListener("click", () => {
+    proposalFilter = btn.dataset.status;
+    document.querySelectorAll("#proposal-filters .pfilter").forEach(b => b.classList.toggle("active", b === btn));
+    renderProposals();
+  });
+});
+
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") $("#export-modal").hidden = true;
+});
+
+connect();
