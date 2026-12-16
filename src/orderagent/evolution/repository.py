@@ -461,6 +461,7 @@ class EvolutionRepository:
         *,
         edits: dict | None = None,
         review_note: str = "",
+        preview_cases: dict[str, list[str]] | None = None,
     ) -> dict:
         """管理员审核/编辑/发布/回滚经验草案；发布前强校验SupportKnowledge结构。"""
         if action not in REVIEW_ACTIONS:
@@ -513,6 +514,7 @@ class EvolutionRepository:
                     item,
                     self.min_users,
                     rank,
+                    preview_cases=preview_cases if action == "preview" else None,
                 )
                 if action == "preview":
                     return {**item, "comparison": comparison}

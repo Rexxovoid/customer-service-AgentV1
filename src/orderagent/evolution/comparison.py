@@ -6,7 +6,9 @@ from orderagent.repositories.support_repository import JsonSupportRepository, no
 from orderagent.schemas.support_schema import SupportQuery
 
 
-def compare_retrieval(path, published, weights, candidate, item, min_users, rank):
+def compare_retrieval(
+    path, published, weights, candidate, item, min_users, rank, *, preview_cases=None
+):
     repo = JsonSupportRepository([path] if path else [])
     category = candidate.category
     target_id = item["target_knowledge_id"]
@@ -49,7 +51,10 @@ def compare_retrieval(path, published, weights, candidate, item, min_users, rank
         new = lookup(text, env, after)
         regressions += new == candidate.id and before != candidate.id
     holdout = item["metrics"].get("holdout", [])
-    holdout_hits = sum(lookup(text, environment, after) == candidate.id for text in holdout)
+
+    # 合成草案的发布门槛只使用入库时绑定的问法。外部参考集只能影响只读展示。
+    after_matches = {text: lookup(text, environment, after) == candidate.id for text in holdout}
+    holdout_hits = sum(after_matches[text] for text in holdout)
     users = item["metrics"].get("user_count", 0)
     reasons = []
     if item["metrics"].get("expires_at", 0) <= time.time():
@@ -66,7 +71,7 @@ def compare_retrieval(path, published, weights, candidate, item, min_users, rank
         reasons.append("未命中目标样本，请核对别名和环境")
     if regressions:
         reasons.append("存在检索回退或误覆盖，请收窄适用范围")
-    return {
+    result = {
         "passed": not reasons,
         "reasons": reasons,
         "user_count": users,
@@ -79,3 +84,25 @@ def compare_retrieval(path, published, weights, candidate, item, min_users, rank
         "after_hits": coverage,
         "regressions": regressions,
     }
+    if preview_cases is not None:
+        fingerprint = item["fingerprint"]
+        questions = (
+            holdout if fingerprint.startswith("synthetic:") else preview_cases.get(fingerprint)
+        )
+        if questions:
+            rows = [
+                {
+                    "text": text,
+                    "before": lookup(text, environment, published) == candidate.id,
+                    "after": after_matches[text]
+                    if text in after_matches
+                    else lookup(text, environment, after) == candidate.id,
+                }
+                for text in questions
+            ]
+            result["holdout_preview"] = {
+                "before_hits": sum(row["before"] for row in rows),
+                "after_hits": sum(row["after"] for row in rows),
+                "rows": rows,
+            }
+    return result

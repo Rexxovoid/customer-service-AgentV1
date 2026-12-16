@@ -362,6 +362,18 @@ def test_web_admin_evolution_rbac_and_workflow(web):
     )
     approved = client.post(url, json={"action": "publish", "aliases": ["灯不亮了"]})
     assert approved.json()["proposal"]["comparison"]["passed"]
+    assert "holdout_preview" not in approved.json()
+    assert "holdout_preview" not in approved.json()["proposal"]["comparison"]
+    assert approved.json()["proposal"]["comparison"]["holdout_count"] == 0
+    # 同主题合成问法仅供参考，不成为真实咨询的发布门槛。
+    edited = client.post(url, json={"action": "preview", "aliases": draft["aliases"]}).json()
+    details = edited["holdout_preview"]
+    assert details["before_hits"] == 0
+    assert details["after_hits"] == len(details["rows"]) == 4
+    assert all(not row["before"] and row["after"] for row in details["rows"])
+    assert edited["overview"]["proposals"] == approved.json()["overview"]["proposals"]
+    assert "holdout_preview" not in edited["proposal"]["comparison"]
+    assert client.post(url, json={"action": "preview", "preview_cases": {}}).status_code == 422
 
     # 回放写入管理员的同一个经验库，刷新后可继续审核。与已有同主题经验不重复。
     result = client.post("/api/admin/evolution/rehearse", json={}).json()
@@ -373,6 +385,10 @@ def test_web_admin_evolution_rbac_and_workflow(web):
     assert len(batch) == 15
     p = batch[0]
     url = f"/api/admin/evolution/proposals/{p['id']}/review"
+    preview = client.post(url, json={"action": "preview", "aliases": ["完全匹配不到"]}).json()
+    assert [r["text"] for r in preview["holdout_preview"]["rows"]] == p["metrics"]["holdout"]
+    assert not preview["proposal"]["comparison"]["passed"]
+    assert preview["holdout_preview"]["after_hits"] == 0
     assert client.post(url, json={"action": "publish"}).json()["proposal"]["status"] == "published"
     q = {"category": p["category"], "issue": p["metrics"]["holdout"][0]}
     assert client.post("/api/admin/evolution/simulate", json=q).json()["result"]["id"] == p["id"]

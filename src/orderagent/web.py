@@ -31,7 +31,7 @@ from orderagent.agents.agent_factory import create_order_agent
 from orderagent.diagnostics import redact_json_text
 from orderagent.evaluation.runner import Collector, flatten_runs
 from orderagent.evolution.engine import EvolutionEngine
-from orderagent.evolution.rehearsal import rehearse
+from orderagent.evolution.rehearsal import preview_cases, rehearse
 from orderagent.evolution.repository import EvolutionRepository
 from orderagent.integrations.handoff import HandoffResponse, MockHumanChatGateway
 from orderagent.models import create_deepseek_model
@@ -1251,13 +1251,20 @@ def create_web_app(
         acquire_or_conflict(evolution_lock, "正在分析经验，请稍后再试。")
         try:
             proposal = evolution_repo.review_proposal(
-                proposal_id, body.action, edits=edits or None, review_note=body.review_note
+                proposal_id,
+                body.action,
+                edits=edits or None,
+                review_note=body.review_note,
+                preview_cases=preview_cases() if body.action == "preview" else None,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         finally:
             evolution_lock.release()
-        return {"proposal": proposal, "overview": admin_overview()}
+        result = {"proposal": proposal, "overview": admin_overview()}
+        if body.action == "preview" and "holdout_preview" in proposal["comparison"]:
+            result["holdout_preview"] = proposal["comparison"].pop("holdout_preview")
+        return result
 
     @app.post("/api/admin/evolution/weights/{knowledge_id}/reset")
     def admin_evolution_weight_reset(

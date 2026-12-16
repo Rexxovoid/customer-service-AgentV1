@@ -8,7 +8,7 @@ import pytest
 
 from orderagent.evolution.cli import build_engine
 from orderagent.evolution.engine import cluster_symptom
-from orderagent.evolution.rehearsal import load_cases, rehearse
+from orderagent.evolution.rehearsal import load_cases, preview_cases, rehearse
 from orderagent.integrations.ragflow import RagflowKnowledge, RuleSelection
 from orderagent.repositories.support_repository import JsonSupportRepository
 from orderagent.schemas.support_schema import SupportQuery
@@ -211,3 +211,58 @@ def test_refresh_preserves_edits_and_does_not_resurrect(tmp_path):
 )
 def test_one_question(fields, expected):
     assert quality_question(fields) == expected
+
+
+def test_original_audio_experience_preview_uses_current_snapshot(tmp_path):
+    engine = make_engine(tmp_path)
+    for n, text in enumerate(["我耳机左耳没声音了", "新买的耳机没声音咋弄"]):
+        engine.issues.append(str(n), None, "statement", {"text": text}, "user_statement", "q")
+    engine.run_evolution()
+    store = engine.evolution
+    (draft,) = store.list_proposals()
+    old = store.review_proposal(draft["id"], "publish", edits={"aliases": ["没声音", "没有声音"]})
+    # 旧经验没有合成样本。参考集的结果不能改写它或干预真实样本门槛。
+    questions = preview_cases()
+
+    def preview(aliases):
+        return store.review_proposal(
+            old["id"], "preview", edits={"aliases": aliases}, preview_cases=questions
+        )["comparison"]
+
+    expanded = preview(draft["aliases"])
+    detail = expanded["holdout_preview"]
+    assert expanded["holdout_count"] == 0
+    assert (detail["before_hits"], detail["after_hits"]) == (1, 4)
+    assert [r["text"] for r in detail["rows"]] == questions[old["fingerprint"]]
+    assert all(r["after"] for r in detail["rows"])
+    assert store.get_proposal(old["id"]) == old
+    new = store.review_proposal(
+        old["id"], "update", edits={"aliases": draft["aliases"]}, preview_cases=questions
+    )
+    assert "holdout_preview" not in new["comparison"]
+    narrowed = preview(old["aliases"])
+    assert narrowed["passed"]
+    assert (
+        narrowed["holdout_preview"]["before_hits"],
+        narrowed["holdout_preview"]["after_hits"],
+    ) == (4, 1)
+    assert store.get_proposal(old["id"]) == new
+
+
+def test_preview_missing_cases_keeps_synthetic_gate(tmp_path, monkeypatch):
+    engine = make_engine(tmp_path)
+    rehearse(engine)
+    store = engine.evolution
+    item = store.list_proposals()[0]
+
+    def unavailable():
+        raise FileNotFoundError
+
+    monkeypatch.setattr("orderagent.evolution.rehearsal.load_cases", unavailable)
+    assert preview_cases() == {}
+    result = store.review_proposal(
+        item["id"], "preview", edits={"aliases": ["这句对不上呀"]}, preview_cases=preview_cases()
+    )["comparison"]
+    assert not result["passed"]
+    assert [r["text"] for r in result["holdout_preview"]["rows"]] == item["metrics"]["holdout"]
+    assert all(not row["before"] and not row["after"] for row in result["holdout_preview"]["rows"])

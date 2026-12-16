@@ -10,6 +10,12 @@ const $ = selector => document.querySelector(selector);
 const categoryNames = {headphones: "耳机", mice: "鼠标", keyboards: "键盘"};
 const statusLabels = {draft: "待审核", published: "已发布", rejected: "已驳回", rolled_back: "已回滚"};
 const kindLabels = {new_solution: "高频盲区新增", optimize_existing: "已有方案优化"};
+const holdoutStates = {
+  gained: {cls: "gained", label: "新增命中", change: "未命中 → 命中"},
+  lost: {cls: "lost", label: "失去命中", change: "命中 → 未命中"},
+  kept: {cls: "kept", label: "持续命中", change: "命中 → 命中"},
+  missed: {cls: "missed", label: "仍未命中", change: "未命中 → 未命中"},
+};
 
 let csrf = "";
 let overview = null;
@@ -40,6 +46,75 @@ function bar(ratio, warn = false) {
   fill.style.width = `${Math.min(100, Math.max(0, Math.round((Number(ratio) || 0) * 100)))}%`;
   wrap.append(fill);
   return wrap;
+}
+
+function holdoutRowState(before, after) {
+  if (!before && after) return holdoutStates.gained;
+  if (before && !after) return holdoutStates.lost;
+  if (before && after) return holdoutStates.kept;
+  return holdoutStates.missed;
+}
+
+function renderHoldoutPreview(box, holdout) {
+  const rows = Array.isArray(holdout?.rows) ? holdout.rows.filter(r => r && typeof r === "object") : [];
+  if (!rows.length) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  const counts = {gained: 0, lost: 0, kept: 0, missed: 0};
+  const items = rows.map(row => {
+    const state = holdoutRowState(row.before === true, row.after === true);
+    counts[state.cls] += 1;
+    const li = el("li", `holdout-row ${state.cls}`);
+    li.dataset.state = state.cls;
+    li.append(
+      el("span", `holdout-tag ${state.cls}`, state.label),
+      el("span", "holdout-text", row.text ?? ""),
+      el("span", "holdout-change mono", state.change),
+    );
+    return li;
+  });
+
+  const beforeHits = typeof holdout.before_hits === "number" && Number.isFinite(holdout.before_hits)
+    ? holdout.before_hits
+    : counts.kept + counts.lost;
+  const afterHits = typeof holdout.after_hits === "number" && Number.isFinite(holdout.after_hits)
+    ? holdout.after_hits
+    : counts.gained + counts.kept;
+  const total = rows.length;
+  const delta = afterHits - beforeHits;
+  const deltaText = delta > 0 ? `+${delta}` : String(delta);
+  const countLabel = total >= Math.max(beforeHits, afterHits) ? `共 ${total} 条` : `展示 ${total} 条`;
+
+  const head = el("div", "holdout-head");
+  const titleGroup = el("div", "holdout-title-group");
+  titleGroup.append(
+    el("strong", "holdout-title", "留出问法逐条对比"),
+    el(
+      "span",
+      `holdout-summary mono${delta > 0 ? " up" : delta < 0 ? " down" : ""}`,
+      `本条经验命中 ${beforeHits} → ${afterHits}（${countLabel}，${deltaText}）`,
+    ),
+  );
+  const countBox = el("div", "holdout-counts");
+  ["gained", "lost", "kept", "missed"].forEach(key => {
+    const s = holdoutStates[key];
+    const n = counts[key];
+    countBox.append(el("span", `holdout-tag ${s.cls}${n === 0 ? " zero" : ""}`, `${s.label} ${n}`));
+  });
+  head.append(titleGroup, countBox);
+
+  const note = el(
+    "p",
+    "sandbox-hint holdout-note",
+    "本地模拟说明：仅在本地检索中模拟是否命中本条经验，不能代表真实解决率或线上实际采用效果。",
+  );
+  const list = el("ul", "holdout-rows");
+  list.append(...items);
+
+  box.replaceChildren(head, note, list);
+  box.hidden = false;
 }
 
 function toast(text) {
@@ -211,28 +286,63 @@ function renderProposals() {
 
     const report = el("p", "sandbox-hint");
     report.setAttribute("aria-live", "polite");
+    const holdoutBox = el("section", "holdout-preview");
+    holdoutBox.hidden = true;
+    holdoutBox.setAttribute("aria-label", "留出问法对比");
+    holdoutBox.setAttribute("aria-live", "polite");
+    let previewTicket = 0;
+
+    function clearHoldoutPreview() {
+      holdoutBox.hidden = true;
+      holdoutBox.replaceChildren();
+    }
+    function invalidatePreview(message) {
+      previewTicket += 1;
+      clearHoldoutPreview();
+      report.textContent = message;
+    }
     function showComparison(c, label) {
+      const reasons = Array.isArray(c.reasons) ? c.reasons : [];
       report.textContent = label + (c.passed ? "通过" : "未通过") +
         " · 检索覆盖 " + c.before_hits + " → " + c.after_hits + "（共 " + c.positive_count + " 条）" +
         " · 新方案命中 " + c.candidate_hits + "/" + c.positive_count +
         (c.holdout_count ? " · 留出命中 " + c.holdout_hits + "/" + c.holdout_count : "") +
         " · 对照 " + c.control_count + " · 回退 " + c.regressions +
-        (c.reasons.length ? " · " + c.reasons.join("；") : "");
+        (reasons.length ? " · " + reasons.join("；") : "");
     }
     if (p.comparison?.positive_count) showComparison(p.comparison, "上次发布对比");
-    editor.addEventListener("input", () => { report.textContent = "内容已调整，请重新对比。"; });
+    editor.addEventListener("input", () => { invalidatePreview("内容已调整，请重新对比。"); });
     const submitReview = async (action, label) => {
+      const ticket = ++previewTicket;
+      if (action === "preview") {
+        clearHoldoutPreview();
+        report.textContent = "正在对比当前编辑…";
+      }
       try {
         const edits = action === "rollback" || action === "reject" ? {} : readEdits();
         const res = await request(`/api/admin/evolution/proposals/${encodeURIComponent(p.id)}/review`, {action, ...edits});
         if (action === "preview") {
-          if (JSON.stringify(edits) === JSON.stringify(readEdits())) showComparison(res.proposal.comparison, "当前编辑对比");
+          if (ticket !== previewTicket || !card.isConnected) return;
+          if (JSON.stringify(edits) !== JSON.stringify(readEdits())) {
+            invalidatePreview("内容已调整，请重新对比。");
+            return;
+          }
+          if (res.proposal?.comparison) showComparison(res.proposal.comparison, "当前编辑对比");
+          else report.textContent = "";
+          renderHoldoutPreview(holdoutBox, res.holdout_preview);
           return;
         }
         overview = res.overview;
         renderOverview();
         toast(`${p.id} 已${label}`);
-      } catch (error) { toast(error.message || "操作失败"); }
+      } catch (error) {
+        if (action === "preview") {
+          if (ticket !== previewTicket || !card.isConnected) return;
+          clearHoldoutPreview();
+          report.textContent = "对比失败，请检查内容或稍后重试。";
+        }
+        toast(error.message || "操作失败");
+      }
     };
 
     const actions = el("div", "proposal-actions");
@@ -248,7 +358,7 @@ function renderProposals() {
         fReply.ctrl.value = suggestion.customer_reply;
         fAliases.ctrl.value = [...new Set([...readEdits().aliases, ...suggestion.aliases])].join("，");
         replyHint();
-        report.textContent = "已填入合成测试建议，尚未保存。请检查适用条件、警告和别名，再做发布前对比。刷新可放弃。";
+        invalidatePreview("已填入合成测试建议，尚未保存。请检查适用条件、警告和别名，再做发布前对比。刷新可放弃。");
       });
       btns.append(use);
     }
@@ -279,7 +389,7 @@ function renderProposals() {
       btns.append(rej);
     }
     actions.append(info, btns);
-    card.append(head, title, evBox, editor, report, actions);
+    card.append(head, title, evBox, editor, report, holdoutBox, actions);
     return card;
   }));
 }

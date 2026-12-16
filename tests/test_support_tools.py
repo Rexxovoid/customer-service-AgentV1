@@ -39,12 +39,6 @@ def repository():
     return JsonSupportRepository([settings.support_path])
 
 
-def build(responses, *, gateway=None, **settings):
-    model = ScriptedChatModel(responses=responses)
-    graph = create_order_agent(Settings(**settings), model=model, handoff_gateway=gateway)
-    return graph, model
-
-
 def ask(graph, text, thread="quality", *, context=ToolContext(user_id="DEMO-U-001")):
     return graph.invoke(
         {"messages": [{"role": "user", "content": text}]},
@@ -57,8 +51,10 @@ def quality_call(issue="左耳没有声音", **kwargs):
     return tool_call("query_quality_support", {"category": "headphones", "issue": issue, **kwargs})
 
 
-def test_quality_advice_is_source_based_and_program_rendered():
-    graph, model = build([quality_call(), AIMessage(content="不应调用的第二套排查方案")])
+def test_quality_advice_is_source_based_and_program_rendered(
+    build_agent,
+):
+    graph, model = build_agent([quality_call(), AIMessage(content="不应调用的第二套排查方案")])
     state = ask(graph, "我的耳机左耳没有声音了")
     assert state["support_phase"] == "advised"
     assert state["support_advice"]["id"] == "DEMO-HP-K-0001"
@@ -73,9 +69,9 @@ def test_quality_advice_is_source_based_and_program_rendered():
 
 
 @pytest.mark.parametrize("feedback", ["没有解决", "还是没声音", "试了没用", "方案无效"])
-def test_unsuccessful_feedback_continues_quality_and_counts(feedback):
+def test_unsuccessful_feedback_continues_quality_and_counts(build_agent, feedback):
     gateway = RecordingGateway()
-    graph, model = build([quality_call()], gateway=gateway)
+    graph, model = build_agent([quality_call()], gateway=gateway)
     ask(graph, "我的耳机左耳没有声音了")
     state = ask(graph, feedback)
     assert state["support_phase"] == "awaiting_information"
@@ -85,9 +81,11 @@ def test_unsuccessful_feedback_continues_quality_and_counts(feedback):
     assert not gateway.requests
 
 
-def test_unrecognized_feedback_can_be_routed_by_model_to_handoff():
+def test_unrecognized_feedback_can_be_routed_by_model_to_handoff(
+    build_agent,
+):
     gateway = RecordingGateway()
-    graph, model = build(
+    graph, model = build_agent(
         [
             quality_call(),
             tool_call(
@@ -110,8 +108,8 @@ def test_unrecognized_feedback_can_be_routed_by_model_to_handoff():
         ("error", "transfer_failed", "转人工错误"),
     ],
 )
-def test_no_knowledge_uses_configured_mock(scenario, phase, expected):
-    graph, model = build([quality_call("不明故障XYZ")], mock_handoff_scenario=scenario)
+def test_no_knowledge_uses_configured_mock(build_agent, scenario, phase, expected):
+    graph, model = build_agent([quality_call("不明故障XYZ")], mock_handoff_scenario=scenario)
     state = ask(graph, "耳机不明故障XYZ")
     assert state["support_phase"] == phase
     assert expected in state["messages"][-1].text
@@ -121,9 +119,9 @@ def test_no_knowledge_uses_configured_mock(scenario, phase, expected):
 
 
 @pytest.mark.parametrize("fail,raises", [(True, False), (False, True)])
-def test_failure_never_claims_success_or_retries(fail, raises):
+def test_failure_never_claims_success_or_retries(build_agent, fail, raises):
     gateway = RecordingGateway(fail=fail, raises=raises)
-    graph, model = build([quality_call()], gateway=gateway)
+    graph, model = build_agent([quality_call()], gateway=gateway)
     ask(graph, "耳机左耳没有声音")
     state = ask(graph, "转人工")
     assert state["support_phase"] == "transfer_failed"
@@ -136,9 +134,11 @@ def test_failure_never_claims_success_or_retries(fail, raises):
     assert len(model._requests) == 1
 
 
-def test_successful_handoff_is_idempotent():
+def test_successful_handoff_is_idempotent(
+    build_agent,
+):
     gateway = RecordingGateway()
-    graph, _ = build([quality_call()], gateway=gateway)
+    graph, _ = build_agent([quality_call()], gateway=gateway)
     ask(graph, "耳机左耳没有声音")
     first = ask(graph, "转人工")
     second = ask(graph, "转人工")
@@ -146,9 +146,11 @@ def test_successful_handoff_is_idempotent():
     assert len(gateway.requests) == 1
 
 
-def test_repeated_quality_lookup_does_not_repeat_failed_solution():
+def test_repeated_quality_lookup_does_not_repeat_failed_solution(
+    build_agent,
+):
     gateway = RecordingGateway()
-    graph, model = build([quality_call()], gateway=gateway)
+    graph, model = build_agent([quality_call()], gateway=gateway)
     ask(graph, "耳机左耳没有声音")
     state = ask(graph, "还有别的方法吗")
     assert state["support_phase"] == "awaiting_information"
@@ -157,9 +159,11 @@ def test_repeated_quality_lookup_does_not_repeat_failed_solution():
     assert len(model._requests) == 2
 
 
-def test_after_handoff_quality_tool_stays_closed():
+def test_after_handoff_quality_tool_stays_closed(
+    build_agent,
+):
     gateway = RecordingGateway()
-    graph, _ = build([quality_call("陌生问题"), quality_call()], gateway=gateway)
+    graph, _ = build_agent([quality_call("陌生问题"), quality_call()], gateway=gateway)
     ask(graph, "耳机有陌生问题")
     state = ask(graph, "再检查左耳没有声音")
     assert state["support_phase"] == "transferred"
@@ -167,9 +171,11 @@ def test_after_handoff_quality_tool_stays_closed():
     assert len(gateway.requests) == 1
 
 
-def test_not_tried_and_resolved_feedback_do_not_transfer():
+def test_not_tried_and_resolved_feedback_do_not_transfer(
+    build_agent,
+):
     gateway = RecordingGateway()
-    graph, model = build(
+    graph, model = build_agent(
         [
             quality_call(),
             AIMessage(content="可以先试刚才那一次方案。"),
@@ -186,26 +192,32 @@ def test_not_tried_and_resolved_feedback_do_not_transfer():
     assert len(model._requests) == 2
 
 
-def test_explicit_handoff_needs_no_model_and_passes_issue():
+def test_explicit_handoff_needs_no_model_and_passes_issue(
+    build_agent,
+):
     gateway = RecordingGateway()
-    graph, model = build([AIMessage(content="不应调用")], gateway=gateway)
+    graph, model = build_agent([AIMessage(content="不应调用")], gateway=gateway)
     state = ask(graph, "转人工")
     assert state["support_phase"] == "transferred"
     assert gateway.requests[0].issue == "转人工"
     assert not model._requests
 
 
-def test_missing_context_never_contacts_gateway():
+def test_missing_context_never_contacts_gateway(
+    build_agent,
+):
     gateway = RecordingGateway()
-    graph, _ = build([quality_call("无匹配")], gateway=gateway)
+    graph, _ = build_agent([quality_call("无匹配")], gateway=gateway)
     state = ask(graph, "耳机无匹配问题", context=None)
     assert state["support_phase"] == "transfer_failed"
     assert "缺少可信用户" in state["messages"][-1].text
     assert not gateway.requests
 
 
-def test_new_thread_and_checkpoint_deletion_reset_attempt():
-    graph, _ = build([quality_call()])
+def test_new_thread_and_checkpoint_deletion_reset_attempt(
+    build_agent,
+):
+    graph, _ = build_agent([quality_call()])
     ask(graph, "耳机左耳没有声音", thread="old")
     state = ask(graph, "耳机左耳没有声音", thread="fresh")
     assert state["support_phase"] == "advised"
@@ -215,8 +227,10 @@ def test_new_thread_and_checkpoint_deletion_reset_attempt():
     assert len([m for m in state["messages"] if isinstance(m, ToolMessage)]) == 1
 
 
-def test_runtime_identity_and_result_cannot_be_supplied_by_model():
-    graph, _ = build(
+def test_runtime_identity_and_result_cannot_be_supplied_by_model(
+    build_agent,
+):
+    graph, _ = build_agent(
         [
             tool_call(
                 "handoff_to_human", {"reason": "故障", "user_id": "other", "status": "connected"}
@@ -230,12 +244,14 @@ def test_runtime_identity_and_result_cannot_be_supplied_by_model():
     assert "support_handoff" not in state
 
 
-def test_parallel_quality_calls_are_rejected():
+def test_parallel_quality_calls_are_rejected(
+    build_agent,
+):
     first = quality_call()
     second = quality_call()
     second.tool_calls[0]["id"] = "parallel-2"
     first.tool_calls.extend(second.tool_calls)
-    graph, _ = build([first, AIMessage(content="请逐个处理。")])
+    graph, _ = build_agent([first, AIMessage(content="请逐个处理。")])
     state = ask(graph, "耳机左耳没有声音")
     assert not state.get("support_advice")
     results = [m for m in state["messages"] if isinstance(m, ToolMessage)]
@@ -479,21 +495,23 @@ def test_mock_scenario_configuration(tmp_path, monkeypatch):
         {"request_id": "wrong-id", "status": "connected", "simulated": False, "agent_id": "999"},
     ],
 )
-def test_invalid_platform_response_is_a_failure(bad_result):
+def test_invalid_platform_response_is_a_failure(build_agent, bad_result):
     class InvalidGateway:
         def transfer(self, request):
             return bad_result
 
-    graph, _ = build([quality_call("无适用方案")], gateway=InvalidGateway())
+    graph, _ = build_agent([quality_call("无适用方案")], gateway=InvalidGateway())
     state = ask(graph, "耳机无适用方案")
     assert state["support_phase"] == "transfer_failed"
     assert "转人工错误" in state["messages"][-1].text
     assert "成功" not in state["messages"][-1].text
 
 
-def test_handoff_requests_are_isolated_by_user_thread():
+def test_handoff_requests_are_isolated_by_user_thread(
+    build_agent,
+):
     gateway = RecordingGateway()
-    graph, _ = build([quality_call("无适用方案")], gateway=gateway)
+    graph, _ = build_agent([quality_call("无适用方案")], gateway=gateway)
     for user in ("DEMO-U-001", "DEMO-U-002"):
         state = ask(graph, "耳机无适用方案", thread=user, context=ToolContext(user_id=user))
         assert state["support_phase"] == "transferred"
