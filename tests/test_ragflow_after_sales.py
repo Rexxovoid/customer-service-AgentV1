@@ -409,8 +409,8 @@ def test_sdk_timeout_is_forwarded_without_retry(monkeypatch):
         calls.append(kwargs)
         return SimpleNamespace(raise_for_status=lambda: None)
 
-    monkeypatch.setattr("orderagent.integrations.ragflow.requests.get", request)
-    monkeypatch.setattr("orderagent.integrations.ragflow.requests.post", request)
+    monkeypatch.setattr("orderagent.integrations.ragflow.requests.Session.get", request)
+    monkeypatch.setattr("orderagent.integrations.ragflow.requests.Session.post", request)
     client = TimeoutRAGFlow("test-key", "http://localhost", 60)
     client.get("/datasets")
     client.post("/retrieval", json={})

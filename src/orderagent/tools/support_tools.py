@@ -20,7 +20,13 @@ from orderagent.repositories.support_repository import (
 )
 from orderagent.schemas.order_schema import ToolContext, ToolResult
 from orderagent.schemas.support_schema import HandoffQuery, SupportQuery
-from orderagent.support_symptoms import adapt_experience_reply, is_known_single_side_audio
+from orderagent.support_symptoms import (
+    adapt_experience_reply,
+    has_known_model,
+    is_known_single_side_audio,
+    pick_low_risk_clarification,
+    symptom_label,
+)
 from orderagent.tools.issue_event_policy import save_resolution_before_end
 from orderagent.tools.session_policy import (
     AUTO_HANDOFF_FROM,
@@ -31,6 +37,10 @@ from orderagent.tools.session_policy import (
 )
 
 SAFETY_HANDOFF_PREFIX = "请立即停止充电和使用，断开电源并不要拆机。"
+NO_RULE_CLARIFY_REASON = "low_risk_no_applicable_rule_missing_context"
+_NO_RULE_CLARIFY_MARKER = "__no_rule_clarified__"
+POST_CLARIFY_MODEL_REASON = "补充条件后仍无适用规则；已核对但缺对应型号可验证步骤"
+POST_CLARIFY_GENERAL_REASON = "补充条件后仍无适用规则；已核对但缺对应型号或条件可验证步骤"
 ASK_LAST_ADVICE_RESULT = (
     "刚才给你的排查步骤你试过了吗？方便告诉我结果，"
     "如果都试过还是不行我可以帮你转人工处理。"
@@ -109,7 +119,16 @@ def transfer_support(
         elif code in {"RAG_RETRIEVAL_TIMEOUT", "RAG_SELECTION_TIMEOUT", "RAG_CONNECTION_ERROR"}:
             message = "售后资料查询暂时没有响应。" + message
         elif code in {"KNOWLEDGE_NO_RULE", "RAG_NO_CANDIDATES", "RAG_NO_APPLICABLE_RULE"}:
-            message = "暂时没有找到适合您当前情况的处理方案。" + message
+            tail = "，无需重复描述刚才的情况。" if connected else "。"
+            if POST_CLARIFY_MODEL_REASON in reason:
+                message = f"已核对您补充的信息，目前缺少对应型号的可验证排查步骤{tail}" + message
+            elif POST_CLARIFY_GENERAL_REASON in reason:
+                message = (
+                    f"已核对您补充的信息，目前缺少对应型号或当前条件的可验证排查步骤{tail}"
+                    + message
+                )
+            else:
+                message = "暂时没有找到适合您当前情况的处理方案。" + message
         elif code in RAG_ERROR_MESSAGES:
             message = "暂时无法核实可靠的售后处理依据。" + message
         is_risky = topic == "quality" and (
@@ -440,7 +459,7 @@ def create_support_tools(
         明确换成新的独立故障才令new_issue=true，不清楚先询问，禁止为规避次数伪造新问题。
         程序计数：第4、5次建议人工，第6次自动人工；补信息不增加次数。
         用户历史陈述冲突先请本人明确纠正；规则缺信息时只问缺项。
-        无适用规则、规则冲突或异常立即人工，不凭常识编方案。
+        规则冲突、高风险或异常立即人工；低风险无适用规则且缺关键条件时先补问1次，仍无规则再人工。
         用户只看整理后的步骤和必要提醒；原文、文档名、分块ID及内部流程仅供诊断，不向用户展示。
         明确要人工用handoff_to_human(request_human=true)；明确退货用handle_return。
         已解决或结束咨询用end_support_session。本工具单独调用；已无效的方案不重复推荐。
@@ -733,7 +752,69 @@ def create_support_tools(
             if code in {"RAG_NO_APPLICABLE_RULE", "RAG_NO_CANDIDATES"} and can_ask_last_result:
                 return ask_last_advice_result()
             state["support_error_code"] = code
+            rag_decision = getattr(exc, "rag_decision", None)
+            asked_list = clarification_history.get(key, [])
+            already_clarified_no_rule = _NO_RULE_CLARIFY_MARKER in asked_list
+            if (
+                code == "RAG_NO_APPLICABLE_RULE"
+                and rag_decision == "not_applicable"
+                and not safety_risk
+                and not has_prior_advice
+                and not already_clarified_no_rule
+            ):
+                known_text = " ".join([query.issue, effective_env, latest_user])
+                label = symptom_label(query.category, known_text)
+                picked = pick_low_risk_clarification(
+                    query.category, label, known_text, asked_list
+                )
+                if picked is not None:
+                    slot_key, question, field_label = picked
+                    msg = question
+                    clarification_history[key] = [*asked_list, _NO_RULE_CLARIFY_MARKER, question]
+                    if SUGGEST_HANDOFF_FROM <= state["support_question_count"] < AUTO_HANDOFF_FROM:
+                        msg += HANDOFF_SUGGESTION
+                    emit_diagnostic(
+                        "rag_diagnostic",
+                        {
+                            "stage": "no_applicable_rule_clarification",
+                            "error_code": code,
+                            "clarification_reason": NO_RULE_CLARIFY_REASON,
+                            "missing_slot": slot_key,
+                        },
+                        config=runtime.config,
+                    )
+                    res = {
+                        "action": "clarification",
+                        "message": msg,
+                        "code": code,
+                        "clarification_reason": NO_RULE_CLARIFY_REASON,
+                        "missing_slot": slot_key,
+                        "missing_information": [field_label],
+                        "request_count": state["support_question_count"],
+                    }
+                    state.update(
+                        support_advice={},
+                        support_advice_history=history,
+                        support_environment_history=env_history,
+                        support_clarification_history=clarification_history,
+                        support_phase="awaiting_information",
+                        support_result=res,
+                    )
+                    return command(
+                        runtime,
+                        state,
+                        ToolResult(ok=True, data=res),
+                        allow_advice_write=allow_advice_write,
+                    )
             reason = RAG_ERROR_MESSAGES.get(code, "知识服务异常，无法核实适用规则")
+            if (
+                code == "RAG_NO_APPLICABLE_RULE"
+                and already_clarified_no_rule
+                and rag_decision == "not_applicable"
+            ):
+                known_text = " ".join([query.issue, effective_env, latest_user])
+                has_model = "型号" in " ".join(asked_list) or has_known_model(known_text)
+                reason = POST_CLARIFY_MODEL_REASON if has_model else POST_CLARIFY_GENERAL_REASON
             return handoff(runtime, state, f"{code}：{reason}", safety_risk=safety_risk)
         if hasattr(repository, "explain_skipped_experience") and (
             knowledge is None or knowledge.data_origin != "evolved_experience"
@@ -871,7 +952,12 @@ def create_support_tools(
                 f"退货订单={state.get('return_order_id', '')}；"
                 f"原因={state.get('return_reason', '')}"
             )
-        return handoff(runtime, state, args.reason, topic=selected)
+        latest_user = next(
+            (m.text for m in reversed(state.get("messages", [])) if isinstance(m, HumanMessage)),
+            "",
+        )
+        safety_risk = selected == "quality" and has_safety_risk_term(latest_user)
+        return handoff(runtime, state, args.reason, topic=selected, safety_risk=safety_risk)
 
     @tool("end_support_session")
     def end_support_session(runtime: ToolRuntime[ToolContext]) -> Command:

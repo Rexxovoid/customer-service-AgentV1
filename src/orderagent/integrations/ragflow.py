@@ -4,6 +4,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from difflib import unified_diff
+from threading import Lock, local
 from typing import Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -20,6 +21,7 @@ from openai import (
 )
 from pydantic import BaseModel, Field, ValidationError
 from ragflow_sdk import RAGFlow
+from requests.adapters import HTTPAdapter
 
 from orderagent.diagnostics import redact_json_text
 from orderagent.prompts.order_prompt import load_prompt
@@ -29,7 +31,7 @@ from orderagent.repositories.support_repository import (
 )
 from orderagent.schemas.support_schema import SupportKnowledge
 from orderagent.settings import PROJECT_ROOT, ConfigurationError
-from orderagent.support_symptoms import adapt_experience_reply
+from orderagent.support_symptoms import adapt_experience_reply, redact_contact_or_pii
 
 
 def http_error_context(exc):
@@ -92,15 +94,57 @@ def rag_error_code(exc: Exception, default: str = "KNOWLEDGE_SERVICE_ERROR") -> 
 
 
 class TimeoutRAGFlow(RAGFlow):
-    """仅补齐0.25.4官方SDK未暴露的请求超时，不重写检索或会话协议。"""
+    """仅补齐0.25.4官方SDK未暴露的请求超时与连接复用，不重写检索或会话协议。"""
 
-    def __init__(self, api_key: str, base_url: str, timeout: float):
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str,
+        timeout: float,
+        *,
+        session: requests.Session | None = None,
+        session_factory=None,
+    ):
         super().__init__(api_key=api_key, base_url=base_url)
         self.timeout = timeout
+        self._injected_session = session
+        self._session_factory = session_factory
+        self._local = local()
+
+    def _session(self) -> requests.Session:
+        """按线程复用 keep-alive 连接池；多线程注入请用 session_factory，显式禁重试。"""
+        if self._injected_session is not None:
+            session = self._injected_session
+        else:
+            session = getattr(self._local, "session", None)
+            if session is None:
+                if self._session_factory is not None:
+                    session = self._session_factory()
+                else:
+                    session = requests.Session()
+                    adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4, max_retries=0)
+                    session.mount("http://", adapter)
+                    session.mount("https://", adapter)
+                self._local.session = session
+        cookies = getattr(session, "cookies", None)
+        if cookies is not None and hasattr(cookies, "clear"):
+            cookies.clear()
+        return session
+
+    def close_thread_session(self) -> None:
+        """关闭当前线程的非注入 Session，供一次性工作线程退出前释放连接。"""
+        if self._injected_session is not None:
+            return
+        session = getattr(self._local, "session", None)
+        if session is not None:
+            self._local.session = None
+            close = getattr(session, "close", None)
+            if callable(close):
+                close()
 
     def get(self, path, params=None, json=None):
-        """保留官方GET协议，增加连接/读取超时，不配置重试。"""
-        response = requests.get(
+        """保留官方GET协议，复用连接并增加连接/读取超时，不配置重试。"""
+        response = self._session().get(
             self.api_url + path,
             params=params,
             json=json,
@@ -111,8 +155,8 @@ class TimeoutRAGFlow(RAGFlow):
         return response
 
     def post(self, path, json=None, stream=False, files=None):
-        """保留官方POST协议，增加连接/读取超时，不配置重试。"""
-        response = requests.post(
+        """保留官方POST协议，复用连接并增加连接/读取超时，不配置重试。"""
+        response = self._session().post(
             self.api_url + path,
             json=json,
             stream=stream,
@@ -154,6 +198,8 @@ class RagflowKnowledge:
     """通过官方检索获取证据，再用官方结构化输出选择原文，不创建第二个执行Agent。"""
 
     experiences = None
+    # 类默认值 0 保留旧夹具逐次核验契约；实例化时按 Settings 启用短时有界复用。
+    binding_cache_ttl_seconds = 0.0
 
     # 按独立安全风险类别分组校验：目标原文中出现的每一类安全警告，经验正文及用户短话术均须保留。
     _TARGET_WARNING_GROUPS = (
@@ -284,6 +330,11 @@ class RagflowKnowledge:
         self.dataset_name = settings.ragflow_dataset_name
         self.vector_weight = settings.ragflow_vector_weight
         self.assistant_name = settings.ragflow_assistant_name
+        self.binding_cache_ttl_seconds = float(
+            getattr(settings, "ragflow_binding_cache_ttl_seconds", 0.0)
+        )
+        self._binding_lock = Lock()
+        self._binding_cache = None
         self.selection_budget = settings.ragflow_selection_max_tokens
         self.selection_effort = settings.ragflow_selection_reasoning_effort
         self.evidence_debug = settings.ragflow_evidence_debug
@@ -357,7 +408,17 @@ class RagflowKnowledge:
                     "cause_type": type(exc.__cause__).__name__ if exc.__cause__ else None,
                 }
             )
-            raise ValueError(code) from exc
+            wrapped = ValueError(code)
+            rag_decision = getattr(exc, "rag_decision", None)
+            if code == "RAG_NO_APPLICABLE_RULE" and rag_decision in {
+                "applicable",
+                "missing_information",
+                "not_applicable",
+                "conflict",
+                "unreliable",
+            }:
+                wrapped.rag_decision = rag_decision
+            raise wrapped from exc
         finally:
             self._diagnostic({"stage": "rag_finished", "seconds": time.perf_counter() - started})
 
@@ -394,6 +455,67 @@ class RagflowKnowledge:
             self._diagnostic({"stage": "experience_rerank_unavailable"})
             return evidence
 
+    def _clear_binding_cache(self) -> None:
+        lock = getattr(self, "_binding_lock", None)
+        if lock is not None:
+            with lock:
+                self._binding_cache = None
+        else:
+            self._binding_cache = None
+
+    def _resolve_binding(self, *, quality: bool) -> tuple[str, bool]:
+        """校验数据集与助手唯一绑定；仅普通质量查询允许按短 TTL 复用已校验绑定 ID。"""
+        ttl = float(getattr(self, "binding_cache_ttl_seconds", 0.0) or 0.0)
+        cache_key = (id(self.client), self.dataset_name, self.assistant_name)
+        lock = getattr(self, "_binding_lock", None)
+        if quality and ttl > 0:
+            now = time.monotonic()
+            if lock is not None:
+                with lock:
+                    cached = getattr(self, "_binding_cache", None)
+            else:
+                cached = getattr(self, "_binding_cache", None)
+            if cached is not None and cached[0] == cache_key and cached[2] > now:
+                return cached[1], True
+        # 两个独立的只读 SDK 调用可重叠等待；退货与纯检索路径始终实时串行核验。
+        if quality:
+            def _fetch_chats():
+                try:
+                    return self.client.list_chats(name=self.assistant_name)
+                finally:
+                    closer = getattr(self.client, "close_thread_session", None)
+                    if callable(closer):
+                        closer()
+
+            pool = ThreadPoolExecutor(max_workers=1)
+            completed_both = False
+            try:
+                pending = pool.submit(_fetch_chats)
+                datasets = self.client.list_datasets(name=self.dataset_name)
+                chats = pending.result()
+                completed_both = True
+            finally:
+                if not completed_both:
+                    self._clear_binding_cache()
+                pool.shutdown(wait=completed_both, cancel_futures=True)
+        else:
+            datasets = self.client.list_datasets(name=self.dataset_name)
+            chats = self.client.list_chats(name=self.assistant_name)
+        datasets = [item for item in datasets if item.name == self.dataset_name]
+        chats = [item for item in chats if item.name == self.assistant_name]
+        if len(datasets) != 1 or len(chats) != 1 or datasets[0].id not in chats[0].dataset_ids:
+            self._clear_binding_cache()
+            raise ValueError("RAG_BINDING_MISMATCH")
+        dataset_id = datasets[0].id
+        if quality and ttl > 0:
+            entry = (cache_key, dataset_id, time.monotonic() + ttl)
+            if lock is not None:
+                with lock:
+                    self._binding_cache = entry
+            else:
+                self._binding_cache = entry
+        return dataset_id, False
+
     def _find(self, query, *, retrieval_only=False, vector_weight=None):
         """官方检索与结构化选择，失败以稳定诊断码交给业务处理。"""
         vector_weight = (
@@ -408,33 +530,25 @@ class RagflowKnowledge:
         binding_started = time.perf_counter()
         retrieval_started = None
         try:
-            # 两个独立的只读 SDK 调用可重叠等待。每轮仍核验绑定，不缓存权限。
-            if quality:
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    pending = pool.submit(self.client.list_chats, name=self.assistant_name)
-                    datasets = self.client.list_datasets(name=self.dataset_name)
-                    chats = pending.result()
-            else:
-                datasets = self.client.list_datasets(name=self.dataset_name)
-                chats = self.client.list_chats(name=self.assistant_name)
-            datasets = [item for item in datasets if item.name == self.dataset_name]
-            chats = [item for item in chats if item.name == self.assistant_name]
-            if len(datasets) != 1 or len(chats) != 1 or datasets[0].id not in chats[0].dataset_ids:
-                raise ValueError("RAG_BINDING_MISMATCH")
+            dataset_id, binding_cached = self._resolve_binding(quality=quality)
             self._diagnostic(
                 {
                     "stage": "binding_metrics",
                     "seconds": time.perf_counter() - binding_started,
                     "completed": True,
+                    "cached": binding_cached,
                 }
             )
             retrieval_started = time.perf_counter()
+            safe_issue = redact_contact_or_pii(query.issue)
+            safe_env = redact_contact_or_pii(query.environment)
+            safe_desc = redact_contact_or_pii(query.search_description)
             retrieval_question = (
                 f"{dict(headphones='耳机', mice='鼠标', keyboards='键盘')[query.category]} "
-                f"{query.issue} {query.environment} {query.search_description}"
+                f"{safe_issue} {safe_env} {safe_desc}"
             )
             chunks = self.client.retrieve(
-                dataset_ids=[datasets[0].id],
+                dataset_ids=[dataset_id],
                 question=retrieval_question,
                 page_size=5,
                 top_k=64,
@@ -445,6 +559,7 @@ class RagflowKnowledge:
             )
             retrieval_seconds = time.perf_counter() - retrieval_started
         except Exception as exc:
+            self._clear_binding_cache()
             self._diagnostic(
                 {
                     "stage": "binding_metrics"
@@ -621,13 +736,24 @@ class RagflowKnowledge:
             }
             if target_id:
                 numbered_evidence[experience.id]["optimizes_chunk_id"] = target_id
+        selector_query = query.model_dump(exclude={"search_description"})
+        selector_query["issue"] = redact_contact_or_pii(
+            selector_query.get("issue", ""), placeholder="[已脱敏]"
+        )
+        selector_query["environment"] = redact_contact_or_pii(
+            selector_query.get("environment", ""), placeholder="[已脱敏]"
+        )
+        selector_query["original_statements"] = [
+            redact_contact_or_pii(stmt, placeholder="[已脱敏]")
+            for stmt in selector_query.get("original_statements", [])
+        ]
         messages = [
             ("system", load_prompt("rag_selection_prompt")),
             (
                 "human",
                 json.dumps(
                     {
-                        "query": query.model_dump(exclude={"search_description"}),
+                        "query": selector_query,
                         "evidence": numbered_evidence,
                     },
                     ensure_ascii=False,
@@ -640,7 +766,9 @@ class RagflowKnowledge:
             "phase": "before_call",
             "messages": messages,
             "candidates": evidence,
-            "retrieval_search_description": query.search_description,
+            "retrieval_search_description": redact_contact_or_pii(
+                query.search_description, placeholder="[已脱敏]"
+            ),
             "effective_max_tokens": getattr(self, "selection_budget", None),
             "reasoning_effort": None if fast else getattr(self, "selection_effort", None),
             "thinking": "disabled" if fast else "enabled",
@@ -797,7 +925,9 @@ class RagflowKnowledge:
             or selection.decision in {"not_applicable", "conflict", "unreliable"}
         ):
             self._diagnostic({"stage": "no_applicable_rule"})
-            raise ValueError("RAG_NO_APPLICABLE_RULE")
+            err = ValueError("RAG_NO_APPLICABLE_RULE")
+            err.rag_decision = selection.decision
+            raise err
         failure_reasons = []
         spans = paragraph_spans.get(selection.chunk_id, [])
         start, end = selection.paragraph_start, selection.paragraph_end

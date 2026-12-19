@@ -38,6 +38,7 @@ def create_order_agent(
     support_repository=None,
     issue_repository=None,
     evolution_repository=None,
+    deterministic_quality_routing: bool | None = None,
 ):
     """组装官方Agent图、业务工具、中间件和内存检查点，支持注入测试模型或客服适配器。"""
     after_sales = AfterSalesRepository(settings.after_sales_db_path)
@@ -93,6 +94,11 @@ def create_order_agent(
         clock=return_clock,
         rule_repository=support_repository,
     )
+    use_deterministic_routing = (
+        bool(deterministic_quality_routing)
+        if deterministic_quality_routing is not None
+        else (settings.support_deterministic_routing and model is None)
+    )
     return create_deep_agent(
         model=agent_model,
         tools=[
@@ -109,7 +115,13 @@ def create_order_agent(
         middleware=[
             # 框架内部需要read_file；业务策略同时隐藏并拦截该工具。
             FilesystemMiddleware(tools=["read_file"]),
-            BusinessToolPolicyMiddleware(gateway, order_repository, after_sales, issue_repository),
+            BusinessToolPolicyMiddleware(
+                gateway,
+                order_repository,
+                after_sales,
+                issue_repository,
+                deterministic_quality_routing=use_deterministic_routing,
+            ),
             ModelCallLimitMiddleware(run_limit=settings.max_model_calls, exit_behavior="error"),
             ToolCallLimitMiddleware(run_limit=settings.max_tool_calls, exit_behavior="error"),
         ],
