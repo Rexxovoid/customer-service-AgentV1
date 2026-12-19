@@ -762,3 +762,425 @@ def test_admin_and_shop_credentials_csrf_and_logout_are_independent(web):
     assert client.get("/api/admin/evolution/overview").status_code == 200
     app.state.accounts.reset("admin", "another-admin-pass")
     assert client.get("/api/admin/evolution/overview").status_code == 401
+
+
+def test_keyless_web_startup_health_check_and_chat_guard(tmp_path, monkeypatch):
+    """无真实 API 密钥时 Web 可启动并完成本地/容器冒烟健康检查，发起客服对话返回 503。"""
+    settings = Settings(
+        after_sales_db_path=tmp_path / "after_sales.sqlite3",
+        evolution_interval_seconds=0,
+    )
+    accounts = AccountStore(tmp_path / "accounts.sqlite3")
+    initialize(
+        accounts,
+        {"DEMO-U-004": {"order_count": 1, "example_order_ids": []}},
+        tmp_path / "credentials.json",
+        True,
+    )
+    accounts.reset("demo_demo-u-004", "smoke-pass")
+    app = create_web_app(settings, log_dir=tmp_path / "logs", accounts=accounts)
+    with TestClient(app, base_url="http://127.0.0.1:18000") as client:
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        data = health.json()
+        assert data == {
+            "status": "ok",
+            "storage": "ok",
+            "catalog_loaded": True,
+            "model_configured": False,
+            "rag_mode": "local",
+            "single_instance": True,
+        }
+        # 健康检查不刷屏请求日志目录，且仍校验 TrustedHost。
+        assert not (tmp_path / "logs" / "requests").exists()
+        assert client.get("/api/health", headers={"Host": "evil.example"}).status_code == 400
+        assert client.get("/").status_code == 200
+        assert client.get("/admin").status_code == 200
+        assert client.get("/api/catalog").status_code == 200
+
+        # 登录后若未配置 DEEP_API_KEY，/api/chat 明确返回 503 且不泄露内部异常；
+        # 同时验证反向代理端口（18000）下商城与调试台双会话 Cookie/CSRF/Origin 互相独立。
+        accounts.ensure_admin("admin", "admin-smoke-pass")
+        origin = "http://127.0.0.1:18000"
+        sess = client.get("/api/session").json()
+        client.headers["X-CSRF-Token"] = sess["csrf_token"]
+        assert (
+            client.post(
+                "/api/login",
+                json={"username": "demo_demo-u-004", "password": "smoke-pass"},
+                headers={"Origin": origin},
+            ).status_code
+            == 200
+        )
+        shop_csrf = client.get("/api/session").json()["csrf_token"]
+        admin_anon = client.get("/api/admin/session").json()
+        assert (
+            client.post(
+                "/api/admin/login",
+                json={"username": "admin", "password": "admin-smoke-pass"},
+                headers={"Origin": origin, "X-CSRF-Token": admin_anon["csrf_token"]},
+            ).status_code
+            == 200
+        )
+        admin_csrf = client.get("/api/admin/session").json()["csrf_token"]
+        assert client.get("/api/session").json()["authenticated"] is True
+        assert (
+            client.get(
+                "/api/admin/evolution/overview",
+                headers={"Origin": origin, "X-CSRF-Token": admin_csrf},
+            ).status_code
+            == 200
+        )
+        # 错误 Origin 在反代端口下仍被 403 拒绝。
+        assert (
+            client.post(
+                "/api/chat",
+                json={"message": "我的耳机左耳没声音"},
+                headers={"Origin": "http://127.0.0.1:8000", "X-CSRF-Token": shop_csrf},
+            ).status_code
+            == 403
+        )
+        chat_res = client.post(
+            "/api/chat",
+            json={"message": "我的耳机左耳没声音"},
+            headers={"Origin": origin, "X-CSRF-Token": shop_csrf},
+        )
+        assert chat_res.status_code == 503
+        assert "DEEP_API_KEY" in chat_res.json()["detail"]
+
+        # 存储连接故障时健康检查返回 503 degraded。
+        def broken_connect():
+            raise OSError("disk full")
+
+        monkeypatch.setattr(accounts, "connect", broken_connect)
+        bad_health = client.get("/api/health")
+        assert bad_health.status_code == 503
+        assert bad_health.json()["status"] == "degraded"
+        assert bad_health.json()["storage"] == "error"
+
+
+def test_optional_docker_compose_and_nginx_security_invariants():
+    """静态核对可选 Docker Compose 与 Nginx 配置边界，不触发容器命令。"""
+    import yaml
+
+    from orderagent.settings import PROJECT_ROOT
+
+    compose = yaml.safe_load((PROJECT_ROOT / "compose.yaml").read_text(encoding="utf-8"))
+    assert set(compose["services"]) == {"web", "nginx"}
+    web_svc = compose["services"]["web"]
+    nginx_svc = compose["services"]["nginx"]
+    assert web_svc["deploy"]["replicas"] == 1
+    assert nginx_svc["deploy"]["replicas"] == 1
+    assert "env_file" not in web_svc
+    assert "ports" not in web_svc
+    assert web_svc["expose"] == ["8000"]
+    assert web_svc["volumes"] == ["orderagent_runtime:/app/runtime"]
+    assert "orderagent_runtime" in compose["volumes"]
+    assert all(p.startswith("127.0.0.1:") for p in nginx_svc["ports"])
+    assert "healthcheck" in web_svc and "healthcheck" in nginx_svc
+
+    dockerignore = (PROJECT_ROOT / ".dockerignore").read_text(encoding="utf-8")
+    for pattern in (".env", "runtime/", "*credentials*.json", "*.sqlite3"):
+        assert pattern in dockerignore
+
+    nginx_conf = (PROJECT_ROOT / "deploy" / "nginx" / "default.conf").read_text(encoding="utf-8")
+    assert "proxy_set_header Host $forwarded_host;" in nginx_conf
+    assert "proxy_next_upstream off;" in nginx_conf
+    assert "proxy_read_timeout 150s;" in nginx_conf
+
+
+def test_admin_recent_decisions_tracks_sources_skip_reasons_rollback_and_isolation(
+    web, monkeypatch
+):
+    """管理员端可观测最近回答来源、跳过原因、回滚前后切换及分阶段耗时，且不泄露给商城。"""
+    from langchain_core.callbacks.manager import dispatch_custom_event
+
+    from orderagent.repositories.issue_repository import IssueRepository
+    from orderagent.repositories.support_repository import JsonSupportRepository
+    from orderagent.schemas.support_schema import SupportKnowledge
+
+    client, app, _, model, settings = web
+    shop_csrf = client.headers["X-CSRF-Token"]
+
+    # 未登录管理员时，普通商城账号无法读取演化总览和最近决策摘要。
+    assert client.get("/api/admin/evolution/overview").status_code == 401
+
+    app.state.accounts.ensure_admin("admin", "admin-obs-pass")
+    admin_anon_res = client.get("/api/admin/session")
+    assert admin_anon_res.status_code == 200
+    admin_anon = admin_anon_res.json()
+    assert (
+        client.post(
+            "/api/admin/login",
+            json={"username": "admin", "password": "admin-obs-pass"},
+            headers={"X-CSRF-Token": admin_anon["csrf_token"]},
+        ).status_code
+        == 200
+    )
+    admin_sess_res = client.get("/api/admin/session")
+    assert admin_sess_res.status_code == 200
+    admin_csrf = admin_sess_res.json()["csrf_token"]
+    # 携带商城 CSRF 调用管理员接口仍须被 403 拒绝，不放松原有权限契约。
+    assert (
+        client.get(
+            "/api/admin/evolution/overview", headers={"X-CSRF-Token": shop_csrf}
+        ).status_code
+        == 403
+    )
+
+    def get_overview():
+        res = client.get(
+            "/api/admin/evolution/overview", headers={"X-CSRF-Token": admin_csrf}
+        )
+        assert res.status_code == 200
+        return res.json()
+
+    # 1) 云端原文命中 + 优化经验因目标原文缺失被跳过 + 真实分阶段耗时（不含原文/账号）。
+    def cloud_with_skip(self, query):
+        dispatch_custom_event("rag_diagnostic", {"stage": "binding_metrics", "seconds": 0.012})
+        dispatch_custom_event("rag_diagnostic", {"stage": "retrieval_metrics", "seconds": 0.034})
+        dispatch_custom_event(
+            "rag_diagnostic",
+            {
+                "stage": "experience_linkage",
+                "experience_id": None,
+                "experience_mode": None,
+                "target_knowledge_id": "RAG-HP-01",
+                "skip_reason": "target_chunk_missing",
+            },
+        )
+        dispatch_custom_event("rag_diagnostic", {"stage": "selection_metrics", "seconds": 0.056})
+        dispatch_custom_event(
+            "rag_diagnostic",
+            {
+                "stage": "selected",
+                "selection_source": "ragflow_chunk",
+                "selection": {
+                    "chunk_id": "RAG-HP-02",
+                    "handling": "basic_troubleshooting",
+                    "applicable": True,
+                    "decision": "select",
+                },
+            },
+        )
+        dispatch_custom_event("rag_diagnostic", {"stage": "rag_finished", "seconds": 0.11})
+        return SupportKnowledge(
+            id="RAG-HP-02",
+            category="headphones",
+            question="左耳没声音",
+            answer="PRIVATE-CLOUD-EVIDENCE",
+            customer_reply="请先检查耳机插头和播放设备的左右声道设置。",
+            applicability="PRIVATE-CONDITIONS",
+            source={"handling": "basic_troubleshooting", "selection_source": "ragflow_chunk"},
+            data_origin="ragflow_retrieval",
+        )
+
+    original_find = JsonSupportRepository.find
+    monkeypatch.setattr(JsonSupportRepository, "find", cloud_with_skip)
+    model.responses = [
+        tool_call(
+            "query_quality_support",
+            {"category": "headphones", "issue": "我这耳机左耳没声音咋整"},
+            "d1",
+        )
+    ]
+    r1 = client.post(
+        "/api/chat",
+        json={"message": "我这耳机左耳没声音咋整"},
+        headers={"X-CSRF-Token": shop_csrf},
+    )
+    assert r1.status_code == 200
+    r1_body = r1.json()
+    assert r1_body["answer"] == "请先检查耳机插头和播放设备的左右声道设置。"
+    for leaked in ("RAG-HP-01", "RAG-HP-02", "target_chunk_missing", "PRIVATE-CLOUD-EVIDENCE"):
+        assert leaked not in json.dumps(r1_body, ensure_ascii=False)
+
+    ov1 = get_overview()
+    d1 = ov1["recent_decisions"][0]
+    assert d1["answer_source"] == "ragflow_chunk"
+    assert d1["knowledge_id"] == "RAG-HP-02"
+    assert d1["target_knowledge_id"] == "RAG-HP-01"
+    assert d1["skip_reason"] == "target_chunk_missing"
+    assert d1["timings"]["binding_seconds"] == 0.012
+    assert d1["timings"]["retrieval_seconds"] == 0.034
+    assert d1["timings"]["selection_seconds"] == 0.056
+    assert d1["timings"]["rag_total_seconds"] == 0.11
+    assert d1["timings"]["tool_seconds"] is not None
+    assert d1["timings"]["turn_seconds"] is not None
+    d1_dump = json.dumps(d1, ensure_ascii=False)
+    for secret in ("PRIVATE-CLOUD-EVIDENCE", "左耳没声音咋整", "DEMO-U-004", "demo_demo-u-004"):
+        assert secret not in d1_dump
+
+    # 2) 原文优化经验命中；未采集 RAG 分阶段耗时时明确为 None（前端显示暂无，绝不虚构）。
+    monkeypatch.setattr(
+        JsonSupportRepository,
+        "find",
+        lambda self, query: SupportKnowledge(
+            id="EVO-OPT1",
+            category="headphones",
+            question="耳机左耳没声音排查",
+            answer="检查系统声道平衡是否居中，若发烫或鼓包请立刻停用。",
+            customer_reply="先看左右声道平衡有没有偏，若发烫请立刻停用。",
+            applicability="通用低风险",
+            source={
+                "handling": "basic_troubleshooting",
+                "proposal_id": "EVO-OPT1",
+                "target_knowledge_id": "RAG-HP-01",
+                "selection_source": "evolved_target_optimization",
+            },
+            data_origin="evolved_experience",
+        ),
+    )
+    assert client.post("/api/reset", headers={"X-CSRF-Token": shop_csrf}).status_code == 200
+    model.responses = [
+        tool_call(
+            "query_quality_support",
+            {"category": "headphones", "issue": "耳机左边又听不见了"},
+            "d2",
+        )
+    ]
+    assert (
+        client.post(
+            "/api/chat",
+            json={"message": "耳机左边又听不见了"},
+            headers={"X-CSRF-Token": shop_csrf},
+        ).status_code
+        == 200
+    )
+    d2 = get_overview()["recent_decisions"][0]
+    assert d2["answer_source"] == "evolved_target_optimization"
+    assert d2["proposal_id"] == "EVO-OPT1"
+    assert d2["target_knowledge_id"] == "RAG-HP-01"
+    assert d2["skip_reason"] is None
+    assert d2["timings"]["binding_seconds"] is None
+    assert d2["timings"]["retrieval_seconds"] is None
+    assert d2["timings"]["selection_seconds"] is None
+    assert d2["timings"]["rag_total_seconds"] is None
+    assert d2["timings"]["turn_seconds"] is not None
+
+    # 3) 恢复真实本地检索：发布独立经验 -> 命中观测 -> 含安全风险词跳过观测 -> 回滚后立刻失效。
+    monkeypatch.setattr(JsonSupportRepository, "find", original_find)
+    issue_repo = IssueRepository(settings.after_sales_db_path.parent / "chat" / "chat.sqlite3")
+    for idx, text in enumerate(["我这键盘背光不亮了怎么办", "键盘灯灭了字还能打咋整"]):
+        issue_repo.append(f"U-OBS-{idx}", None, "statement", {"text": text}, "user_statement", "q")
+    run_res = client.post(
+        "/api/admin/evolution/run",
+        json={"min_frequency": 2, "use_llm": False},
+        headers={"X-CSRF-Token": admin_csrf},
+    )
+    assert run_res.status_code == 200
+    draft = next(
+        p for p in run_res.json()["overview"]["proposals"] if p["category"] == "keyboards"
+    )
+    assert (
+        client.post(
+            f"/api/admin/evolution/proposals/{draft['id']}/review",
+            json={"action": "publish"},
+            headers={"X-CSRF-Token": admin_csrf},
+        ).status_code
+        == 200
+    )
+
+    sim_hit_res = client.post(
+        "/api/admin/evolution/simulate",
+        json={"category": "keyboards", "issue": "我的键盘背光不亮了怎么办"},
+        headers={"X-CSRF-Token": admin_csrf},
+    )
+    assert sim_hit_res.status_code == 200
+    sim_hit = sim_hit_res.json()
+    assert sim_hit["matched"] is True
+    assert sim_hit["result"]["selection_source"] == "evolved_new_solution"
+    assert sim_hit["result"]["target_knowledge_id"] is None
+    assert sim_hit["skip_reason"] is None
+
+    assert client.post("/api/reset", headers={"X-CSRF-Token": shop_csrf}).status_code == 200
+    model.responses = [
+        tool_call(
+            "query_quality_support",
+            {"category": "keyboards", "issue": "我的键盘背光不亮了怎么办"},
+            "d3",
+        )
+    ]
+    assert (
+        client.post(
+            "/api/chat",
+            json={"message": "我的键盘背光不亮了怎么办"},
+            headers={"X-CSRF-Token": shop_csrf},
+        ).status_code
+        == 200
+    )
+    d3 = get_overview()["recent_decisions"][0]
+    assert d3["answer_source"] == "evolved_new_solution"
+    assert d3["proposal_id"] == draft["id"]
+    assert d3["skip_reason"] is None
+
+    # 同症状带安全风险词时跳过经验，管理端与沙盒均给出明确跳过原因。
+    sim_risk_res = client.post(
+        "/api/admin/evolution/simulate",
+        json={"category": "keyboards", "issue": "我这键盘背光不亮而且摸着直发烫"},
+        headers={"X-CSRF-Token": admin_csrf},
+    )
+    assert sim_risk_res.status_code == 200
+    sim_risk = sim_risk_res.json()
+    assert sim_risk["matched"] is False
+    assert sim_risk["skip_reason"] == "safety_risk_in_query"
+
+    assert client.post("/api/reset", headers={"X-CSRF-Token": shop_csrf}).status_code == 200
+    model.responses = [
+        tool_call(
+            "query_quality_support",
+            {"category": "keyboards", "issue": "我这键盘背光不亮而且摸着直发烫"},
+            "d4",
+        )
+    ]
+    assert (
+        client.post(
+            "/api/chat",
+            json={"message": "我这键盘背光不亮而且摸着直发烫"},
+            headers={"X-CSRF-Token": shop_csrf},
+        ).status_code
+        == 200
+    )
+    d4 = get_overview()["recent_decisions"][0]
+    assert d4["answer_source"] == "handoff"
+    assert d4["proposal_id"] is None
+    assert d4["skip_reason"] == "safety_risk_in_query"
+
+    # 管理员回滚后，下一次同问法立刻不再走已发布经验。
+    assert (
+        client.post(
+            f"/api/admin/evolution/proposals/{draft['id']}/review",
+            json={"action": "rollback", "review_note": "验证回滚观测"},
+            headers={"X-CSRF-Token": admin_csrf},
+        ).status_code
+        == 200
+    )
+    assert client.post("/api/reset", headers={"X-CSRF-Token": shop_csrf}).status_code == 200
+    model.responses = [
+        tool_call(
+            "query_quality_support",
+            {"category": "keyboards", "issue": "我的键盘背光不亮了怎么办"},
+            "d5",
+        )
+    ]
+    assert (
+        client.post(
+            "/api/chat",
+            json={"message": "我的键盘背光不亮了怎么办"},
+            headers={"X-CSRF-Token": shop_csrf},
+        ).status_code
+        == 200
+    )
+    d5 = get_overview()["recent_decisions"][0]
+    assert d5["answer_source"] == "handoff"
+    assert d5["proposal_id"] is None
+    assert d5["skip_reason"] is None
+
+    # 调试台页包含最近回答来源页签，商城页不含任何内部诊断标识。
+    admin_html_res = client.get("/admin")
+    shop_html_res = client.get("/")
+    assert admin_html_res.status_code == 200
+    assert shop_html_res.status_code == 200
+    assert "panel-decisions" in admin_html_res.text
+    assert "panel-decisions" not in shop_html_res.text
+    assert "recent_decisions" not in shop_html_res.text

@@ -76,6 +76,8 @@ def reset_consultation():
         "support_issue": "",
         "support_advice": {},
         "support_advice_history": {},
+        "support_environment_history": {},
+        "support_clarification_history": {},
         "support_order_id": "",
         "support_result": {},
         "support_error_code": "",
