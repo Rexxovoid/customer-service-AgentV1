@@ -103,6 +103,8 @@ RAGFLOW_ASSISTANT_NAME=售后助手
 
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
+| `SUPPORT_DETERMINISTIC_ROUTING` | `true` | 为明确的首轮咨询减少主模型等待，关闭后恢复原路由 |
+| `RAGFLOW_BINDING_CACHE_TTL_SECONDS` | `30` | 普通排查复用已校验的知识库绑定，设为 0 可关闭复用 |
 | `RAGFLOW_QUALITY_THINKING` | `false` | 设为 `true` 可恢复普通排查的思考模式 |
 | `RAGFLOW_EXPERIENCE_RERANK` | `true` | 使用本地反馈调整质量候选顺序 |
 | `EVOLUTION_INTERVAL_SECONDS` | `300` | Web 检查变化的间隔，0 关闭 |
@@ -144,4 +146,4 @@ uv run ruff check src tests
 uv run orderagent-eval validate
 ```
 
-[Agent 组装](src/orderagent/agents/agent_factory.py) · [网页入口](src/orderagent/web.py) · [演化引擎](src/orderagent/evolution/engine.py) · [数据说明](data/README.md) · [记忆案例](data/evaluation/MEMORY_CASES.md) · [测评与追踪](evals/EVALUATION_GUIDE.md)
+[Agent 组装](src/orderagent/agents/agent_factory.py) · [网页入口](src/orderagent/web.py) · [演化引擎](src/orderagent/evolution/engine.py) · [数据说明](data/README.md) · [记忆案例](data/evaluation/MEMORY_CASES.md) · [测评与追踪](evals/EVALUATION_GUIDE.md) · [客服响应时间和转人工对照](evals/SUPPORT_PERFORMANCE.md)
