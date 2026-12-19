@@ -186,8 +186,32 @@ SYMPTOM_PATTERNS: list[tuple[str | None, str, tuple[str, ...]]] = [
 ]
 
 
-def symptom_label(category: str, text: str) -> str | None:
+_BACKLIGHT_WORDS = ("背光", "灯光", "指示灯", "rgb")
+_BACKLIGHT_OK_RE = re.compile(
+    r"(?:背光|灯光|指示灯|rgb).{0,4}"
+    r"(?:正常|没问题|好的|亮的|是亮的|可以亮|能亮|没坏|不坏)|"
+    r"(?:不是|并非|并没有|并不是|不是因为).{0,2}(?:背光|灯光|指示灯|rgb)"
+)
+_NEGATED_SYMPTOM_PREFIX_RE = re.compile(r"(?:不是|并非|并没有|并不是|不是因为|不算)$")
+_MIC_WORDS = SYMPTOM_PATTERNS[0][2]
+
+
+def _clause_has_positive_keyword(clause: str, keywords: tuple[str, ...]) -> bool:
+    for kw in keywords:
+        start = clause.find(kw)
+        while start != -1:
+            prefix = clause[max(0, start - 6) : start].rstrip()
+            if not _NEGATED_SYMPTOM_PREFIX_RE.search(prefix):
+                return True
+            start = clause.find(kw, start + len(kw))
+    return False
+
+
+def _matched_symptom_labels(category: str, text: str) -> list[str]:
+    """按分句收集未被否定的症状标签，保留原有优先级顺序。"""
     low = (text or "").casefold()
+    if not low:
+        return []
     # 优先区分操作和现象组合，避免仅因提到“蓝牙”就归入断连。
     concepts = {
         "headphones": [
@@ -196,19 +220,42 @@ def symptom_label(category: str, text: str) -> str | None:
         "mice": [(r"(点|按).{0,3}(一|1).{0,6}(两|二|2|多次)", "双击")],
         "keyboards": [(r"(按|敲).{0,3}(一|1).{0,6}(两|二|2|多次)", "连击")],
     }
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(low) if c.strip()]
     for pattern, hint in concepts.get(category, []):
         if re.search(pattern, low):
-            low += hint
-    if category == "keyboards" and any(word in low for word in ("背光", "灯光", "指示灯", "rgb")):
-        return "背光或指示灯异常"
+            clauses.append(hint)
+    labels: list[str] = []
+
+    def _add(name: str) -> None:
+        if name not in labels:
+            labels.append(name)
+
+    if category == "keyboards" and any(
+        any(w in clause for w in _BACKLIGHT_WORDS) and not _BACKLIGHT_OK_RE.search(clause)
+        for clause in clauses
+    ):
+        _add("背光或指示灯异常")
     for target_category, label, keywords in SYMPTOM_PATTERNS:
         if target_category is not None and target_category != category:
             continue
-        if any(kw in low for kw in keywords):
-            return label
+        if label in labels:
+            continue
+        for clause in clauses:
+            if label == "背光或指示灯异常" and _BACKLIGHT_OK_RE.search(clause):
+                continue
+            if label == "单耳或整体无声音" and any(w in clause for w in _MIC_WORDS):
+                continue
+            if _clause_has_positive_keyword(clause, keywords):
+                _add(label)
+                break
     if has_charging_thermal_symptom(low):
-        return "充电异常/续航衰减"
-    return None
+        _add("充电异常/续航衰减")
+    return labels
+
+
+def symptom_label(category: str, text: str) -> str | None:
+    labels = _matched_symptom_labels(category, text)
+    return labels[0] if labels else None
 
 
 def symptom_fingerprint(category: str, label: str) -> str:
@@ -259,3 +306,297 @@ def adapt_experience_reply(knowledge, query) -> str:
         if is_known_single_side_audio(context_text):
             return AUDIO_SINGLE_SIDE_REPLY
     return reply
+
+
+_CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "headphones",
+        re.compile(r"耳机|耳麦|耳塞|头戴|airpods|左耳|右耳|单耳|双耳|降噪|麦克风|听筒", re.I),
+    ),
+    ("mice", re.compile(r"鼠标|滚轮|滑轮|光标|指针|左键|右键|侧键|dpi|微动", re.I)),
+    (
+        "keyboards",
+        re.compile(r"键盘|键帽|键轴|机械键|背光|rgb|空格键|回车键|键位", re.I),
+    ),
+)
+_FAST_ROUTE_EXCLUDE_RE = re.compile(
+    r"退货|退款|退钱|换货|退掉|退了|退回|能退|可以退|怎么退|想退|要退|申请退|"
+    r"无理由|不想要了|买错了|发错了|少发|漏发|破损|补发|赔|维修|寄修|返修|"
+    r"订单|单号|下单|查单|查一下单|我的单|帮我查|demo-|物流|快递|发货|签收|收货|"
+    r"到货|保修|质保|发票|售后政策|多少钱|价格|参数|推荐|买哪款|对比|介绍|"
+    r"有没有货|库存|支持吗|支不支持|能用吗|兼容吗|哪个好|怎么选|区别|"
+    r"人工|客服|真人|换人|投诉|机器人|结束了|不用了|取消|解决了|已解决|"
+    r"上次|之前|先前|此前|还是|仍然|又|再次|复发|说错了|说反了|讲错了|更正|纠正|"
+    r"不是.+而是|另外一个|另一个|顺便|还有|另外|以及|并且|而且|同时|"
+    r"问两个|两个问题|两件事|分别|"
+    r"如果|假如|假设|要是|万一|的话|若是|会不会|准备|打算|计划|"
+    r"他说|她说|朋友说|别人说|有人说|例如|比如|"
+    r"api_key|password|bearer |cookie|密码|支付密码|[“「『\"\n]",
+    re.I,
+)
+_EXPLICIT_ENV_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Windows 11", re.compile(r"windows\s*11|win\s*11", re.I)),
+    ("Windows 10", re.compile(r"windows\s*10|win\s*10", re.I)),
+    ("Windows", re.compile(r"windows(?!\s*(?:10|11))", re.I)),
+    ("macOS", re.compile(r"mac\s?os|macbook|苹果电脑", re.I)),
+    ("iOS", re.compile(r"ios|iphone|ipad|苹果手机", re.I)),
+    ("Android", re.compile(r"android|安卓", re.I)),
+    ("Linux", re.compile(r"linux", re.I)),
+    ("蓝牙", re.compile(r"蓝牙|bluetooth", re.I)),
+    ("USB接收器", re.compile(r"(?:usb\s*)?接收器|2\.4\s?g", re.I)),
+    ("有线", re.compile(r"有线|插线", re.I)),
+    ("USB", re.compile(r"(?<![a-z])usb(?!\s*(?:接收器|口?充电|线充电|充电))", re.I)),
+    ("无线", re.compile(r"无线", re.I)),
+    ("罗技", re.compile(r"罗技|logitech", re.I)),
+    ("雷蛇", re.compile(r"雷蛇|razer", re.I)),
+    ("海盗船", re.compile(r"海盗船|corsair", re.I)),
+    ("索尼", re.compile(r"索尼|sony", re.I)),
+    ("AirPods", re.compile(r"airpods", re.I)),
+    ("苹果", re.compile(r"苹果|apple", re.I)),
+    ("微软", re.compile(r"微软|microsoft|surface", re.I)),
+    ("樱桃", re.compile(r"樱桃|cherry", re.I)),
+    ("赛睿", re.compile(r"赛睿|steelseries", re.I)),
+    ("冰豹", re.compile(r"冰豹|roccat", re.I)),
+    ("Keychron", re.compile(r"keychron", re.I)),
+    ("IKBC", re.compile(r"ikbc", re.I)),
+)
+_CONNECTION_KNOWN_RE = re.compile(
+    r"蓝牙|bluetooth|有线|插线|usb|2\.4\s?g|接收器|type-?c|3\.5", re.I
+)
+_ENV_TOKEN_ALT = (
+    r"windows\s*(?:10|11)?|win\s*(?:10|11)|mac\s?os|macbook|苹果电脑|ios|iphone|ipad|"
+    r"苹果手机|android|安卓|linux|蓝牙|bluetooth|(?:usb\s*)?接收器|2\.4\s?g|有线|插线|usb|无线"
+)
+_ENV_NEGATION_PREFIX_RE = re.compile(
+    r"(?:不是|非|并非|不用|没用|没有用|未用|从不用|从没用|没怎么用|不走|不连|没连|没有连|未连|"
+    r"不接|没接|没有接|未接|不开|没开|没有开|未开|不支持|不带|没有|无|别|不要)"
+    r"(?:通过|用|连|接|开|走|是|过)?(?:的|这|那|个|这个|那个|我的|你的)?"
+    rf"(?:(?:{_ENV_TOKEN_ALT})(?:的)?\s*(?:[、和及与或]|或者|还是)\s*)?$",
+    re.I,
+)
+_SYSTEM_KNOWN_RE = re.compile(
+    r"windows|win\s?(?:10|11)|mac\s?os|macbook|苹果电脑|iphone|ipad|ios|android|安卓|鸿蒙|linux",
+    re.I,
+)
+_MODEL_KNOWN_RE = re.compile(
+    r"罗技|logitech|雷蛇|razer|海盗船|corsair|索尼|sony|苹果|apple|airpods|"
+    r"微软|microsoft|surface|樱桃|cherry|赛睿|steelseries|roccat|冰豹|"
+    r"华为|huawei|小米|xiaomi|jbl|bose|森海塞尔|sennheiser|铁三角|漫步者|"
+    r"ikbc|keychron|akko|filco|ducky|vgn|达尔优|雷柏|rapoo|hyperx|极度未知|"
+    r"rog|华硕|\bg\d{3}\b|\bmx\s?\w+|\bk\d{2,4}\b|\bwh-\w+|\bwf-\w+",
+    re.I,
+)
+_LOW_RISK_CLARIFY_SLOTS: dict[str, tuple[str, ...]] = {
+    "单耳或整体无声音": ("side", "connection", "system"),
+    "麦克风无声或收音异常": ("connection", "system"),
+    "音频杂音/电流声/啸叫": ("connection", "system"),
+    "降噪异常或通透失效": ("model", "connection"),
+    "按键双击/连击": ("connection", "system"),
+    "滚轮回滚或失灵": ("connection", "system"),
+    "指针漂移/卡顿/跳帧": ("connection", "system"),
+    "按键无响应或失灵": ("connection", "system"),
+    "按键连击或串键": ("connection", "model"),
+    "背光或指示灯异常": ("model", "connection"),
+    "连接断开/无法配对": ("connection", "system"),
+    "充电异常/续航衰减": ("model",),
+}
+
+
+_CONTACT_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)(?<![a-z0-9._%+-])[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}"),
+    re.compile(r"(?<![\da-zA-Z])(?:\+?86[- ]?)?1[3-9]\d[- ]?\d{4}[- ]?\d{4}(?![\da-zA-Z])"),
+    re.compile(r"(?<![\da-zA-Z])0\d{2,3}[- ]?\d{7,8}(?![\da-zA-Z])"),
+    re.compile(
+        r"(?i)(?:身份证号?|证件号?|护照号?|银行卡号?)\s*(?:[:：=]|是|为)?\s*"
+        r"[a-z]{0,2}\d[\da-z -]{4,22}[\da-z]"
+    ),
+    re.compile(
+        r"(?:手机号|手机号码|电话号|电话号码|联系电话|联系方式)\s*(?:[:：=]|是|为)?\s*"
+        r"\+?\d[\d -]{5,20}\d"
+    ),
+    re.compile(r"(?:手机|电话)\s*[:：=]\s*\+?\d[\d -]{5,20}\d"),
+    re.compile(
+        r"(?i)(?:微信号?|(?<![a-z])(?:vx|wx|wechat)(?![a-z]))\s*(?:[:：=]|是|为)?\s*"
+        r"[a-z0-9_-]{5,24}"
+    ),
+    re.compile(r"(?i)(?<![a-z])(?:qq号?|企鹅号)\s*(?:[:：=]|是|为)?\s*\d{5,12}(?!\d)"),
+    re.compile(
+        r"(?:收货地址|收件地址|寄件地址|家庭地址|联系地址|地址|收件人|联系人)"
+        r"\s*[:：=]\s*[^，,。！？!?;；\n\"\\]{1,60}"
+    ),
+    re.compile(r"(?<![\da-zA-Z])\d{8,}[Xx]?(?![\da-zA-Z])"),
+)
+_CONTACT_HINT_RE = re.compile(
+    r"(?i)微信号|(?<![a-z])(?:vx|wx|wechat)(?![a-z])|qq号|企鹅号|加微信|加我微信|"
+    r"加qq|加我qq|手机号|手机号码|电话号|电话号码|联系电话|联系方式|身份证|证件号|"
+    r"护照号|银行卡|收货地址|收件地址|寄件地址|家庭地址|联系地址|收件人|联系人|"
+    r"联系我|回电|打给我"
+)
+_EXTERNAL_CODE_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2,}-[A-Z0-9]+-[A-Z0-9-]{2,}")
+_HANDOFF_SPLIT_RE = re.compile(r"[，,。！？!?;；、]+")
+_HANDOFF_EXCLUDE_RE = re.compile(
+    r"[？?]|吗|么|呢|是否|能不能|可不可以|可以吗|可以不|行不行|行吗|好不好|好吗|对不对|对吗|"
+    r"能不|怎么转|如何转|有没有人工|有人工吗|是不是|要不要|需不需要|难道|干嘛|为什么|为何|"
+    r"如果|假如|假设|要是|万一|的话|若是|除非|否则|不然|或者|等会|待会|一会|稍后|回头|"
+    r"不行再|没用再|解决不了再|实在不行|可能|大概|或许|也许|考虑|打算|准备|计划|"
+    r"他说|她说|他们说|朋友说|别人说|有人说|例如|比如|举例|引用|刚才说|上次说|之前说|"
+    r"退货|退款|退钱|换货|退掉|退了|退回|退个|申请退|能退|可以退|怎么退|想退|要退|"
+    r"无理由|不想要了|买错了|发错了|少发|漏发|补发|赔|维修|寄修|返修|"
+    r"订单|单号|下单|查单|我的单|帮我查|查一下|查下|demo-|物流|快递|发货|签收|收货|到货|"
+    r"保修|质保|发票|售后政策|多少钱|价格|参数|推荐|买哪款|对比|介绍|库存|"
+    r"顺便|还有|另外|以及|并且|而且|同时|问两个|两个问题|两件事|分别|投诉|"
+    r"取消|修改|改地址|换地址|删除|注销|账号|密码|"
+    r"帮我看|看看|看下|告诉我|怎么解决|怎么办|咋办|咋整|怎么修|如何处理|怎么用|怎么连|"
+    r"怎么配对|怎么开|怎么关|怎么调|怎么设置|问一下|问下|咨询一下|先排查|先试试|自己先|"
+    r"上次|之前|先前|此前|还是|仍然|又|再次|复发|说错了|说反了|讲错了|更正|纠正|"
+    r"解决了|已解决|恢复正常|结束咨询|不退了|联系我|回电|打给我|"
+    r"[“”‘’「」『』\"'\n]",
+    re.I,
+)
+_HANDOFF_NEGATION_RE = re.compile(
+    r"(?:不用|不要|不必|无需|不需要|别|不想|没想|没打算|不打算|不准备|不愿意|暂不|先不|"
+    r"不需|并非|不是|没要|没有要|还没要|千万别|千万不要)"
+    r"(?:给我|帮我|直接|要|去|给|帮){0,2}"
+    r"(?:(?:转接|转到|转|接入|接通|接|找|联系|换|切换)?(?:一下|个|位)?(?:人工|客服|真人)|"
+    r"转(?=$|[，,。！!;；]))"
+)
+_EXPLICIT_HANDOFF_CLAUSE_RE = re.compile(
+    r"^(?:请|麻烦|烦请|帮我|给我|我想|我要|直接|现在|立刻|马上|立即|就){0,4}"
+    r"(?:转接|转到|转|接入|接通|接|联系|找|换|切换(?:到|成)?)"
+    r"(?:一下|个|位)?"
+    r"(?:人工客服|真人客服|人工服务|人工坐席|在线人工|人工|真人)"
+    r"(?:吧|啊|呀|呗|谢谢|感谢|了)?$"
+)
+
+
+def contains_contact_or_pii(text: str) -> bool:
+    """有限正则检测手机号、邮箱、证件号、微信/QQ、地址等联系方式或敏感编号。"""
+    src = (text or "").strip()
+    if not src:
+        return False
+    if _CONTACT_HINT_RE.search(src) or _EXTERNAL_CODE_RE.search(src):
+        return True
+    return any(pattern.search(src) for pattern in _CONTACT_VALUE_PATTERNS)
+
+
+def redact_contact_or_pii(text: str, *, placeholder: str = "") -> str:
+    """脱敏常见联系方式、证件号与长数字，用于检索与选择输入防护。"""
+    cleaned = str(text or "")
+    if not cleaned:
+        return ""
+    for pattern in _CONTACT_VALUE_PATTERNS:
+        cleaned = pattern.sub(placeholder, cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def has_known_model(text: str) -> bool:
+    """判断文本是否包含未被否定的已知品牌或型号表达。"""
+    return _has_positive_env((text or "").casefold(), _MODEL_KNOWN_RE)
+
+
+def match_explicit_handoff_request(text: str) -> bool:
+    """极保守识别首轮明确主动转人工表达；否定、条件、引用、疑问与混合意图均返回 False。"""
+    src = (text or "").strip()
+    if not (2 <= len(src) <= 120):
+        return False
+    if _HANDOFF_EXCLUDE_RE.search(src):
+        return False
+    clauses = [clause.strip() for clause in _HANDOFF_SPLIT_RE.split(src) if clause.strip()]
+    if not clauses or len(clauses) > 4:
+        return False
+    if any(_HANDOFF_NEGATION_RE.search(clause) for clause in clauses):
+        return False
+    return any(_EXPLICIT_HANDOFF_CLAUSE_RE.match(clause) for clause in clauses)
+
+
+def _has_positive_env(text: str, pattern: re.Pattern[str]) -> bool:
+    """按分句识别未被否定的环境词，避免把“不是蓝牙，是有线”误判为蓝牙。"""
+    src = (text or "").strip()
+    if not src:
+        return False
+    for clause in _CLAUSE_SPLIT_RE.split(src):
+        if not clause:
+            continue
+        for match in pattern.finditer(clause):
+            prefix = clause[max(0, match.start() - 24) : match.start()].rstrip()
+            if _ENV_NEGATION_PREFIX_RE.search(prefix):
+                continue
+            return True
+    return False
+
+
+def extract_explicit_environment(text: str) -> str:
+    """仅提取用户原文中明确且未被否定的系统、连接方式与常见品牌，绝不猜测。"""
+    src = (text or "").strip()
+    if not src:
+        return ""
+    tokens: list[str] = []
+    for label, pattern in _EXPLICIT_ENV_PATTERNS:
+        if _has_positive_env(src, pattern) and label not in tokens:
+            tokens.append(label)
+    return " ".join(tokens)[:200]
+
+
+def match_single_category_quality(text: str) -> tuple[str, str] | None:
+    """保守识别明确的单品类单症状首轮质量问句；含多意图、退货、订单、联系方式等返回 None。"""
+    src = (text or "").strip()
+    if not (2 <= len(src) <= 200):
+        return None
+    if _FAST_ROUTE_EXCLUDE_RE.search(src) or contains_contact_or_pii(src):
+        return None
+    matched = [cat for cat, pattern in _CATEGORY_PATTERNS if pattern.search(src)]
+    if len(matched) != 1:
+        return None
+    category = matched[0]
+    labels = _matched_symptom_labels(category, src)
+    if len(labels) != 1:
+        return None
+    return category, extract_explicit_environment(src)
+
+
+def pick_low_risk_clarification(
+    category: str,
+    label: str | None,
+    known_text: str,
+    asked_questions: tuple[str, ...] | list[str] = (),
+) -> tuple[str, str, str] | None:
+    """为已识别的常见低风险无规则症状挑选首个未回答且未问过的关键条件。"""
+    if not label or label not in _LOW_RISK_CLARIFY_SLOTS:
+        return None
+    low = (known_text or "").casefold()
+    cat_noun = {"headphones": "耳机", "mice": "鼠标", "keyboards": "键盘"}.get(category, "设备")
+    for slot in _LOW_RISK_CLARIFY_SLOTS[label]:
+        if slot == "side":
+            if is_known_single_side_audio(low) or _BOTH_SIDES_RE.search(low):
+                continue
+            question = "是单边（左耳或右耳）没声音，还是两边都没有声音？"
+            field = "单侧还是双侧无声"
+        elif slot == "connection":
+            if _has_positive_env(low, _CONNECTION_KNOWN_RE):
+                continue
+            if _has_positive_env(low, re.compile(r"无线")):
+                question = f"这款{cat_noun}目前是用蓝牙还是 USB 接收器连接的？"
+            elif category == "keyboards":
+                question = "这款键盘目前是通过有线、蓝牙还是 USB 接收器连接的？"
+            else:
+                question = f"这款{cat_noun}目前是通过蓝牙、2.4G/USB 接收器还是有线连接的？"
+            field = "当前连接方式"
+        elif slot == "system":
+            if _has_positive_env(low, _SYSTEM_KNOWN_RE):
+                continue
+            question = (
+                "你当前连接的是什么系统或设备"
+                "（比如 Windows、macOS、iOS 还是 Android）？"
+            )
+            field = "当前系统"
+        elif slot == "model":
+            if _has_positive_env(low, _MODEL_KNOWN_RE):
+                continue
+            question = f"请问这款{cat_noun}的具体品牌和型号是什么？"
+            field = "设备品牌和型号"
+        else:
+            continue
+        if any(question in asked for asked in asked_questions):
+            continue
+        return slot, question, field
+    return None

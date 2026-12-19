@@ -116,6 +116,9 @@ RAG_DIAGNOSTIC_FIELDS = (
     "experience_id",
     "experience_mode",
     "skip_reason",
+    "cached",
+    "clarification_reason",
+    "missing_slot",
 )
 MEMORY_DIAGNOSTIC_FIELDS = (
     "operation",
@@ -254,6 +257,17 @@ def summarize_quality_decision(
     rerank = next(
         (d for d in reversed(rag_diagnostics) if d.get("stage") == "experience_rerank"), {}
     )
+    clarify = next(
+        (
+            d
+            for d in reversed(rag_diagnostics)
+            if d.get("stage") == "no_applicable_rule_clarification"
+        ),
+        {},
+    )
+    binding = next(
+        (d for d in reversed(rag_diagnostics) if d.get("stage") == "binding_metrics"), {}
+    )
     knowledge = (quality_step or {}).get("knowledge") or {}
     action = (quality_step or {}).get("action")
     data_origin = knowledge.get("data_origin")
@@ -334,6 +348,9 @@ def summarize_quality_decision(
         "target_knowledge_id": target_id,
         "experience_mode": linkage.get("experience_mode"),
         "skip_reason": skip_reason,
+        "clarification_reason": clarify.get("clarification_reason"),
+        "missing_slot": clarify.get("missing_slot"),
+        "binding_cached": binding.get("cached") if "cached" in binding else None,
         "rerank_order_changed": rerank.get("order_changed") if rerank else None,
         "action": action,
         "error_code": error_code,

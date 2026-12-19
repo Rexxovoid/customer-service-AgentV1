@@ -33,6 +33,8 @@ class Settings(BaseModel):
     ragflow_api_url: str = ""
     ragflow_api_key: SecretStr = SecretStr("")
     ragflow_timeout_seconds: float = Field(default=60, gt=0, le=120)
+    ragflow_binding_cache_ttl_seconds: float = Field(default=30, ge=0, le=300)
+    support_deterministic_routing: bool = True
     ragflow_selection_max_tokens: int = Field(default=4096, ge=1024, le=16384)
     ragflow_quality_thinking: bool = False
     ragflow_selection_reasoning_effort: Literal["low", "high", "max"] = "low"
@@ -146,6 +148,8 @@ class Settings(BaseModel):
                 ragflow_api_url=value("RAGFLOW_API_URL"),
                 ragflow_api_key=SecretStr(value("RAGFLOW_API_KEY")),
                 ragflow_timeout_seconds=value("RAGFLOW_TIMEOUT_SECONDS", "60"),
+                ragflow_binding_cache_ttl_seconds=value("RAGFLOW_BINDING_CACHE_TTL_SECONDS", "30"),
+                support_deterministic_routing=value("SUPPORT_DETERMINISTIC_ROUTING", "true"),
                 ragflow_selection_max_tokens=value("RAGFLOW_SELECTION_MAX_TOKENS", "4096"),
                 ragflow_quality_thinking=value("RAGFLOW_QUALITY_THINKING", "false"),
                 ragflow_selection_reasoning_effort=value(

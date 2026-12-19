@@ -8,11 +8,19 @@ from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict
 
 from orderagent.diagnostics import emit_diagnostic
-from orderagent.schemas.order_schema import OrderQuery, ToolResult
+from orderagent.schemas.order_schema import OrderQuery, ToolContext, ToolResult
 from orderagent.schemas.product_schema import ProductQuery
 from orderagent.schemas.return_schema import ReturnAgentState, ReturnQuery
 from orderagent.schemas.support_schema import HandoffQuery, SupportQuery
-from orderagent.tools.issue_event_policy import RESOLUTION_PHRASES, save_resolution_before_end
+from orderagent.support_symptoms import (
+    match_explicit_handoff_request,
+    match_single_category_quality,
+)
+from orderagent.tools.issue_event_policy import (
+    RESOLUTION_PHRASES,
+    save_resolution_before_end,
+    validate_issue_event,
+)
 from orderagent.tools.issue_tools import IssueMemoryQuery
 from orderagent.tools.session_policy import (
     AUTO_HANDOFF_FROM,
@@ -52,12 +60,19 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
     }
 
     def __init__(
-        self, handoff_gateway, order_repository=None, after_sales=None, issue_repository=None
+        self,
+        handoff_gateway,
+        order_repository=None,
+        after_sales=None,
+        issue_repository=None,
+        *,
+        deterministic_quality_routing: bool = False,
     ):
         self.handoff_gateway = handoff_gateway
         self.order_repository = order_repository
         self.after_sales = after_sales
         self.issue_repository = issue_repository
+        self.deterministic_quality_routing = deterministic_quality_routing
 
     @hook_config(can_jump_to=["end"])
     def before_model(self, state, runtime):
@@ -267,6 +282,165 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
             }
         return None
 
+    def _deterministic_quality_response(
+        self, state, context, thread_id, execution=None, allowed_tools=None
+    ):
+        """对明确首轮主动转人工或单品类质量问句用官方 ModelResponse 直达既有工具。"""
+        if not self.deterministic_quality_routing:
+            return None
+        user_id = getattr(context, "user_id", None)
+        if not user_id:
+            return None
+        messages = state.get("messages") or []
+        if not messages:
+            return None
+        last = messages[-1]
+        if execution is None:
+            execution = refresh_dependencies(state, context, thread_id)
+        if execution["next_tools"]:
+            return None
+        tool_set = self.argument_schemas if allowed_tools is None else allowed_tools
+
+        def _has_linked_issue() -> bool | None:
+            conversation_id = getattr(context, "conversation_id", None)
+            if not conversation_id or self.issue_repository is None:
+                return False
+            try:
+                return bool(self.issue_repository.linked(user_id, conversation_id))
+            except Exception:
+                return None
+
+        # 阶段 1：首条用户消息为极明确主动找人工或单品类质量问句。
+        if isinstance(last, HumanMessage):
+            if (
+                not last.id
+                or state.get("active_support_topic")
+                or state.get("return_stage")
+                or state.get("return_has_request")
+                or state.get("support_question_count", 0)
+                or state.get("support_advice")
+                or state.get("support_handoff")
+                or getattr(context, "issue_id", None)
+                or any(isinstance(m, HumanMessage) for m in messages[:-1])
+            ):
+                return None
+            text = last.text.strip()
+            if (
+                "handoff_to_human" in tool_set
+                and isinstance(context, ToolContext)
+                and thread_id
+                and match_explicit_handoff_request(text)
+            ):
+                if _has_linked_issue() is not False:
+                    return None
+                return ModelResponse(
+                    result=[
+                        AIMessage(
+                            content="",
+                            id=f"dqh-{uuid4().hex}",
+                            name="deterministic_explicit_handoff",
+                            tool_calls=[
+                                {
+                                    "name": "handoff_to_human",
+                                    "args": {
+                                        "reason": "用户明确要求人工",
+                                        "topic": "quality",
+                                        "request_human": True,
+                                    },
+                                    "id": f"hnd-{uuid4().hex}",
+                                    "type": "tool_call",
+                                }
+                            ],
+                        )
+                    ]
+                )
+            if self.issue_repository is None or "record_issue_memory" not in tool_set:
+                return None
+            if match_single_category_quality(text) is None:
+                return None
+            if validate_issue_event(last.text, text, "statement", "new", None)["validation_code"]:
+                return None
+            if _has_linked_issue() is not False:
+                return None
+            return ModelResponse(
+                result=[
+                    AIMessage(
+                        content="",
+                        id=f"dqm-{uuid4().hex}",
+                        name="deterministic_quality_memory",
+                        tool_calls=[
+                            {
+                                "name": "record_issue_memory",
+                                "args": {
+                                    "text": text,
+                                    "quote": text,
+                                    "event_type": "statement",
+                                    "relation": "new",
+                                },
+                                "id": f"mem-{uuid4().hex}",
+                                "type": "tool_call",
+                            }
+                        ],
+                    )
+                ]
+            )
+
+        # 阶段 2：紧接确定性记忆写入返回且无冲突/待澄清 -> 直接走原 query_quality_support。
+        if (
+            self.issue_repository is not None
+            and "query_quality_support" in tool_set
+            and isinstance(last, ToolMessage)
+            and last.name == "record_issue_memory"
+            and len(messages) >= 3
+        ):
+            prev = messages[-2]
+            if not (
+                isinstance(prev, AIMessage)
+                and prev.name == "deterministic_quality_memory"
+                and prev.tool_calls
+                and prev.tool_calls[0]["id"] == last.tool_call_id
+            ):
+                return None
+            payload = tool_payload(last)
+            if (
+                payload.get("memory_status") not in {"saved", "already_saved", "write_failed"}
+                or payload.get("conflicts")
+                or payload.get("needs_clarification")
+            ):
+                return None
+            current = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
+            if current is None:
+                return None
+            text = current.text.strip()
+            matched = match_single_category_quality(text)
+            if matched is None:
+                return None
+            category, environment = matched
+            return ModelResponse(
+                result=[
+                    AIMessage(
+                        content="",
+                        id=f"dqq-{uuid4().hex}",
+                        name="deterministic_quality_query",
+                        tool_calls=[
+                            {
+                                "name": "query_quality_support",
+                                "args": {
+                                    "category": category,
+                                    "issue": text,
+                                    "environment": environment,
+                                    "is_question": True,
+                                    "new_issue": False,
+                                },
+                                "id": f"qry-{uuid4().hex}",
+                                "type": "tool_call",
+                            }
+                        ],
+                    )
+                ]
+            )
+        return None
+
     def wrap_model_call(self, request, handler):
         """严格待确认指令用官方ModelResponse短路；其余调用白名单模型，工具仍经原节点。"""
         state = request.state
@@ -331,12 +505,22 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
                         )
                     ]
                 )
+        thread_id = get_config().get("configurable", {}).get("thread_id", "")
         tools = [t for t in request.tools if getattr(t, "name", None) in self.argument_schemas]
         execution = refresh_dependencies(
             state,
             request.runtime.context,
-            get_config().get("configurable", {}).get("thread_id", ""),
+            thread_id,
         )
+        shortcut = self._deterministic_quality_response(
+            state,
+            request.runtime.context,
+            thread_id,
+            execution=execution,
+            allowed_tools={t.name for t in tools},
+        )
+        if shortcut is not None:
+            return shortcut
         if execution["next_tools"]:
             tools = [t for t in tools if t.name in execution["next_tools"]]
         return handler(request.override(tools=tools))

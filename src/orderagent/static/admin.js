@@ -540,14 +540,18 @@ function renderDecisions() {
     if (d.target_knowledge_id) idParts.push(`目标 ${d.target_knowledge_id}`);
 
     const statusParts = [];
+    if (d.clarification_reason === "low_risk_no_applicable_rule_missing_context") {
+      statusParts.push(`低风险补问关键条件${d.missing_slot ? ` (${d.missing_slot})` : ""}`);
+    }
     if (d.skip_reason) statusParts.push(`跳过：${skipReasonLabels[d.skip_reason] || d.skip_reason}`);
     if (d.rerank_order_changed === true) statusParts.push("重排改序");
     else if (d.rerank_order_changed === false) statusParts.push("重排未改序");
     if (d.error_code) statusParts.push(`错误码：${d.error_code}`);
 
     const t = d.timings || {};
+    const bindLabel = d.binding_cached === true ? "绑定(复用)" : "绑定";
     const timingText = [
-      `绑定 ${formatStageSec(t.binding_seconds)}`,
+      `${bindLabel} ${formatStageSec(t.binding_seconds)}`,
       `检索 ${formatStageSec(t.retrieval_seconds)}`,
       `选规 ${formatStageSec(t.selection_seconds)}`,
       `RAG合计 ${formatStageSec(t.rag_total_seconds)}`,
