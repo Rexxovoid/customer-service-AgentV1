@@ -12,8 +12,15 @@ from langgraph.types import Command
 from orderagent.diagnostics import emit_diagnostic
 from orderagent.integrations.handoff import HandoffGateway, HandoffRequest, HandoffResponse
 from orderagent.integrations.ragflow import RAG_ERROR_MESSAGES, rag_error_code
+from orderagent.repositories.issue_repository import issue_facts
+from orderagent.repositories.support_repository import (
+    extract_troubleshooting_actions,
+    has_safety_risk_term,
+    is_solution_attempted,
+)
 from orderagent.schemas.order_schema import ToolContext, ToolResult
 from orderagent.schemas.support_schema import HandoffQuery, SupportQuery
+from orderagent.support_symptoms import adapt_experience_reply, is_known_single_side_audio
 from orderagent.tools.issue_event_policy import save_resolution_before_end
 from orderagent.tools.session_policy import (
     AUTO_HANDOFF_FROM,
@@ -23,8 +30,37 @@ from orderagent.tools.session_policy import (
     reset_consultation,
 )
 
+SAFETY_HANDOFF_PREFIX = "请立即停止充电和使用，断开电源并不要拆机。"
+ASK_LAST_ADVICE_RESULT = (
+    "刚才给你的排查步骤你试过了吗？方便告诉我结果，"
+    "如果都试过还是不行我可以帮你转人工处理。"
+)
+_OUTCOME_REPORTED_RE = re.compile(
+    r"都试过|都试了|全试过|全试了|全做了|试过了|试了没用|试了还是|试了都不行|"
+    r"照着做了|照着做完|按你说的试|按刚才的试|刚才那个试|刚才的都试|前面说的都试|"
+    r"步骤都试|方案无效|不管用|没用|无效"
+)
 
-def transfer_support(state, context, thread_id, reason, gateway, *, topic="quality") -> dict:
+
+def _reported_last_advice_outcome(user_text: str, last_advice: dict) -> bool:
+    """判断用户本轮是否已明确反馈刚给过那组排查步骤的执行结果。"""
+    text = (user_text or "").strip()
+    if not text:
+        return False
+    if _OUTCOME_REPORTED_RE.search(text):
+        return True
+    last_text = " ".join(
+        part for part in (last_advice.get("customer_reply"), last_advice.get("answer")) if part
+    )
+    last_actions = extract_troubleshooting_actions(last_text)
+    if not last_actions:
+        return False
+    return bool(extract_troubleshooting_actions(text) & last_actions)
+
+
+def transfer_support(
+    state, context, thread_id, reason, gateway, *, topic="quality", safety_risk: bool = False
+) -> dict:
     """按主题和问题复用交接结果，不写订单状态，不静默重试失败交接。"""
     prefix = "return" if topic == "return" else "support"
     scope = state.get(f"{prefix}_problem_key") or state.get(f"{prefix}_order_id", "")
@@ -76,6 +112,11 @@ def transfer_support(state, context, thread_id, reason, gateway, *, topic="quali
             message = "暂时没有找到适合您当前情况的处理方案。" + message
         elif code in RAG_ERROR_MESSAGES:
             message = "暂时无法核实可靠的售后处理依据。" + message
+        is_risky = topic == "quality" and (
+            safety_risk or has_safety_risk_term(state.get("support_issue", ""))
+        )
+        if is_risky and not message.startswith(SAFETY_HANDOFF_PREFIX):
+            message = SAFETY_HANDOFF_PREFIX + message
         result = {**response.model_dump(mode="json"), "message": message, "reason": reason}
         result["code"] = code or None
         if not isinstance(context, ToolContext) or not thread_id:
@@ -107,6 +148,137 @@ def quality_question(fields: list[str]) -> str:
     if text in {"连接方式", "当前连接方式"}:
         return "你是怎么连接这台设备的？"
     return text + "？"
+
+
+def _merge_problem_environment(
+    previous_env: str, current_env: str, snapshot: dict | None
+) -> str:
+    """在同一问题内保留无冲突的已说明环境，避免多轮补信息后重复追问。"""
+    prev = (previous_env or "").strip()
+    curr = (current_env or "").strip()
+    if prev and curr:
+        conflict = issue_facts(
+            [
+                {"kind": "statement", "payload": {"text": prev}},
+                {"kind": "supplement", "payload": {"text": curr}},
+            ]
+        )["conflicts"]
+        if conflict:
+            merged = curr
+        elif prev.casefold() in curr.casefold():
+            merged = curr
+        elif curr.casefold() in prev.casefold():
+            merged = prev
+        else:
+            merged = f"{prev} {curr}"
+    else:
+        merged = curr or prev
+    facts = (snapshot or {}).get("current_facts") or {}
+    if facts and not (snapshot or {}).get("conflicts"):
+        for field_name in ("当前系统", "当前连接"):
+            val = facts.get(field_name)
+            if not val or val.casefold() in merged.casefold():
+                continue
+            if merged:
+                conflict = issue_facts(
+                    [
+                        {"kind": "statement", "payload": {"text": merged}},
+                        {"kind": "supplement", "payload": {"text": val}},
+                    ]
+                )["conflicts"]
+                if conflict:
+                    continue
+                merged = f"{merged} {val}"
+            else:
+                merged = val
+    return merged[:200].strip()
+
+
+def _snapshot_matches_category(snapshot: dict | None, category: str) -> bool:
+    """仅当历史快照与当前咨询品类一致时才参考其无冲突事实，防止换商品串用环境。"""
+    if not snapshot:
+        return False
+    for item in snapshot.get("provided_solutions") or ():
+        if item.get("category"):
+            return item["category"] == category
+    text = " ".join(
+        [
+            str(snapshot.get("title") or ""),
+            *(
+                str(e.get("payload", {}).get("text") or "")
+                for e in (snapshot.get("events") or ())
+                if e.get("kind") in {"statement", "supplement", "correction"}
+            ),
+        ]
+    ).casefold()
+    hints = {
+        "headphones": ("耳机", "左耳", "右耳", "耳麦", "降噪", "headphone", "earbud"),
+        "mice": ("鼠标", "滚轮", "左键", "右键", "dpi", "mouse"),
+        "keyboards": ("键盘", "轴体", "键帽", "空格键", "背光", "keyboard"),
+    }
+    matched = [cat for cat, words in hints.items() if any(w in text for w in words)]
+    return matched == [category]
+
+
+def _field_already_answered(field: str, known_text: str, known_facts: dict[str, str]) -> bool:
+    """仅当用户已明确给出该缺项答案时跳过重复追问，绝不跳过未满足的关键条件。"""
+    raw = (field or "").strip()
+    low = raw.casefold()
+    known_low = (known_text or "").casefold()
+    if raw.startswith("需核对的条件："):
+        options = [
+            part.strip().casefold()
+            for part in raw.removeprefix("需核对的条件：").split(" / ")
+            if part.strip()
+        ]
+        return bool(options) and any(opt in known_low for opt in options)
+    if any(k in low for k in ("一边", "单耳", "单侧", "哪一侧", "哪边", "左耳还是右耳", "两边")):
+        if is_known_single_side_audio(known_text) or any(
+            k in known_low for k in ("两边", "双耳", "两只")
+        ):
+            return True
+    cleaned = re.sub(r"^(?:还需要确认|请确认|请问)[：:，, ]*", "", raw).strip("？?。！! ")
+    if "当前系统" in known_facts and cleaned in {
+        "系统",
+        "使用系统",
+        "操作系统",
+        "设备系统",
+        "你用的是什么系统",
+        "你用的设备是什么系统",
+    }:
+        return True
+    if "当前连接" in known_facts and cleaned in {
+        "连接方式",
+        "当前连接方式",
+        "你是怎么连接这台设备的",
+    }:
+        return True
+    return False
+
+
+def _select_clarification_message(
+    fields: list[str],
+    known_text: str,
+    asked_questions: list[str],
+) -> tuple[str, bool]:
+    """优先提出首个未回答且未重复的必要问题；返回 (文案, 是否新问题)。"""
+    raw_questions = [quality_question([item]) for item in fields]
+    if not any(raw_questions):
+        return "", False
+    known_facts = issue_facts(
+        [{"kind": "statement", "payload": {"text": known_text}}]
+    )["current_facts"]
+    for item in fields:
+        if _field_already_answered(item, known_text, known_facts):
+            continue
+        question = quality_question([item])
+        if question and question not in asked_questions:
+            return question, True
+    # 同一问题已追问过相同缺项或用户已提供过相关条件时，不再机械复读同一问句。
+    return (
+        "目前仍缺少能确认对应方案的关键条件，暂时没法直接套用排查步骤；如果不方便核对，可以直接告诉我转人工处理。",
+        False,
+    )
 
 
 def support_reply(state) -> str:
@@ -212,7 +384,7 @@ def create_support_tools(
             }
         )
 
-    def handoff(runtime, state, reason, *, topic="quality"):
+    def handoff(runtime, state, reason, *, topic="quality", safety_risk: bool = False):
         """业务已确定交接条件后请求客服，保留原因供测评核查。"""
         update = transfer_support(
             state,
@@ -221,6 +393,7 @@ def create_support_tools(
             reason,
             gateway,
             topic=topic,
+            safety_risk=safety_risk,
         )
         if topic == "return":
             update["return_stage"] = "handoff"
@@ -460,6 +633,10 @@ def create_support_tools(
         if state["support_question_count"] >= AUTO_HANDOFF_FROM:
             return handoff(runtime, state, "同一质量问题第6次有效求解仍未解决，自动转人工")
         history = {k: list(v) for k, v in state.get("support_advice_history", {}).items()}
+        env_history = dict(state.get("support_environment_history", {}))
+        clarification_history = {
+            k: list(v) for k, v in state.get("support_clarification_history", {}).items()
+        }
         if snapshot and snapshot.get("conflicts"):
             fields = list(snapshot["conflicts"])
             message = (
@@ -480,51 +657,153 @@ def create_support_tools(
                 support_error_code="ISSUE_FACT_CONFLICT",
             )
             return command(runtime, state, ToolResult(ok=True, data=result))
+        prev_key = runtime.state.get("support_problem_key")
+        switched_problem = bool(prev_key and prev_key != key) or new_issue
+        previous_env = "" if new_issue else env_history.get(key, "")
+        env_snapshot = (
+            snapshot
+            if not switched_problem and _snapshot_matches_category(snapshot, query.category)
+            else None
+        )
+        effective_env = _merge_problem_environment(previous_env, query.environment, env_snapshot)
+        if effective_env:
+            env_history[key] = effective_env
         historical = getattr(runtime.context, "historical_attempts", ())
         if new_issue:
             historical = ()
         if issue_repository is not None and conversation:
             historical = tuple(
-                item["text"]
+                text
                 for item in (snapshot or {}).get("provided_solutions", [])
-                if item.get("text")
+                for text in (item.get("text"), item.get("customer_reply"))
+                if text
             )
         attempts = list(dict.fromkeys([*historical, *history.get(key, [])]))
-        query = query.model_copy(update={"attempted_solutions": attempts})
+        query = query.model_copy(
+            update={"environment": effective_env, "attempted_solutions": attempts}
+        )
+        latest_user = query.original_statements[-1] if query.original_statements else ""
+        safety_risk = has_safety_risk_term(" ".join([query.issue, query.environment, latest_user]))
+        last_advice = {} if switched_problem else dict(state.get("support_advice") or {})
+        has_prior_advice = bool(last_advice.get("answer") or last_advice.get("customer_reply"))
+        reported_last = _reported_last_advice_outcome(latest_user, last_advice)
+        can_ask_last_result = (
+            query.is_question
+            and has_prior_advice
+            and not safety_risk
+            and not reported_last
+            and ASK_LAST_ADVICE_RESULT not in clarification_history.get(key, [])
+        )
+
+        def ask_last_advice_result():
+            clarification_history[key] = [
+                *clarification_history.get(key, []),
+                ASK_LAST_ADVICE_RESULT,
+            ]
+            msg = ASK_LAST_ADVICE_RESULT
+            if SUGGEST_HANDOFF_FROM <= state["support_question_count"] < AUTO_HANDOFF_FROM:
+                msg += HANDOFF_SUGGESTION
+            res = {
+                "action": "clarification",
+                "message": msg,
+                "missing_information": ["上次建议排查步骤的执行结果"],
+                "request_count": state["support_question_count"],
+            }
+            state.update(
+                support_advice=last_advice,
+                support_advice_history=history,
+                support_environment_history=env_history,
+                support_clarification_history=clarification_history,
+                support_phase="awaiting_information",
+                support_result=res,
+                support_error_code="",
+            )
+            return command(
+                runtime,
+                state,
+                ToolResult(ok=True, data=res),
+                allow_advice_write=allow_advice_write,
+            )
+
         state["support_error_code"] = ""
         try:
             knowledge = repository.find(query)
         except Exception as exc:
             code = rag_error_code(exc)
+            if code in {"RAG_NO_APPLICABLE_RULE", "RAG_NO_CANDIDATES"} and can_ask_last_result:
+                return ask_last_advice_result()
             state["support_error_code"] = code
             reason = RAG_ERROR_MESSAGES.get(code, "知识服务异常，无法核实适用规则")
-            return handoff(runtime, state, f"{code}：{reason}")
+            return handoff(runtime, state, f"{code}：{reason}", safety_risk=safety_risk)
+        if hasattr(repository, "explain_skipped_experience") and (
+            knowledge is None or knowledge.data_origin != "evolved_experience"
+        ):
+            explained = repository.explain_skipped_experience(query)
+            if explained is not None:
+                skip_reason, skipped_target = explained
+                emit_diagnostic(
+                    "rag_diagnostic",
+                    {
+                        "stage": "experience_linkage",
+                        "experience_id": None,
+                        "experience_mode": None,
+                        "target_knowledge_id": skipped_target,
+                        "skip_reason": skip_reason,
+                    },
+                    config=runtime.config,
+                )
         if knowledge is None:
+            if can_ask_last_result:
+                return ask_last_advice_result()
             state["support_error_code"] = "KNOWLEDGE_NO_RULE"
-            return handoff(runtime, state, "未查询到适用的故障知识")
+            return handoff(runtime, state, "未查询到适用的故障知识", safety_risk=safety_risk)
         handling = knowledge.source.get("handling", "basic_troubleshooting")
+        if safety_risk:
+            return handoff(
+                runtime,
+                state,
+                "用户反馈发烫/异味等安全风险，不放行普通排查，直接转人工",
+                safety_risk=True,
+            )
         if handling not in {"basic_troubleshooting", "clarify"}:
-            return handoff(runtime, state, "规则冲突或知识不支持自动排查")
+            return handoff(
+                runtime, state, "规则冲突或知识不支持自动排查", safety_risk=safety_risk
+            )
         advice = knowledge.model_dump(mode="json")
+        user_statements = (*query.original_statements, query.issue)
         if handling == "clarify":
-            message = quality_question(knowledge.missing_information)
+            known_text = " ".join([query.issue, effective_env])
+            asked = clarification_history.get(key, [])
+            message, is_new_question = _select_clarification_message(
+                knowledge.missing_information, known_text, asked
+            )
             if not message:
                 return handoff(runtime, state, "相关规则缺少可核实的澄清条件")
+            if is_new_question:
+                clarification_history[key] = [*asked, message]
             phase = "awaiting_information"
-        elif knowledge.answer in attempts:
-            message = "刚才的办法先不用重复试了。"
+        elif is_solution_attempted(
+            knowledge.answer,
+            attempts,
+            adapt_experience_reply(knowledge, query),
+            user_statements=user_statements,
+        ):
+            if can_ask_last_result:
+                return ask_last_advice_result()
+            message = "刚才给你的排查步骤先不用重复试了，目前没有其他可直接套用的安全方案。"
             if state["support_question_count"] < SUGGEST_HANDOFF_FROM:
                 message += "需要我帮你转人工继续看看吗？"
             phase = "awaiting_information"
         else:
-            message = knowledge.customer_reply.strip()
+            message = adapt_experience_reply(knowledge, query)
             if not message:
                 if knowledge.data_origin == "ragflow_retrieval":
                     state["support_error_code"] = "RAG_REPLY_INVALID"
                     return handoff(runtime, state, "知识缺少可可靠展示的用户排查方案")
                 # 本地摘要已有可直接使用的条件/安全步骤，不额外调用模型。
                 message = knowledge.answer
-            history[key] = [*attempts, knowledge.answer]
+            advice["customer_reply"] = message
+            history[key] = list(dict.fromkeys([*attempts, knowledge.answer, message]))
             phase = "advised"
         if SUGGEST_HANDOFF_FROM <= state["support_question_count"] < AUTO_HANDOFF_FROM:
             message += HANDOFF_SUGGESTION
@@ -537,6 +816,8 @@ def create_support_tools(
         state.update(
             support_advice=advice,
             support_advice_history=history,
+            support_environment_history=env_history,
+            support_clarification_history=clarification_history,
             support_phase=phase,
             support_result=result,
         )

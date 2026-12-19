@@ -14,7 +14,12 @@ from pydantic import BaseModel, Field
 from orderagent.evolution.repository import EvolutionRepository
 from orderagent.repositories.issue_repository import issue_facts
 from orderagent.repositories.support_repository import normalize_issue
-from orderagent.support_symptoms import SYMPTOM_PATTERNS, symptom_fingerprint, symptom_label
+from orderagent.support_symptoms import (
+    AUDIO_NO_SOUND_DEFAULT_REPLY,
+    SYMPTOM_PATTERNS,
+    symptom_fingerprint,
+    symptom_label,
+)
 
 CATEGORY_LABELS = {"headphones": "耳机", "mice": "鼠标", "keyboards": "键盘"}
 
@@ -31,7 +36,7 @@ DRAFT_GUIDES = {
             "听不到声音",
             "只有一边响",
         ),
-        "只有一边没声的话，看看设备的左右声道平衡是否居中。找不到就别改其他设置。如果两边都没声，先看看声音是不是输出到了这副耳机。",
+        AUDIO_NO_SOUND_DEFAULT_REPLY,
     ),
     "麦克风无声或收音异常": (
         (
@@ -45,15 +50,15 @@ DRAFT_GUIDES = {
             "别人听不见",
             "听不到我",
         ),
-        "先看看通话里有没有开静音。如果能选输入设备，确认选的是你正在用的麦克风。",
+        "先看耳机或通话软件里有没有开静音，再确认系统和应用输入设备选的是当前麦克风，并检查录音权限是否已开启。",
     ),
     "音频杂音/电流声/啸叫": (
         ("有杂音", "电流声", "啸叫", "底噪", "爆音", "沙沙", "滋滋", "有噪音"),
-        "声音刺耳就先摘下耳机，别继续试听。记下刚才用的应用和出现杂音的时间，方便进一步排查。",
+        "若啸叫或声音刺耳请先摘下耳机并调低音量，别继续试听；安全后再换个播放软件或设备对比是否仍有杂音。",
     ),
     "降噪异常或通透失效": (
         ("降噪没", "降噪失效", "降噪不", "通透没", "通透失效", "通透不", "降噪突然", "降噪变"),
-        "如果耳机支持模式切换，先看一下现在选的是降噪还是通透。耳朵不舒服就先摘下来。",
+        "若支持模式切换，先确认当前选的是降噪还是通透模式，并检查耳塞是否贴合；若有耳压不适请先摘下休息。",
     ),
     "按键双击/连击": (
         (
@@ -65,35 +70,35 @@ DRAFT_GUIDES = {
             "点一下开两次",
             "点一下变成两下",
         ),
-        "试着在另一个应用里单击一次，看看也会触发两次吗？测试时避开付款、删除这类按钮。",
+        "换个空白页面或普通窗口单击几次测试是否仍会连发，排除特定软件干扰；测试时避开付款、删除等重要按钮，请勿拆机。",
     ),
     "滚轮回滚或失灵": (
         ("滚轮回", "滚轮没反应", "滚轮失灵", "回滚", "上下跳", "滚轮乱", "滑轮失灵", "滚轮反"),
-        "换个长网页，慢慢往下滚一格，看看页面还会不会往回跳。",
+        "换个长网页或文档慢慢滚动几格，对比其他软件是否也回跳；若有外部浮尘可轻吹清理，请勿拆机或滴入液体。",
     ),
     "指针漂移/卡顿/跳帧": (
         ("漂移", "卡顿", "跳帧", "指针不动", "光标不动", "光标乱跑", "指针乱跳", "飘来飘去"),
-        "先把鼠标放到平整、不反光的鼠标垫上，慢慢移动，看看指针能不能跟上。",
+        "先把鼠标放在平整不反光的鼠标垫上测试，再查看底部光孔有无外部遮挡；请勿直视底部强光或拆开鼠标。",
     ),
     "按键无响应或失灵": (
         ("按键失灵", "键失灵", "没反应", "按不动", "触发不了", "打不出来", "按了没用", "键不灵敏"),
-        "打开空白记事本，试一下出问题的键，再按旁边的键，看看是个别键没反应，还是整排都不行。",
+        "打开空白记事本测试故障键与相邻键，确认是个别键还是整排无响应，并看有无外部异物卡住；不确定结构时别强拔键帽。",
     ),
     "按键连击或串键": (
         ("连击", "串键", "敲一下出两个", "按一次出两个", "按一下出俩", "自动输入", "双击", "乱码"),
-        "在空白记事本里轻按一次出问题的键，马上松开，看看会不会多出字符。",
+        "在空白记事本里轻按故障键后马上松开，观察是否多出或串出字符；若有无线接收器可改插电脑直连接口再试，请勿拆轴。",
     ),
     "背光或指示灯异常": (
         ("背光不亮", "灯不亮", "背光没", "背光失灵", "背光灯", "灯光没", "指示灯不", "灯灭了"),
-        "如果是键盘背光不亮，先看看亮度是不是调到了最低。不同型号的快捷键不一样，找不到就先跳过。",
+        "先看键盘背光亮度是否调到了最低或开了省电模式，不同型号快捷键以说明书为准，找不到就先跳过，别强刷未知程序。",
     ),
     "连接断开/无法配对": (
         ("断连", "连不上", "配对失败", "搜不到", "老是断", "掉线", "配不上", "无法配对"),
-        "如果用的是蓝牙，先看看设备是不是已经连到别的手机或电脑上了。用接收器的话，看看接收器有没有插稳。",
+        "用蓝牙时先确认设备没被旁边手机或电脑抢连，可移除旧配对后重连；用接收器时改插电脑USB接口直连并确认插稳。",
     ),
     "充电异常/续航衰减": (
         ("充不进", "充不上", "充不满", "掉电", "耗电", "不存电", "续航短", "电量掉"),
-        "如果设备发烫、鼓包或有异味，请停止使用和充电。没有这些情况的话，先看接上原装充电线时，电量显示有没有变化。",
+        "若发烫、鼓包、漏液或有异味，请立即停止使用和充电并断电。无此类异常时，换原装线直连常规充电口观察电量变化。",
     ),
 }
 
@@ -437,14 +442,32 @@ class EvolutionEngine:
                         # 同一远程分块可能横跨品类，不把混合反馈借给其中任一品类。
                         knowledge_acc[kid]["category"] = ""
                     continue
+                fallback_title = meta.get("question")
+                if not fallback_title:
+                    advice_text = " ".join(
+                        part
+                        for part in (
+                            ev["payload"].get("customer_reply"),
+                            ev["payload"].get("text"),
+                            joined_text,
+                        )
+                        if part
+                    )
+                    lbl = (
+                        symptom_label(item_cat, advice_text)
+                        if item_cat in CATEGORY_LABELS
+                        else None
+                    )
+                    if lbl:
+                        fallback_title = f"{CATEGORY_LABELS[item_cat]}{lbl}"
+                    elif item_cat in CATEGORY_LABELS:
+                        fallback_title = f"{CATEGORY_LABELS[item_cat]}售后排查"
+                    else:
+                        fallback_title = kid
                 knowledge_acc[kid] = {
                     "knowledge_id": kid,
                     "category": item_cat,
-                    "title": meta.get("question")
-                    or sanitize_experience_text(
-                        ev["payload"].get("customer_reply") or ev["payload"].get("text") or kid,
-                        max_len=60,
-                    ),
+                    "title": fallback_title,
                     "advice_count": 0,
                     "votes": {},
                     "expires_at": expires_at,
@@ -661,17 +684,40 @@ class EvolutionEngine:
     ) -> dict:
         """为高频失效的已有知识生成优化草案，重点补充缺失条件与替代排查路径。"""
         cat_name = CATEGORY_LABELS.get(stat["category"], "数码设备")
-        base_q = (static_meta or {}).get("question") or stat["title"]
+        static_q = (static_meta or {}).get("question") or ""
         base_a = (static_meta or {}).get("answer") or ""
-        aliases = list(dict.fromkeys([base_q, *((static_meta or {}).get("aliases") or [])]))[:8]
         # 统计数据仅留在审核面板，用户侧不猜测硬件故障，也不复述失效步骤。
-        label = symptom_label(stat["category"], " ".join(stat.get("samples", [])))
+        label = symptom_label(
+            stat["category"],
+            " ".join([static_q, stat.get("title") or "", *stat.get("samples", [])]),
+        )
         guide = DRAFT_GUIDES.get(label)
+        if label:
+            question = f"{cat_name}{label}排查优化"
+        elif static_q:
+            question = static_q
+        else:
+            question = f"{cat_name}售后排查优化"
+        if static_meta:
+            aliases = list(
+                dict.fromkeys(t for t in [static_q, *(static_meta.get("aliases") or [])] if t)
+            )[:8]
+        elif guide:
+            aliases = list(guide[0])[:8]
+        elif label:
+            aliases = [label]
+        else:
+            aliases = []
         reply = (
-            guide[1] if guide and guide[1] != base_a else "这个问题每次都会出现，还是偶尔才出现？"
+            guide[1]
+            if guide and guide[1] != base_a
+            else (
+                "可先换一台设备或电脑直连接口对比是否复现，请勿拆机；"
+                "若发烫或有异味请立即停止使用。"
+            )
         )
         draft = {
-            "question": base_q,
+            "question": question,
             "answer": reply,
             "customer_reply": reply,
             "applicability": (static_meta or {}).get("applicability")
@@ -687,7 +733,7 @@ class EvolutionEngine:
                 refinement=refinement,
                 kind="optimize_existing",
                 category_name=cat_name,
-                topic=base_q,
+                topic=question,
                 samples=[base_a[:120]] if base_a else [],
                 stats={
                     "knowledge_id": stat["knowledge_id"],

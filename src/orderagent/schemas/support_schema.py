@@ -102,6 +102,8 @@ class SupportAgentState(DeepAgentState):
     support_question_scope: NotRequired[str]
     support_problem_key: NotRequired[str]
     support_advice_history: NotRequired[dict]
+    support_environment_history: NotRequired[dict]
+    support_clarification_history: NotRequired[dict]
     support_result: NotRequired[dict]
     support_handoff_history: NotRequired[dict]
     support_handoff_topic: NotRequired[str]

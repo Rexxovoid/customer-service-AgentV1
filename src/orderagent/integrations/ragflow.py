@@ -23,8 +23,13 @@ from ragflow_sdk import RAGFlow
 
 from orderagent.diagnostics import redact_json_text
 from orderagent.prompts.order_prompt import load_prompt
+from orderagent.repositories.support_repository import (
+    is_solution_attempted,
+    normalize_evidence_text,
+)
 from orderagent.schemas.support_schema import SupportKnowledge
 from orderagent.settings import PROJECT_ROOT, ConfigurationError
+from orderagent.support_symptoms import adapt_experience_reply
 
 
 def http_error_context(exc):
@@ -149,6 +154,122 @@ class RagflowKnowledge:
     """通过官方检索获取证据，再用官方结构化输出选择原文，不创建第二个执行Agent。"""
 
     experiences = None
+
+    # 按独立安全风险类别分组校验：目标原文中出现的每一类安全警告，经验正文及用户短话术均须保留。
+    _TARGET_WARNING_GROUPS = (
+        (
+            "stop_use_power",
+            (
+                "立即停止使用",
+                "停止使用",
+                "停止充电",
+                "立即断电",
+                "断电",
+                "鼓包",
+                "冒烟",
+                "起火",
+                "漏液",
+                "触电",
+                "漏电",
+                "烧焦",
+                "烧糊",
+                "焦味",
+                "发烫",
+                "过热",
+                "烫手",
+                "爆炸",
+                "安全警告",
+                "风险警告",
+            ),
+            (
+                "停止使用",
+                "停止充电",
+                "立即停止",
+                "立即停用",
+                "立刻停用",
+                "断电",
+                "切勿继续",
+                "请勿继续",
+            ),
+        ),
+        (
+            "liquid_ingress",
+            ("进水", "滴入液体", "漏液", "受潮"),
+            ("进水", "液体", "漏液", "受潮", "潮湿", "沾水"),
+        ),
+        (
+            "no_disassembly",
+            ("勿拆机", "不要拆", "切勿拆", "禁止拆", "不拆机", "勿拆轴", "强行拔", "强拔键帽"),
+            ("拆机", "拆开", "拆解", "拆轴", "强拔", "强行拔"),
+        ),
+        (
+            "hearing_protection",
+            ("先摘下", "摘下耳机", "摘下来", "耳压不适", "声音刺耳", "损伤听力", "音量别开太大"),
+            ("摘下", "调低音量", "音量", "别继续试听", "停止试听", "停止使用"),
+        ),
+        (
+            "optical_eye",
+            ("勿直视", "不要直视", "切勿直视", "底部强光", "激光"),
+            ("直视", "强光", "激光"),
+        ),
+        (
+            "charger_tool",
+            ("不匹配的充电器", "强刷未知", "未知程序"),
+            ("匹配", "原装", "强刷", "未知", "停止充电"),
+        ),
+    )
+    _TARGET_EXCLUSIONS = (
+        ("蓝牙", ("蓝牙", "bluetooth")),
+        ("有线", ("有线", "usb", "插线")),
+        ("无线", ("无线", "蓝牙", "接收器", "2.4g")),
+        ("接收器", ("接收器", "2.4g", "dongle")),
+        ("macos", ("macos", "mac os", "苹果电脑")),
+        ("windows", ("windows", "win10", "win11")),
+        ("ios", ("ios", "iphone", "ipad", "苹果手机")),
+        ("android", ("android", "安卓")),
+    )
+
+    @staticmethod
+    def _duplicates_remote_evidence(experience: SupportKnowledge, remote_evidence: dict) -> bool:
+        """避免与云端原文完全重复的经验占两份候选，保留云端原文权威性。"""
+        exp_norm = normalize_evidence_text(experience.answer)
+        if not exp_norm:
+            return False
+        return any(
+            normalize_evidence_text(item.get("content", "")) == exp_norm
+            for item in remote_evidence.values()
+        )
+
+    @classmethod
+    def _target_blocks_experience(
+        cls, target_content: str, experience: SupportKnowledge, query
+    ) -> str | None:
+        """逐类核对目标原文安全警告及显式排除条件，漏掉任一安全警告或环境冲突即跳过经验。"""
+        target_low = (target_content or "").casefold()
+        answer_low = (experience.answer or "").casefold()
+        raw_reply = (experience.customer_reply or "").strip()
+        visible_low = (
+            adapt_experience_reply(experience, query).casefold()
+            if 0 < len(raw_reply) <= 90
+            else answer_low
+        )
+        for _, triggers, keepers in cls._TARGET_WARNING_GROUPS:
+            if any(marker in target_low for marker in triggers):
+                if not any(keeper in answer_low for keeper in keepers) or not any(
+                    keeper in visible_low for keeper in keepers
+                ):
+                    return "target_risk_warning_authority"
+        env_low = f"{query.environment} {' '.join(query.original_statements)}".casefold()
+        for label, aliases in cls._TARGET_EXCLUSIONS:
+            excluded = (
+                f"不适用{label}" in target_low
+                or f"不适用于{label}" in target_low
+                or f"不支持{label}" in target_low
+                or f"仅限非{label}" in target_low
+            )
+            if excluded and any(alias in env_low for alias in aliases):
+                return "target_incompatible_environment"
+        return None
 
     def __init__(self, settings, model):
         if model is not None and urlsplit(settings.api_base_url).hostname != "api.deepseek.com":
@@ -386,17 +507,86 @@ class RagflowKnowledge:
         if retrieval_only:
             return None  # 空候选也属于检索正常返回，由测评金标判断命中，不运行规则选择。
         experience = None
+        remote_evidence = dict(evidence)
+        remote_ids = set(remote_evidence)
+        target_id = ""
+        pre_rev = None
         if quality:
             evidence = self._rank_quality(evidence, chunks, query.category)
+            # 若已有部分远端分块在已给方案中，将未提供过的远端分块前置以减少重复推荐。
+            if query.attempted_solutions and len(evidence) > 1:
+                user_statements = (*query.original_statements, query.issue)
+                unattempted = [
+                    cid
+                    for cid, item in evidence.items()
+                    if not is_solution_attempted(
+                        item["content"],
+                        query.attempted_solutions,
+                        user_statements=user_statements,
+                    )
+                ]
+                if 0 < len(unattempted) < len(evidence):
+                    attempted_ids = [cid for cid in evidence if cid not in unattempted]
+                    evidence = {cid: evidence[cid] for cid in (*unattempted, *attempted_ids)}
+            remote_evidence = dict(evidence)
+            remote_ids = set(remote_evidence)
             if self.experiences is not None:
-                experience = self.experiences.find_experience(query)
-                if experience and experience.id in evidence:
-                    experience = None  # 永不覆盖远端同名分块
-                if experience:
+                evo_store = getattr(self.experiences, "_evolution", None)
+                if evo_store is not None and hasattr(evo_store, "read_revision"):
+                    try:
+                        pre_rev = evo_store.read_revision()
+                    except Exception:
+                        pre_rev = None
+                try:
+                    experience = self.experiences.find_experience(query, candidate_ids=remote_ids)
+                except TypeError:
+                    experience = self.experiences.find_experience(query)
+                experience_skip_reason = None
+                experience_mode = None
+                if experience is not None:
+                    target_id = experience.source.get("target_knowledge_id") or ""
+                    if experience.id in remote_evidence:
+                        experience_skip_reason = "id_conflict"
+                        experience = None
+                    elif target_id and target_id not in remote_ids:
+                        experience_skip_reason = "target_chunk_missing"
+                        experience = None
+                    elif self._duplicates_remote_evidence(experience, remote_evidence):
+                        experience_skip_reason = "duplicate_remote_evidence"
+                        experience = None
+                    elif target_id:
+                        blocked = self._target_blocks_experience(
+                            remote_evidence[target_id]["content"], experience, query
+                        )
+                        if blocked:
+                            experience_skip_reason = blocked
+                            experience = None
+                        else:
+                            experience_mode = "target_linked"
+                    else:
+                        experience_mode = "independent"
+                elif hasattr(self.experiences, "explain_skipped_experience"):
+                    explained = self.experiences.explain_skipped_experience(
+                        query, candidate_ids=remote_ids
+                    )
+                    if explained is not None:
+                        experience_skip_reason, skipped_target = explained
+                        target_id = skipped_target or ""
+                if experience is not None:
                     evidence[experience.id] = {
                         "content": experience.answer,
                         "document": "已审核经验",
                     }
+                if experience is not None or experience_skip_reason is not None:
+                    self._diagnostic(
+                        {
+                            "stage": "experience_linkage",
+                            "experience_id": experience.id if experience is not None else None,
+                            "experience_mode": experience_mode,
+                            "target_knowledge_id": target_id or None,
+                            "skip_reason": experience_skip_reason,
+                        }
+                    )
         if not evidence:
             self._diagnostic({"stage": "no_candidates"})
             raise ValueError("RAG_NO_CANDIDATES")
@@ -429,6 +619,8 @@ class RagflowKnowledge:
                 "applicability": experience.applicability,
                 "customer_reply": experience.customer_reply,
             }
+            if target_id:
+                numbered_evidence[experience.id]["optimizes_chunk_id"] = target_id
         messages = [
             ("system", load_prompt("rag_selection_prompt")),
             (
@@ -584,7 +776,21 @@ class RagflowKnowledge:
         self._diagnostic({"stage": "selection_returned", "_local_capture": capture})
         self._selection_metrics(capture)
         chosen = evidence.get(selection.chunk_id)
-        self._diagnostic({"stage": "selected", "selection": selection.model_dump()})
+        selected_experience = bool(experience and selection.chunk_id == experience.id)
+        selection_source = (
+            ("evolved_target_optimization" if target_id else "evolved_new_solution")
+            if selected_experience
+            else ("ragflow_chunk" if chosen is not None else None)
+        )
+        self._diagnostic(
+            {
+                "stage": "selected",
+                "selection": selection.model_dump(),
+                "selection_source": selection_source,
+                "proposal_id": experience.id if selected_experience else None,
+                "target_knowledge_id": target_id if selected_experience and target_id else None,
+            }
+        )
         if (
             not selection.applicable
             or selection.handling == "human"
@@ -649,15 +855,30 @@ class RagflowKnowledge:
             failure_reasons.append("INCONSISTENT_DECISION")
         if selection.missing_information and selection.handling == "return_eligible":
             failure_reasons.append("INCONSISTENT_DECISION")
-        selected_experience = experience and selection.chunk_id == experience.id
-        if selected_experience and (
-            selection.handling not in {"basic_troubleshooting", "clarify"}
-            or start != 1
-            or end != len(spans)
-            or (selection.handling == "basic_troubleshooting" and selection.missing_information)
-            or self.experiences.find_experience(query) != experience
-        ):
-            failure_reasons.append("INVALID_OR_STALE_EXPERIENCE")
+        if selected_experience:
+            if hasattr(self.experiences, "verify_experience"):
+                still_valid = self.experiences.verify_experience(
+                    experience,
+                    query,
+                    candidate_ids=remote_ids,
+                    snapshot_rev=pre_rev,
+                )
+            else:
+                try:
+                    still_valid = (
+                        self.experiences.find_experience(query, candidate_ids=remote_ids)
+                        == experience
+                    )
+                except TypeError:
+                    still_valid = self.experiences.find_experience(query) == experience
+            if (
+                selection.handling not in {"basic_troubleshooting", "clarify"}
+                or start != 1
+                or end != len(spans)
+                or (selection.handling == "basic_troubleshooting" and selection.missing_information)
+                or not still_valid
+            ):
+                failure_reasons.append("INVALID_OR_STALE_EXPERIENCE")
         if failure_reasons:
             capture.update(
                 phase="evidence_rejected",
@@ -696,9 +917,10 @@ class RagflowKnowledge:
             raise ValueError("RAG_EVIDENCE_INVALID")
         reply = selection.customer_reply.strip()
         if query.task == "quality" and selection.handling == "basic_troubleshooting":
-            # 短话术已由管理员审核，避免二次改写引入额外操作或漏掉风险警告。
+            # 短话术已由管理员审核，避免二次改写引入额外操作或漏掉风险警告；
+            # 仅对内置双分支默认话术在已知单侧时只给声道平衡一步，不改写管理员定制文案。
             if selected_experience and 0 < len(experience.customer_reply.strip()) <= 90:
-                reply = experience.customer_reply.strip()
+                reply = adapt_experience_reply(experience, query)
             if not reply or any(
                 marker in reply
                 for marker in (
@@ -727,15 +949,35 @@ class RagflowKnowledge:
                     "stage": "reply_prepared",
                     "chunk_id": selection.chunk_id,
                     "document": chosen["document"],
+                    "selection_source": selection_source,
+                    "proposal_id": experience.id if selected_experience else None,
+                    "target_knowledge_id": target_id if selected_experience and target_id else None,
                 }
             )
         if selected_experience:
+            exp_source = {
+                **experience.source,
+                "handling": selection.handling,
+                "selection_source": selection_source,
+            }
+            if target_id and target_id in remote_evidence:
+                target_doc = remote_evidence[target_id]["document"]
+                exp_source["target_document"] = target_doc
+                exp_source["reference_text"] = (
+                    f"RAGFlow / {target_doc} / {target_id} -> evolved_experience / {experience.id}"
+                )
+            else:
+                exp_source.setdefault(
+                    "reference_text",
+                    f"evolved_experience / {experience.id} / "
+                    f"{experience.source.get('version', 'v1')}",
+                )
             return experience.model_copy(
                 update={
                     "customer_reply": reply
                     if selection.handling == "basic_troubleshooting"
                     else "",
-                    "source": {**experience.source, "handling": selection.handling},
+                    "source": exp_source,
                     "missing_information": selection.missing_information,
                 }
             )
@@ -749,6 +991,9 @@ class RagflowKnowledge:
             source={
                 "reference_text": f"RAGFlow / {chosen['document']} / {selection.chunk_id}",
                 "handling": selection.handling,
+                "selection_source": "ragflow_chunk",
+                "chunk_id": selection.chunk_id,
+                "document": chosen["document"],
             },
             data_origin="ragflow_retrieval",
             missing_information=selection.missing_information,

@@ -17,6 +17,21 @@ def load_cases():
     return json.loads((PROJECT_ROOT / "evals/evolution_cases.json").read_text("utf8"))
 
 
+def preview_cases() -> dict[str, list[str]]:
+    """只有固定合成问法可用于网页预览。缺少案例文件时仍允许常规审核。"""
+    try:
+        return {
+            symptom_fingerprint(case["category"], case["label"]): [
+                SupportQuery(category=case["category"], issue=text).issue
+                for text in case["holdout"]
+            ]
+            for case in load_cases()
+            if isinstance(case["holdout"], list)
+        }
+    except (OSError, ValueError, TypeError, KeyError):
+        return {}
+
+
 def seed(folder: Path, cases, target: EvolutionEngine) -> EvolutionEngine:
     # 只允许新目录，拒绝复用真实库或叠加上一次演练的数据。
     folder.mkdir(parents=True, exist_ok=False)

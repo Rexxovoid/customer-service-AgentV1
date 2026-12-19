@@ -10,6 +10,35 @@ const $ = selector => document.querySelector(selector);
 const categoryNames = {headphones: "耳机", mice: "鼠标", keyboards: "键盘"};
 const statusLabels = {draft: "待审核", published: "已发布", rejected: "已驳回", rolled_back: "已回滚"};
 const kindLabels = {new_solution: "高频盲区新增", optimize_existing: "已有方案优化"};
+const answerSourceLabels = {
+  ragflow_chunk: {cls: "", label: "云端原文"},
+  evolved_new_solution: {cls: "published", label: "已发布独立经验"},
+  evolved_target_optimization: {cls: "published", label: "原文优化经验"},
+  local_static: {cls: "", label: "本地静态知识"},
+  clarification: {cls: "draft", label: "补问澄清"},
+  handoff: {cls: "rolled_back", label: "已转人工"},
+  none: {cls: "", label: "未命中 / 其他"},
+};
+const skipReasonLabels = {
+  target_chunk_missing: "目标原文未命中本次检索",
+  duplicate_remote_evidence: "与云端原文重复（已去重）",
+  target_risk_warning_authority: "保留目标原文安全警告",
+  target_incompatible_environment: "目标原文环境不兼容",
+  safety_risk_in_query: "用户描述含安全风险词",
+  id_conflict: "与云端分块同 ID",
+  already_attempted: "该排查步骤已提供过",
+  incompatible_context: "命中排除环境",
+  missing_required_context: "缺少必要环境条件",
+  exact_static_title: "保留已有精确静态标题",
+  selector_chose_original: "规则选择器优先采用原文",
+  stale_or_rolled_back: "复核时经验已变更或回滚",
+};
+const holdoutStates = {
+  gained: {cls: "gained", label: "新增命中", change: "未命中 → 命中"},
+  lost: {cls: "lost", label: "失去命中", change: "命中 → 未命中"},
+  kept: {cls: "kept", label: "持续命中", change: "命中 → 命中"},
+  missed: {cls: "missed", label: "仍未命中", change: "未命中 → 未命中"},
+};
 
 let csrf = "";
 let overview = null;
@@ -34,12 +63,94 @@ function formatTime(seconds) {
   return date.toDateString() === new Date().toDateString() ? t : `${date.getMonth() + 1}-${date.getDate()} ${t}`;
 }
 
+function formatIsoTime(value) {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "—";
+  const pad = n => String(n).padStart(2, "0");
+  const t = `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  return date.toDateString() === new Date().toDateString() ? t : `${date.getMonth() + 1}-${date.getDate()} ${t}`;
+}
+
+function formatStageSec(value) {
+  return typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(3)}s` : "暂无";
+}
+
 function bar(ratio, warn = false) {
   const wrap = el("div", `kpi-bar${warn ? " warn" : ""}`);
   const fill = el("i");
   fill.style.width = `${Math.min(100, Math.max(0, Math.round((Number(ratio) || 0) * 100)))}%`;
   wrap.append(fill);
   return wrap;
+}
+
+function holdoutRowState(before, after) {
+  if (!before && after) return holdoutStates.gained;
+  if (before && !after) return holdoutStates.lost;
+  if (before && after) return holdoutStates.kept;
+  return holdoutStates.missed;
+}
+
+function renderHoldoutPreview(box, holdout) {
+  const rows = Array.isArray(holdout?.rows) ? holdout.rows.filter(r => r && typeof r === "object") : [];
+  if (!rows.length) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  const counts = {gained: 0, lost: 0, kept: 0, missed: 0};
+  const items = rows.map(row => {
+    const state = holdoutRowState(row.before === true, row.after === true);
+    counts[state.cls] += 1;
+    const li = el("li", `holdout-row ${state.cls}`);
+    li.dataset.state = state.cls;
+    li.append(
+      el("span", `holdout-tag ${state.cls}`, state.label),
+      el("span", "holdout-text", row.text ?? ""),
+      el("span", "holdout-change mono", state.change),
+    );
+    return li;
+  });
+
+  const beforeHits = typeof holdout.before_hits === "number" && Number.isFinite(holdout.before_hits)
+    ? holdout.before_hits
+    : counts.kept + counts.lost;
+  const afterHits = typeof holdout.after_hits === "number" && Number.isFinite(holdout.after_hits)
+    ? holdout.after_hits
+    : counts.gained + counts.kept;
+  const total = rows.length;
+  const delta = afterHits - beforeHits;
+  const deltaText = delta > 0 ? `+${delta}` : String(delta);
+  const countLabel = total >= Math.max(beforeHits, afterHits) ? `共 ${total} 条` : `展示 ${total} 条`;
+
+  const head = el("div", "holdout-head");
+  const titleGroup = el("div", "holdout-title-group");
+  titleGroup.append(
+    el("strong", "holdout-title", "留出问法逐条对比"),
+    el(
+      "span",
+      `holdout-summary mono${delta > 0 ? " up" : delta < 0 ? " down" : ""}`,
+      `本条经验命中 ${beforeHits} → ${afterHits}（${countLabel}，${deltaText}）`,
+    ),
+  );
+  const countBox = el("div", "holdout-counts");
+  ["gained", "lost", "kept", "missed"].forEach(key => {
+    const s = holdoutStates[key];
+    const n = counts[key];
+    countBox.append(el("span", `holdout-tag ${s.cls}${n === 0 ? " zero" : ""}`, `${s.label} ${n}`));
+  });
+  head.append(titleGroup, countBox);
+
+  const note = el(
+    "p",
+    "sandbox-hint holdout-note",
+    "本地模拟说明：仅在本地检索中模拟是否命中本条经验，不能代表真实解决率或线上实际采用效果。",
+  );
+  const list = el("ul", "holdout-rows");
+  list.append(...items);
+
+  box.replaceChildren(head, note, list);
+  box.hidden = false;
 }
 
 function toast(text) {
@@ -133,10 +244,12 @@ function renderOverview() {
   $("#tab-count-proposals").textContent = overview.proposals.length;
   $("#tab-count-clusters").textContent = overview.frequent_clusters.length;
   $("#tab-count-weights").textContent = overview.knowledge_stats.length;
+  $("#tab-count-decisions").textContent = (overview.recent_decisions || []).length;
   $("#tab-count-runs").textContent = overview.runs.length;
   renderProposals();
   renderClusters();
   renderWeights();
+  renderDecisions();
   renderRuns();
 }
 
@@ -211,28 +324,63 @@ function renderProposals() {
 
     const report = el("p", "sandbox-hint");
     report.setAttribute("aria-live", "polite");
+    const holdoutBox = el("section", "holdout-preview");
+    holdoutBox.hidden = true;
+    holdoutBox.setAttribute("aria-label", "留出问法对比");
+    holdoutBox.setAttribute("aria-live", "polite");
+    let previewTicket = 0;
+
+    function clearHoldoutPreview() {
+      holdoutBox.hidden = true;
+      holdoutBox.replaceChildren();
+    }
+    function invalidatePreview(message) {
+      previewTicket += 1;
+      clearHoldoutPreview();
+      report.textContent = message;
+    }
     function showComparison(c, label) {
+      const reasons = Array.isArray(c.reasons) ? c.reasons : [];
       report.textContent = label + (c.passed ? "通过" : "未通过") +
         " · 检索覆盖 " + c.before_hits + " → " + c.after_hits + "（共 " + c.positive_count + " 条）" +
         " · 新方案命中 " + c.candidate_hits + "/" + c.positive_count +
         (c.holdout_count ? " · 留出命中 " + c.holdout_hits + "/" + c.holdout_count : "") +
         " · 对照 " + c.control_count + " · 回退 " + c.regressions +
-        (c.reasons.length ? " · " + c.reasons.join("；") : "");
+        (reasons.length ? " · " + reasons.join("；") : "");
     }
     if (p.comparison?.positive_count) showComparison(p.comparison, "上次发布对比");
-    editor.addEventListener("input", () => { report.textContent = "内容已调整，请重新对比。"; });
+    editor.addEventListener("input", () => { invalidatePreview("内容已调整，请重新对比。"); });
     const submitReview = async (action, label) => {
+      const ticket = ++previewTicket;
+      if (action === "preview") {
+        clearHoldoutPreview();
+        report.textContent = "正在对比当前编辑…";
+      }
       try {
         const edits = action === "rollback" || action === "reject" ? {} : readEdits();
         const res = await request(`/api/admin/evolution/proposals/${encodeURIComponent(p.id)}/review`, {action, ...edits});
         if (action === "preview") {
-          if (JSON.stringify(edits) === JSON.stringify(readEdits())) showComparison(res.proposal.comparison, "当前编辑对比");
+          if (ticket !== previewTicket || !card.isConnected) return;
+          if (JSON.stringify(edits) !== JSON.stringify(readEdits())) {
+            invalidatePreview("内容已调整，请重新对比。");
+            return;
+          }
+          if (res.proposal?.comparison) showComparison(res.proposal.comparison, "当前编辑对比");
+          else report.textContent = "";
+          renderHoldoutPreview(holdoutBox, res.holdout_preview);
           return;
         }
         overview = res.overview;
         renderOverview();
         toast(`${p.id} 已${label}`);
-      } catch (error) { toast(error.message || "操作失败"); }
+      } catch (error) {
+        if (action === "preview") {
+          if (ticket !== previewTicket || !card.isConnected) return;
+          clearHoldoutPreview();
+          report.textContent = "对比失败，请检查内容或稍后重试。";
+        }
+        toast(error.message || "操作失败");
+      }
     };
 
     const actions = el("div", "proposal-actions");
@@ -248,7 +396,7 @@ function renderProposals() {
         fReply.ctrl.value = suggestion.customer_reply;
         fAliases.ctrl.value = [...new Set([...readEdits().aliases, ...suggestion.aliases])].join("，");
         replyHint();
-        report.textContent = "已填入合成测试建议，尚未保存。请检查适用条件、警告和别名，再做发布前对比。刷新可放弃。";
+        invalidatePreview("已填入合成测试建议，尚未保存。请检查适用条件、警告和别名，再做发布前对比。刷新可放弃。");
       });
       btns.append(use);
     }
@@ -279,7 +427,7 @@ function renderProposals() {
       btns.append(rej);
     }
     actions.append(info, btns);
-    card.append(head, title, evBox, editor, report, actions);
+    card.append(head, title, evBox, editor, report, holdoutBox, actions);
     return card;
   }));
 }
@@ -362,6 +510,58 @@ function renderWeights() {
       el("td", "mono", String(s.handoff_count)),
       wTd,
       opTd,
+    );
+    return tr;
+  }));
+}
+
+function renderDecisions() {
+  const tbody = $("#decision-tbody");
+  const list = overview?.recent_decisions || [];
+  if (!list.length) {
+    const tr = el("tr");
+    const td = el("td", "", "本进程尚无质量咨询记录。在商城发起一次质量排查提问后，点击「刷新数据」即可查看来源与跳过原因。");
+    td.colSpan = 6;
+    tr.append(td);
+    tbody.replaceChildren(tr);
+    return;
+  }
+  tbody.replaceChildren(...list.map(d => {
+    const tr = el("tr");
+    const src = answerSourceLabels[d.answer_source] || {cls: "", label: d.answer_source || "未知"};
+    const srcTd = el("td");
+    srcTd.append(el("span", `dev-tag ${src.cls}`, src.label));
+
+    const idParts = [];
+    if (d.knowledge_id) idParts.push(d.knowledge_id);
+    if (d.candidate_experience_id && d.candidate_experience_id !== d.knowledge_id) {
+      idParts.push(`候选 ${d.candidate_experience_id}`);
+    }
+    if (d.target_knowledge_id) idParts.push(`目标 ${d.target_knowledge_id}`);
+
+    const statusParts = [];
+    if (d.skip_reason) statusParts.push(`跳过：${skipReasonLabels[d.skip_reason] || d.skip_reason}`);
+    if (d.rerank_order_changed === true) statusParts.push("重排改序");
+    else if (d.rerank_order_changed === false) statusParts.push("重排未改序");
+    if (d.error_code) statusParts.push(`错误码：${d.error_code}`);
+
+    const t = d.timings || {};
+    const timingText = [
+      `绑定 ${formatStageSec(t.binding_seconds)}`,
+      `检索 ${formatStageSec(t.retrieval_seconds)}`,
+      `选规 ${formatStageSec(t.selection_seconds)}`,
+      `RAG合计 ${formatStageSec(t.rag_total_seconds)}`,
+      `质量工具 ${formatStageSec(t.tool_seconds)}`,
+      `整轮请求 ${formatStageSec(t.turn_seconds)}`,
+    ].join(" · ");
+
+    tr.append(
+      el("td", "mono", formatIsoTime(d.created_at)),
+      el("td", "mono", d.request_id || "—"),
+      srcTd,
+      el("td", "mono", idParts.length ? idParts.join(" · ") : "—"),
+      el("td", "", statusParts.length ? statusParts.join("；") : "—"),
+      el("td", "mono", timingText),
     );
     return tr;
   }));
@@ -496,21 +696,32 @@ $("#sandbox-form").addEventListener("submit", async event => {
       environment: $("#sim-env").value.trim(),
     });
     const box = $("#sandbox-result");
+    const skipHint = res.skip_reason
+      ? `未套用已发布经验：${skipReasonLabels[res.skip_reason] || res.skip_reason}${res.skipped_target_knowledge_id ? `（目标 ${res.skipped_target_knowledge_id}）` : ""}`
+      : "";
     if (!res.matched) {
-      box.replaceChildren(el("div", "empty", "本地知识和已发布经验均未命中。远程检索结果可能不同。"));
+      const nodes = [el("div", "empty", "本地知识和已发布经验均未命中。远程检索结果可能不同。")];
+      if (skipHint) nodes.push(el("p", "sandbox-hint", skipHint));
+      box.replaceChildren(...nodes);
       return;
     }
     const r = res.result;
     const card = el("div", "sim-card");
     const head = el("div", "sim-head");
+    const srcLabel = r.selection_source === "evolved_target_optimization"
+      ? `原文优化经验（目标 ${r.target_knowledge_id || "未知"}）`
+      : r.selection_source === "evolved_new_solution" || r.data_origin === "evolved_experience"
+        ? "已发布独立经验"
+        : `本地静态知识 (${r.data_origin})`;
     head.append(
       el("span", "mono", r.id),
-      el("span", `dev-tag ${r.data_origin === "evolved_experience" ? "published" : ""}`, r.data_origin === "evolved_experience" ? "已发布进化经验" : `静态知识 (${r.data_origin})`),
+      el("span", `dev-tag ${r.data_origin === "evolved_experience" ? "published" : ""}`, srcLabel),
       el("span", "dev-tag", `handling: ${r.handling}`),
       el("span", "weight-badge", `weight ${Number(r.weight).toFixed(3)}`),
     );
+    card.append(head);
+    if (skipHint) card.append(el("p", "sandbox-hint", skipHint));
     card.append(
-      head,
       el("h3", "proposal-title", r.question),
       el("div", "sim-label", "适用条件"),
       el("div", "sim-block", r.applicability),
@@ -540,7 +751,7 @@ document.querySelectorAll(".tab").forEach(tab => {
       t.classList.toggle("active", active);
       t.setAttribute("aria-selected", String(active));
     });
-    ["proposals", "clusters", "weights", "sandbox", "runs"].forEach(name => {
+    ["proposals", "clusters", "weights", "sandbox", "decisions", "runs"].forEach(name => {
       $(`#panel-${name}`).hidden = name !== target;
     });
   });

@@ -3,6 +3,7 @@
 import json
 import time
 from pathlib import Path
+from threading import Lock
 from uuid import uuid4
 
 from orderagent.evolution.comparison import compare_retrieval
@@ -23,6 +24,12 @@ class EvolutionRepository:
         self.min_users = max(1, min_users)
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._snapshot_lock = Lock()
+        self._snapshot_token: tuple[int, int] | None = None
+        self._published_all: tuple[SupportKnowledge, ...] = ()
+        self._published_by_category: dict[str, tuple[SupportKnowledge, ...]] = {}
+        self._weights_all: dict[str, float] = {}
+        self._weights_by_category: dict[str, dict[str, float]] = {}
         with self.connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS semantic_labels (
@@ -69,6 +76,10 @@ class EvolutionRepository:
                 );
                 CREATE INDEX IF NOT EXISTS evo_proposals_status
                     ON experience_proposals(status, updated_at);
+                CREATE INDEX IF NOT EXISTS evo_proposals_published_cat
+                    ON experience_proposals(status, category, sample_count DESC, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS evo_stats_cat
+                    ON knowledge_stats(category, knowledge_id);
                 CREATE TABLE IF NOT EXISTS evolution_runs (
                     id TEXT PRIMARY KEY,
                     trigger TEXT NOT NULL,
@@ -120,6 +131,111 @@ class EvolutionRepository:
     def connect(self):
         return connect_sqlite(self.path)
 
+    @staticmethod
+    def _bump_revision(db) -> int:
+        """在写事务内递增SQLite头版本号，跨实例与进程内均可即时感知变更。"""
+        current = int(db.execute("PRAGMA user_version").fetchone()[0])
+        nxt = ((current + 1) & 0x7FFFFFFF) or 1
+        db.execute(f"PRAGMA user_version = {nxt}")
+        return nxt
+
+    def invalidate_snapshot(self) -> None:
+        with self._snapshot_lock:
+            self._snapshot_token = None
+
+    _invalidate_snapshot = invalidate_snapshot
+
+    def _db_token(self, db) -> tuple[int, int]:
+        rev = int(db.execute("PRAGMA user_version").fetchone()[0])
+        try:
+            stat = self.path.stat()
+            return (rev, stat.st_ino)
+        except OSError:
+            return (rev, 0)
+
+    def read_revision(self) -> int:
+        """读取当前SQLite头版本号，仅用于热路径复核版本对照，不缓存用户问题。"""
+        with self.connect() as db:
+            return int(db.execute("PRAGMA user_version").fetchone()[0])
+
+    def _ensure_snapshot(self) -> int:
+        """仅按SQLite版本号+文件状态缓存已发布经验与权重，避免热路径重复全表反序列化。"""
+        with self.connect() as db:
+            token = self._db_token(db)
+            with self._snapshot_lock:
+                if self._snapshot_token == token:
+                    return token[0]
+            rows = db.execute(
+                "SELECT * FROM experience_proposals WHERE status='published' "
+                "ORDER BY sample_count DESC, updated_at DESC"
+            ).fetchall()
+            published_all: list[SupportKnowledge] = []
+            by_cat: dict[str, list[SupportKnowledge]] = {}
+            for row in rows:
+                try:
+                    knowledge = self._to_support_knowledge(self._decode_proposal(row))
+                except Exception:
+                    continue
+                published_all.append(knowledge)
+                by_cat.setdefault(knowledge.category, []).append(knowledge)
+            weight_rows = db.execute(
+                "SELECT category, knowledge_id, CASE WHEN manual_override=1 "
+                "OR independent_users>=? THEN weight ELSE 1.0 END "
+                "FROM knowledge_stats",
+                (self.min_users,),
+            ).fetchall()
+            weights_all: dict[str, float] = {}
+            weights_by_cat: dict[str, dict[str, float]] = {}
+            for cat, kid, weight in weight_rows:
+                val = float(weight)
+                weights_all[kid] = val
+                if cat:
+                    weights_by_cat.setdefault(cat, {})[kid] = val
+            with self._snapshot_lock:
+                self._snapshot_token = token
+                self._published_all = tuple(published_all)
+                self._published_by_category = {k: tuple(v) for k, v in by_cat.items()}
+                self._weights_all = weights_all
+                self._weights_by_category = weights_by_cat
+            return token[0]
+
+    def online_snapshot(
+        self, category: str | None = None
+    ) -> tuple[tuple[SupportKnowledge, ...], dict[str, float], int]:
+        """返回指定品类已发布经验与权重快照，减少在线热路径重复全表扫描。"""
+        rev = self._ensure_snapshot()
+        with self._snapshot_lock:
+            if category is None:
+                return self._published_all, dict(self._weights_all), rev
+            return (
+                self._published_by_category.get(category, ()),
+                dict(self._weights_all),
+                rev,
+            )
+
+    def verify_published_experience(
+        self, proposal_id: str, *, snapshot_rev: int | None = None
+    ) -> tuple[SupportKnowledge | None, bool]:
+        """按主键实时复核单条已发布经验，确保并发回滚或改稿立刻生效。"""
+        with self.connect() as db:
+            rev = int(db.execute("PRAGMA user_version").fetchone()[0])
+            row = db.execute(
+                "SELECT * FROM experience_proposals WHERE id=? AND status='published'",
+                (proposal_id,),
+            ).fetchone()
+        if row is None:
+            self._invalidate_snapshot()
+            return None, False
+        try:
+            live = self._to_support_knowledge(self._decode_proposal(row))
+        except Exception:
+            self._invalidate_snapshot()
+            return None, False
+        unchanged = snapshot_rev is not None and rev == snapshot_rev
+        if not unchanged:
+            self._invalidate_snapshot()
+        return live, unchanged
+
     def _decode_proposal(self, row) -> dict:
         item = dict(row)
         for field in (
@@ -148,6 +264,7 @@ class EvolutionRepository:
 
     def reconcile(self, knowledge_ids, fingerprints, labels):
         """只保留本轮有效证据，保留人工锁定和审核正文。"""
+        serving_changed = False
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("DELETE FROM semantic_labels")
@@ -167,28 +284,35 @@ class EvolutionRepository:
                     )
                 else:
                     db.execute("DELETE FROM knowledge_stats WHERE knowledge_id=?", (row[0],))
-            stale = [
-                (r[0],)
+                    serving_changed = True
+            stale_rows = [
+                (r[0], r[1])
                 for r in db.execute(
-                    "SELECT fingerprint FROM experience_proposals WHERE sample_count>0"
+                    "SELECT fingerprint, status FROM experience_proposals WHERE sample_count>0"
                 )
                 if r[0] not in fingerprints and not r[0].startswith("synthetic:")
             ]
+            if any(status == "published" for _, status in stale_rows):
+                serving_changed = True
+            stale = [(fp,) for fp, _ in stale_rows]
             db.executemany(
                 "UPDATE experience_proposals SET evidence_summary='[]', metrics='{}',"
                 "sample_count=0 "
                 "WHERE fingerprint=?",
                 stale,
             )
+            if serving_changed:
+                self._bump_revision(db)
+        if serving_changed:
+            self._invalidate_snapshot()
 
     def candidate_weights(self, category, ids):
         if not ids:
             return {}
-        params = ",".join("?" for _ in ids)
-        with self.connect() as db:
-            return self._weights(
-                db, f"AND category=? AND knowledge_id IN ({params})", (category, *ids)
-            )
+        self._ensure_snapshot()
+        with self._snapshot_lock:
+            cat_weights = self._weights_by_category.get(category, {})
+            return {kid: cat_weights[kid] for kid in ids if kid in cat_weights}
 
     def _weights(self, db, clause="", args=()):
         return dict(
@@ -201,8 +325,9 @@ class EvolutionRepository:
 
     def weight_map(self) -> dict[str, float]:
         """读取可信样本权重和人工锁定值。查询异常由检索器降级。"""
-        with self.connect() as db:
-            return self._weights(db)
+        self._ensure_snapshot()
+        with self._snapshot_lock:
+            return dict(self._weights_all)
 
     def upsert_stat(
         self,
@@ -220,14 +345,37 @@ class EvolutionRepository:
     ) -> bool:
         """更新已有知识条目的效果统计；若管理员锁定了权重，则只更新计数不覆盖权重。"""
         now = time.time()
+        serving_changed = False
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
-                "SELECT weight, manual_override FROM knowledge_stats WHERE knowledge_id=?",
+                "SELECT category, weight, manual_override, independent_users "
+                "FROM knowledge_stats WHERE knowledge_id=?",
                 (knowledge_id,),
             ).fetchone()
             final_weight = (
                 float(existing["weight"]) if existing and existing["manual_override"] else weight
+            )
+            new_users = outcome_count or 0
+            old_effective = (
+                (
+                    float(existing["weight"])
+                    if existing["manual_override"]
+                    or existing["independent_users"] >= self.min_users
+                    else 1.0
+                )
+                if existing is not None
+                else 1.0
+            )
+            new_effective = (
+                float(final_weight)
+                if (existing and existing["manual_override"]) or new_users >= self.min_users
+                else 1.0
+            )
+            serving_changed = abs(old_effective - new_effective) > 1e-6 or (
+                existing is not None
+                and abs(new_effective - 1.0) > 1e-6
+                and existing["category"] != category
             )
             db.execute(
                 """
@@ -261,11 +409,16 @@ class EvolutionRepository:
                     handoff_count,
                     final_weight,
                     now,
-                    outcome_count or 0,
+                    new_users,
                     final_weight,
                 ),
             )
-            return existing is None or abs(float(existing["weight"]) - final_weight) > 1e-6
+            if serving_changed:
+                self._bump_revision(db)
+            changed = existing is None or abs(float(existing["weight"]) - final_weight) > 1e-6
+        if serving_changed:
+            self._invalidate_snapshot()
+        return changed
 
     def reset_weight(self, knowledge_id: str, *, weight: float = 1.0, lock: bool = False) -> dict:
         """管理员重置或手工设定某知识条目的排序权重（范围0.5—1.5）。"""
@@ -273,6 +426,7 @@ class EvolutionRepository:
             raise ValueError("权重须在0.5至1.5之间")
         now = time.time()
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             cursor = db.execute(
                 "UPDATE knowledge_stats SET weight=?, manual_override=?, updated_at=? "
                 "WHERE knowledge_id=?",
@@ -280,10 +434,13 @@ class EvolutionRepository:
             )
             if cursor.rowcount != 1:
                 raise LookupError("知识统计记录不存在")
+            self._bump_revision(db)
             row = db.execute(
                 "SELECT * FROM knowledge_stats WHERE knowledge_id=?", (knowledge_id,)
             ).fetchone()
-            return dict(row)
+            result = dict(row)
+        self._invalidate_snapshot()
+        return result
 
     def protected_fingerprints(self) -> set[str]:
         """草案已由人工接管或已完成审核时，无需再调用模型生成正文。"""
@@ -347,6 +504,7 @@ class EvolutionRepository:
     ) -> tuple[str, dict]:
         """按指纹幂等写入或刷新草案；已发布条目只刷新统计指标，不覆盖人工审定正文。"""
         now = time.time()
+        serving_changed = False
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
@@ -386,73 +544,86 @@ class EvolutionRepository:
                         now,
                     ),
                 )
-                return "created", self._read_proposal(db, proposal_id)
-
-            if existing["status"] == "published" or (
-                existing["status"] == "draft" and (existing["manual_edit"] or preserve_draft)
-            ):
-                # 保留管理员正文和历史排除条件，静态知识不可用时也不能意外放宽适用范围。
-                exclusions = list(
-                    dict.fromkeys(
-                        [
-                            *json.loads(existing["incompatible_context"]),
-                            *(incompatible_context or []),
-                        ]
-                    )
-                )
-                db.execute(
-                    "UPDATE experience_proposals SET sample_count=?, metrics=?, "
-                    "evidence_summary=?, incompatible_context=?, updated_at=? WHERE id=?",
-                    (
-                        sample_count,
-                        json.dumps(metrics, ensure_ascii=False),
-                        json.dumps(evidence_summary, ensure_ascii=False),
-                        json.dumps(exclusions, ensure_ascii=False),
-                        now,
-                        existing["id"],
-                    ),
-                )
-            elif existing["status"] == "draft":
-                db.execute(
-                    """
-                    UPDATE experience_proposals SET
-                        question=?, answer=?, customer_reply=?, applicability=?,
-                        aliases=?, required_context=?, incompatible_context=?,
-                        missing_information=?,
-                        evidence_summary=?, sample_count=?, metrics=?, updated_at=?
-                    WHERE id=?
-                    """,
-                    (
-                        question,
-                        answer,
-                        customer_reply,
-                        applicability,
-                        json.dumps(aliases, ensure_ascii=False),
-                        json.dumps(required_context, ensure_ascii=False),
-                        json.dumps(incompatible_context or [], ensure_ascii=False),
-                        json.dumps(missing_information, ensure_ascii=False),
-                        json.dumps(evidence_summary, ensure_ascii=False),
-                        sample_count,
-                        json.dumps(metrics, ensure_ascii=False),
-                        now,
-                        existing["id"],
-                    ),
-                )
+                created_row = self._read_proposal(db, proposal_id)
+                status_kind = "created"
             else:
-                # rejected/rolled_back条目只更新统计，不自动复活为draft或published。
-                db.execute(
-                    "UPDATE experience_proposals SET sample_count=?, metrics=?, "
-                    "evidence_summary=?, updated_at=? "
-                    "WHERE id=?",
-                    (
-                        sample_count,
-                        json.dumps(metrics, ensure_ascii=False),
-                        json.dumps(evidence_summary, ensure_ascii=False),
-                        now,
-                        existing["id"],
-                    ),
-                )
-            return "updated", self._read_proposal(db, existing["id"])
+                if existing["status"] == "published" or (
+                    existing["status"] == "draft" and (existing["manual_edit"] or preserve_draft)
+                ):
+                    # 保留管理员正文和历史排除条件，静态知识不可用时也不能意外放宽适用范围。
+                    old_exclusions = json.loads(existing["incompatible_context"])
+                    exclusions = list(
+                        dict.fromkeys(
+                            [
+                                *old_exclusions,
+                                *(incompatible_context or []),
+                            ]
+                        )
+                    )
+                    db.execute(
+                        "UPDATE experience_proposals SET sample_count=?, metrics=?, "
+                        "evidence_summary=?, incompatible_context=?, updated_at=? WHERE id=?",
+                        (
+                            sample_count,
+                            json.dumps(metrics, ensure_ascii=False),
+                            json.dumps(evidence_summary, ensure_ascii=False),
+                            json.dumps(exclusions, ensure_ascii=False),
+                            now,
+                            existing["id"],
+                        ),
+                    )
+                    if existing["status"] == "published" and (
+                        exclusions != old_exclusions
+                        or int(existing["sample_count"]) != int(sample_count)
+                    ):
+                        serving_changed = True
+                elif existing["status"] == "draft":
+                    db.execute(
+                        """
+                        UPDATE experience_proposals SET
+                            question=?, answer=?, customer_reply=?, applicability=?,
+                            aliases=?, required_context=?, incompatible_context=?,
+                            missing_information=?,
+                            evidence_summary=?, sample_count=?, metrics=?, updated_at=?
+                        WHERE id=?
+                        """,
+                        (
+                            question,
+                            answer,
+                            customer_reply,
+                            applicability,
+                            json.dumps(aliases, ensure_ascii=False),
+                            json.dumps(required_context, ensure_ascii=False),
+                            json.dumps(incompatible_context or [], ensure_ascii=False),
+                            json.dumps(missing_information, ensure_ascii=False),
+                            json.dumps(evidence_summary, ensure_ascii=False),
+                            sample_count,
+                            json.dumps(metrics, ensure_ascii=False),
+                            now,
+                            existing["id"],
+                        ),
+                    )
+                else:
+                    # rejected/rolled_back条目只更新统计，不自动复活为draft或published。
+                    db.execute(
+                        "UPDATE experience_proposals SET sample_count=?, metrics=?, "
+                        "evidence_summary=?, updated_at=? "
+                        "WHERE id=?",
+                        (
+                            sample_count,
+                            json.dumps(metrics, ensure_ascii=False),
+                            json.dumps(evidence_summary, ensure_ascii=False),
+                            now,
+                            existing["id"],
+                        ),
+                    )
+                if serving_changed:
+                    self._bump_revision(db)
+                created_row = self._read_proposal(db, existing["id"])
+                status_kind = "updated"
+        if serving_changed:
+            self._invalidate_snapshot()
+        return status_kind, created_row
 
     def review_proposal(
         self,
@@ -461,6 +632,7 @@ class EvolutionRepository:
         *,
         edits: dict | None = None,
         review_note: str = "",
+        preview_cases: dict[str, list[str]] | None = None,
     ) -> dict:
         """管理员审核/编辑/发布/回滚经验草案；发布前强校验SupportKnowledge结构。"""
         if action not in REVIEW_ACTIONS:
@@ -513,6 +685,7 @@ class EvolutionRepository:
                     item,
                     self.min_users,
                     rank,
+                    preview_cases=preview_cases if action == "preview" else None,
                 )
                 if action == "preview":
                     return {**item, "comparison": comparison}
@@ -564,7 +737,13 @@ class EvolutionRepository:
                     proposal_id,
                 ),
             )
-            return self._read_proposal(db, proposal_id)
+            serving_changed = item["status"] == "published" or next_status == "published"
+            if serving_changed:
+                self._bump_revision(db)
+            updated = self._read_proposal(db, proposal_id)
+        if serving_changed:
+            self._invalidate_snapshot()
+        return updated
 
     @staticmethod
     def _to_support_knowledge(item: dict) -> SupportKnowledge:
@@ -596,14 +775,9 @@ class EvolutionRepository:
 
     def published_knowledge(self) -> list[SupportKnowledge]:
         """仅返回status='published'的经验记录，供在线排查动态融合。"""
-        items = self.list_proposals(status="published")
-        result = []
-        for item in items:
-            try:
-                result.append(self._to_support_knowledge(item))
-            except Exception:
-                continue
-        return result
+        self._ensure_snapshot()
+        with self._snapshot_lock:
+            return list(self._published_all)
 
     def record_run(
         self,

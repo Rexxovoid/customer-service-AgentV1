@@ -7,6 +7,7 @@ import logging
 import re
 import secrets
 import time
+from collections import deque
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -31,7 +32,7 @@ from orderagent.agents.agent_factory import create_order_agent
 from orderagent.diagnostics import redact_json_text
 from orderagent.evaluation.runner import Collector, flatten_runs
 from orderagent.evolution.engine import EvolutionEngine
-from orderagent.evolution.rehearsal import rehearse
+from orderagent.evolution.rehearsal import preview_cases, rehearse
 from orderagent.evolution.repository import EvolutionRepository
 from orderagent.integrations.handoff import HandoffResponse, MockHumanChatGateway
 from orderagent.models import create_deepseek_model
@@ -109,6 +110,12 @@ RAG_DIAGNOSTIC_FIELDS = (
     "handling",
     "applicable",
     "excerpt_valid",
+    "selection_source",
+    "proposal_id",
+    "target_knowledge_id",
+    "experience_id",
+    "experience_mode",
+    "skip_reason",
 )
 MEMORY_DIAGNOSTIC_FIELDS = (
     "operation",
@@ -178,10 +185,17 @@ def summarize_steps(traced_runs) -> list[dict]:
                 action=data.get("action"),
             )
             if data.get("id") and data.get("data_origin"):
-                item["knowledge"] = {
+                knowledge_info = {
                     "id": data["id"],
                     "data_origin": data["data_origin"],
                 }
+                src = data.get("source") if isinstance(data.get("source"), dict) else {}
+                if data["data_origin"] == "evolved_experience":
+                    if src.get("selection_source"):
+                        knowledge_info["selection_source"] = src["selection_source"]
+                    if src.get("target_knowledge_id"):
+                        knowledge_info["target_knowledge_id"] = src["target_knowledge_id"]
+                item["knowledge"] = knowledge_info
         steps.append(item)
     return steps
 
@@ -208,6 +222,134 @@ def summarize_rag(events) -> list[dict]:
             ]
         rag.append(summary)
     return rag
+
+
+def summarize_quality_decision(
+    request_id: str,
+    created_at: str,
+    steps: list[dict],
+    rag_diagnostics: list[dict],
+    tool_diagnostics: list[dict],
+    state: dict | None,
+    turn_seconds: float | None,
+) -> dict | None:
+    """从已脱敏的同请求诊断提炼单条只读质量决策摘要；不含对话正文、证据或身份。"""
+    quality_step = next(
+        (
+            s
+            for s in reversed(steps)
+            if s.get("type") == "tool" and s.get("name") == "query_quality_support"
+        ),
+        None,
+    )
+    if quality_step is None and not rag_diagnostics:
+        return None
+    linkage = next(
+        (d for d in reversed(rag_diagnostics) if d.get("stage") == "experience_linkage"), {}
+    )
+    selected = next((d for d in reversed(rag_diagnostics) if d.get("stage") == "selected"), {})
+    rejected = next(
+        (d for d in reversed(rag_diagnostics) if d.get("stage") == "selection_rejected"), {}
+    )
+    rerank = next(
+        (d for d in reversed(rag_diagnostics) if d.get("stage") == "experience_rerank"), {}
+    )
+    knowledge = (quality_step or {}).get("knowledge") or {}
+    action = (quality_step or {}).get("action")
+    data_origin = knowledge.get("data_origin")
+    knowledge_id = knowledge.get("id") or (selected.get("selection") or {}).get("chunk_id") or None
+    selection_source = knowledge.get("selection_source") or selected.get("selection_source")
+    target_id = (
+        knowledge.get("target_knowledge_id")
+        or selected.get("target_knowledge_id")
+        or linkage.get("target_knowledge_id")
+        or None
+    )
+    proposal_id = selected.get("proposal_id") or (
+        knowledge_id if data_origin == "evolved_experience" else None
+    )
+    if action == "handoff":
+        answer_source = "handoff"
+    elif action == "clarification":
+        answer_source = "clarification"
+    elif selection_source in {
+        "ragflow_chunk",
+        "evolved_new_solution",
+        "evolved_target_optimization",
+    }:
+        answer_source = selection_source
+    elif data_origin == "evolved_experience":
+        answer_source = "evolved_target_optimization" if target_id else "evolved_new_solution"
+    elif data_origin == "ragflow_retrieval":
+        answer_source = "ragflow_chunk"
+    elif data_origin:
+        answer_source = "local_static"
+    else:
+        answer_source = "none"
+
+    skip_reason = linkage.get("skip_reason")
+    if skip_reason is None and "INVALID_OR_STALE_EXPERIENCE" in (
+        rejected.get("failure_reasons") or []
+    ):
+        skip_reason = "stale_or_rolled_back"
+    elif (
+        skip_reason is None
+        and linkage.get("experience_id")
+        and answer_source == "ragflow_chunk"
+    ):
+        skip_reason = "selector_chose_original"
+
+    def stage_seconds(stage: str) -> float | None:
+        item = next((d for d in reversed(rag_diagnostics) if d.get("stage") == stage), None)
+        val = item.get("seconds") if item else None
+        return round(float(val), 4) if isinstance(val, (int, float)) else None
+
+    tool_exec = next(
+        (
+            d
+            for d in reversed(tool_diagnostics)
+            if d.get("stage") == "tool_execution" and d.get("tool") == "query_quality_support"
+        ),
+        None,
+    )
+    tool_sec = tool_exec.get("seconds") if tool_exec else (quality_step or {}).get("seconds")
+    rag_error = next(
+        (d.get("error_code") for d in reversed(rag_diagnostics) if d.get("error_code")),
+        None,
+    )
+    error_code = (
+        (state or {}).get("support_error_code")
+        or (quality_step or {}).get("code")
+        or rag_error
+        or None
+    )
+    return {
+        "request_id": request_id,
+        "created_at": created_at,
+        "answer_source": answer_source,
+        "knowledge_id": knowledge_id,
+        "data_origin": data_origin,
+        "proposal_id": proposal_id,
+        "candidate_experience_id": linkage.get("experience_id"),
+        "target_knowledge_id": target_id,
+        "experience_mode": linkage.get("experience_mode"),
+        "skip_reason": skip_reason,
+        "rerank_order_changed": rerank.get("order_changed") if rerank else None,
+        "action": action,
+        "error_code": error_code,
+        "timings": {
+            "binding_seconds": stage_seconds("binding_metrics"),
+            "retrieval_seconds": stage_seconds("retrieval_metrics"),
+            "selection_seconds": stage_seconds("selection_metrics"),
+            "rag_total_seconds": stage_seconds("rag_finished"),
+            "tool_seconds": round(float(tool_sec), 4)
+            if isinstance(tool_sec, (int, float))
+            else None,
+            "turn_seconds": round(float(turn_seconds), 4)
+            if isinstance(turn_seconds, (int, float))
+            else None,
+        },
+    }
 
 
 def is_cross_site(request: Request) -> bool:
@@ -426,15 +568,22 @@ def create_web_app(
         issues, evolution_repo, support_knowledge_path=settings.support_path
     )
     evolution_lock = Lock()
+    decisions_lock = Lock()
+    recent_decisions: deque[dict] = deque(maxlen=20)
     agent_threads = {}
     catalog = load_catalog(settings.products_path)
-    agent = (
-        graph
-        if graph is not None
-        else create_order_agent(
-            settings, issue_repository=issues, evolution_repository=evolution_repo
+    if graph is not None:
+        agent = graph
+    else:
+        if settings.ragflow_api_url and not settings.ragflow_api_key.get_secret_value().strip():
+            raise ValueError("缺少RAGFLOW_API_KEY")
+        agent = (
+            create_order_agent(
+                settings, issue_repository=issues, evolution_repository=evolution_repo
+            )
+            if settings.api_key.get_secret_value().strip()
+            else None
         )
-    )
     observability = get_observability(settings)
     shop = LoginArea("user", COOKIE_NAME, "/")
     admin = LoginArea("admin", ADMIN_COOKIE_NAME, "/api/admin")
@@ -689,7 +838,7 @@ def create_web_app(
                 status_code=500,
             )
         finally:
-            if request.url.path.startswith("/api/"):
+            if request.url.path.startswith("/api/") and request.url.path != "/api/health":
                 write_record(
                     "requests",
                     {
@@ -756,6 +905,26 @@ def create_web_app(
     def admin_page():
         """独立的Agent经验演化调试台页面，与购物商城前端完全分离。"""
         return FileResponse(STATIC_DIR / "admin.html")
+
+    @app.get("/api/health")
+    def health_check():
+        """无真实模型密钥也可验证的健康检查；核对本地SQLite连接，不暴露密钥或路径。"""
+        storage_ok = True
+        try:
+            for store in (accounts, chats, evolution_repo):
+                with store.connect() as db:
+                    db.execute("SELECT 1").fetchone()
+        except Exception:
+            storage_ok = False
+        payload = {
+            "status": "ok" if storage_ok else "degraded",
+            "storage": "ok" if storage_ok else "error",
+            "catalog_loaded": catalog is not None,
+            "model_configured": agent is not None,
+            "rag_mode": "remote" if settings.ragflow_api_url else "local",
+            "single_instance": True,
+        }
+        return JSONResponse(payload, status_code=200 if storage_ok else 503)
 
     @app.get("/api/catalog")
     def catalog_list(request: Request):
@@ -896,12 +1065,19 @@ def create_web_app(
         collector = Collector()
         result = None
         reserved = False
+        chat_started = time.perf_counter()
         try:
             if session.conversation_id is None:
                 new_conversation(session)
             conversation = session.conversation_id
             if body.conversation_id is not None and body.conversation_id != conversation:
                 raise ChatConflict("当前会话已切换，请刷新后确认目标会话")
+            if agent is None and chats.get(session.user_id, conversation)["channel"] != "human":
+                raise HTTPException(
+                    503,
+                    "模型密钥尚未配置，当前仅支持页面、目录、健康检查与离线演化调试；"
+                    "如需客服对话，请配置 DEEP_API_KEY 后重启服务。",
+                )
             row, replay = chats.reserve(
                 session.user_id,
                 conversation,
@@ -1033,7 +1209,7 @@ def create_web_app(
                 "request_id": request.state.request_id,
                 "conversation_id": conversation,
             }
-        except (ChatConflict, LookupError):
+        except (ChatConflict, LookupError, HTTPException):
             raise
         except Exception as exc:
             if reserved:
@@ -1048,14 +1224,52 @@ def create_web_app(
             ) from None
         finally:
             try:
+                created_at = datetime.now(timezone.utc).isoformat()
+                steps_summary = summarize_steps(collector.traced_runs)
+                rag_summary = summarize_rag(collector.events)
+                tool_exec_summary = event_fields(
+                    collector.events, "tool_execution_diagnostic", TOOL_EXECUTION_FIELDS
+                )
+                state_summary = (
+                    {
+                        k: result.get(k)
+                        for k in (
+                            "active_support_topic",
+                            "support_phase",
+                            "support_error_code",
+                            "return_stage",
+                            "return_error_code",
+                            "support_question_count",
+                            "return_request_count",
+                            "return_fact_diagnostics",
+                            "return_application_revision",
+                            "return_reason_update_pending",
+                            "return_information_pending",
+                        )
+                    }
+                    if result is not None
+                    else None
+                )
+                decision = summarize_quality_decision(
+                    request.state.request_id,
+                    created_at,
+                    steps_summary,
+                    rag_summary,
+                    tool_exec_summary,
+                    state_summary,
+                    time.perf_counter() - chat_started,
+                )
+                if decision is not None:
+                    with decisions_lock:
+                        recent_decisions.appendleft(decision)
                 write_record(
                     "agent",
                     {
                         "request_id": request.state.request_id,
-                        "created_at": datetime.now(timezone.utc).isoformat(),
+                        "created_at": created_at,
                         "session_id": session.log_id,
-                        "steps": summarize_steps(collector.traced_runs),
-                        "rag_diagnostics": summarize_rag(collector.events),
+                        "steps": steps_summary,
+                        "rag_diagnostics": rag_summary,
                         "memory_diagnostics": event_fields(
                             collector.events, "memory_diagnostic", MEMORY_DIAGNOSTIC_FIELDS
                         ),
@@ -1065,27 +1279,8 @@ def create_web_app(
                         "order_source_diagnostics": event_fields(
                             collector.events, "order_source_diagnostic", ORDER_SOURCE_FIELDS
                         ),
-                        "tool_execution_diagnostics": event_fields(
-                            collector.events, "tool_execution_diagnostic", TOOL_EXECUTION_FIELDS
-                        ),
-                        "state": {
-                            k: result.get(k)
-                            for k in (
-                                "active_support_topic",
-                                "support_phase",
-                                "support_error_code",
-                                "return_stage",
-                                "return_error_code",
-                                "support_question_count",
-                                "return_request_count",
-                                "return_fact_diagnostics",
-                                "return_application_revision",
-                                "return_reason_update_pending",
-                                "return_information_pending",
-                            )
-                        }
-                        if result is not None
-                        else None,
+                        "tool_execution_diagnostics": tool_exec_summary,
+                        "state": state_summary,
                         "error": getattr(request.state, "error", None),
                     },
                 )
@@ -1182,6 +1377,8 @@ def create_web_app(
             auto_interval=settings.evolution_interval_seconds,
             remote_rerank=bool(settings.ragflow_api_url and settings.ragflow_experience_rerank),
         )
+        with decisions_lock:
+            snapshot["recent_decisions"] = list(recent_decisions)
         return snapshot
 
     # ---------- 管理员：Agent 经验演化可视化后台 API ----------
@@ -1251,13 +1448,20 @@ def create_web_app(
         acquire_or_conflict(evolution_lock, "正在分析经验，请稍后再试。")
         try:
             proposal = evolution_repo.review_proposal(
-                proposal_id, body.action, edits=edits or None, review_note=body.review_note
+                proposal_id,
+                body.action,
+                edits=edits or None,
+                review_note=body.review_note,
+                preview_cases=preview_cases() if body.action == "preview" else None,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         finally:
             evolution_lock.release()
-        return {"proposal": proposal, "overview": admin_overview()}
+        result = {"proposal": proposal, "overview": admin_overview()}
+        if body.action == "preview" and "holdout_preview" in proposal["comparison"]:
+            result["holdout_preview"] = proposal["comparison"].pop("holdout_preview")
+        return result
 
     @app.post("/api/admin/evolution/weights/{knowledge_id}/reset")
     def admin_evolution_weight_reset(
@@ -1291,10 +1495,30 @@ def create_web_app(
         )
         matched = repo.find(query)
         weights = evolution_repo.weight_map()
+        explained = (
+            repo.explain_skipped_experience(query)
+            if matched is None or matched.data_origin != "evolved_experience"
+            else None
+        )
+        skip_reason = explained[0] if explained else None
+        skipped_target = explained[1] if explained else None
         if matched is None:
-            return {"matched": False, "result": None}
+            return {
+                "matched": False,
+                "result": None,
+                "skip_reason": skip_reason,
+                "skipped_target_knowledge_id": skipped_target,
+            }
+        target_id = matched.source.get("target_knowledge_id") or None
+        selection_source = (
+            ("evolved_target_optimization" if target_id else "evolved_new_solution")
+            if matched.data_origin == "evolved_experience"
+            else "local_static"
+        )
         return {
             "matched": True,
+            "skip_reason": skip_reason,
+            "skipped_target_knowledge_id": skipped_target,
             "result": {
                 "id": matched.id,
                 "category": matched.category,
@@ -1303,6 +1527,8 @@ def create_web_app(
                 "customer_reply": matched.customer_reply,
                 "applicability": matched.applicability,
                 "data_origin": matched.data_origin,
+                "selection_source": selection_source,
+                "target_knowledge_id": target_id,
                 "handling": matched.source.get("handling", "basic_troubleshooting"),
                 "weight": weights.get(matched.id, 1.0),
                 "missing_information": matched.missing_information,
@@ -1311,6 +1537,11 @@ def create_web_app(
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     return app
+
+
+def create_app() -> FastAPI:
+    """供容器内 uvicorn --factory 启动的单一进程入口，不改变 orderagent-web 本机入口。"""
+    return create_web_app(Settings.load())
 
 
 def main() -> int:
