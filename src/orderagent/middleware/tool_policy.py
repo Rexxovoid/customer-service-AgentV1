@@ -8,13 +8,19 @@ from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict
 
 from orderagent.diagnostics import emit_diagnostic
+from orderagent.repositories.issue_repository import issue_facts
 from orderagent.schemas.order_schema import OrderQuery, ToolContext, ToolResult
 from orderagent.schemas.product_schema import ProductQuery
 from orderagent.schemas.return_schema import ReturnAgentState, ReturnQuery
 from orderagent.schemas.support_schema import HandoffQuery, SupportQuery
 from orderagent.support_symptoms import (
+    extract_explicit_environment,
+    match_clarification_answer,
+    match_environment_supplement,
     match_explicit_handoff_request,
+    match_followup_safety_risk,
     match_single_category_quality,
+    match_troubleshooting_feedback,
 )
 from orderagent.tools.issue_event_policy import (
     RESOLUTION_PHRASES,
@@ -29,7 +35,7 @@ from orderagent.tools.session_policy import (
     advance_question,
     reset_consultation,
 )
-from orderagent.tools.support_tools import support_reply, transfer_support
+from orderagent.tools.support_tools import displayed_advice_text, support_reply, transfer_support
 from orderagent.tools.tool_execution_policy import (
     evaluate_batch,
     refresh_dependencies,
@@ -285,7 +291,7 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
     def _deterministic_quality_response(
         self, state, context, thread_id, execution=None, allowed_tools=None
     ):
-        """对明确首轮主动转人工或单品类质量问句用官方 ModelResponse 直达既有工具。"""
+        """对首轮人工/质量问句及多轮缺项补答或步骤反馈发官方 ModelResponse 直达原工具。"""
         if not self.deterministic_quality_routing:
             return None
         user_id = getattr(context, "user_id", None)
@@ -297,7 +303,11 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
         last = messages[-1]
         if execution is None:
             execution = refresh_dependencies(state, context, thread_id)
-        if execution["next_tools"]:
+        next_tools = execution.get("next_tools") or []
+        memory_only_next = (
+            next_tools == ["record_issue_memory"] and not execution.get("requirements")
+        )
+        if next_tools and not (isinstance(last, HumanMessage) and memory_only_next):
             return None
         tool_set = self.argument_schemas if allowed_tools is None else allowed_tools
 
@@ -310,80 +320,336 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
             except Exception:
                 return None
 
-        # 阶段 1：首条用户消息为极明确主动找人工或单品类质量问句。
-        if isinstance(last, HumanMessage):
+        def _linked_single_snapshot(incoming_text: str) -> tuple[str, dict] | None:
+            """核验本人会话唯一关联问题且无既有或新增事实冲突，跨用户或异常返回 None。"""
+            conversation_id = getattr(context, "conversation_id", None)
             if (
-                not last.id
-                or state.get("active_support_topic")
-                or state.get("return_stage")
-                or state.get("return_has_request")
-                or state.get("support_question_count", 0)
-                or state.get("support_advice")
-                or state.get("support_handoff")
-                or getattr(context, "issue_id", None)
-                or any(isinstance(m, HumanMessage) for m in messages[:-1])
+                not conversation_id
+                or self.issue_repository is None
+                or not isinstance(context, ToolContext)
             ):
                 return None
-            text = last.text.strip()
+            try:
+                linked_id = self.issue_repository.linked(user_id, conversation_id)
+                if not linked_id:
+                    return None
+                with self.issue_repository.connect() as db:
+                    if self.issue_repository.has_multiple_issues(db, user_id, conversation_id):
+                        return None
+                snapshot = self.issue_repository.get(user_id, linked_id)
+            except Exception:
+                return None
+            if snapshot.get("conflicts"):
+                return None
+            prospective = [
+                *snapshot.get("events", ()),
+                {
+                    "kind": "supplement",
+                    "payload": {"text": incoming_text, "quote": incoming_text},
+                },
+            ]
+            if issue_facts(prospective)["conflicts"]:
+                return None
+            return linked_id, snapshot
+
+        def _active_quality_context() -> tuple[str, str] | None:
             if (
-                "handoff_to_human" in tool_set
-                and isinstance(context, ToolContext)
-                and thread_id
-                and match_explicit_handoff_request(text)
+                state.get("active_support_topic") != "quality"
+                or state.get("return_stage")
+                or state.get("return_has_request")
+                or state.get("support_handoff")
+                or state.get("support_question_count", 0) >= AUTO_HANDOFF_FROM
             ):
+                return None
+            problem_key = state.get("support_problem_key", "")
+            if state.get("support_handoff_history", {}).get(f"quality:{problem_key}"):
+                return None
+            category = (state.get("support_question_scope") or "").split(":", 1)[0]
+            issue_text = (state.get("support_issue") or "").strip()
+            if category not in {"headphones", "mice", "keyboards"} or not issue_text:
+                return None
+            return category, issue_text
+
+        # 阶段 1：处理首轮直达人工/质量问句，或复用当前质量上下文的多轮补答/步骤反馈。
+        if isinstance(last, HumanMessage):
+            if not last.id:
+                return None
+            text = last.text.strip()
+            has_prior_human = any(isinstance(m, HumanMessage) for m in messages[:-1])
+            if not has_prior_human:
+                if (
+                    next_tools
+                    or state.get("active_support_topic")
+                    or state.get("return_stage")
+                    or state.get("return_has_request")
+                    or state.get("support_question_count", 0)
+                    or state.get("support_advice")
+                    or state.get("support_handoff")
+                    or getattr(context, "issue_id", None)
+                ):
+                    return None
+                if (
+                    "handoff_to_human" in tool_set
+                    and isinstance(context, ToolContext)
+                    and thread_id
+                    and match_explicit_handoff_request(text)
+                ):
+                    if _has_linked_issue() is not False:
+                        return None
+                    return ModelResponse(
+                        result=[
+                            AIMessage(
+                                content="",
+                                id=f"dqh-{uuid4().hex}",
+                                name="deterministic_explicit_handoff",
+                                tool_calls=[
+                                    {
+                                        "name": "handoff_to_human",
+                                        "args": {
+                                            "reason": "用户明确要求人工",
+                                            "topic": "quality",
+                                            "request_human": True,
+                                        },
+                                        "id": f"hnd-{uuid4().hex}",
+                                        "type": "tool_call",
+                                    }
+                                ],
+                            )
+                        ]
+                    )
+                if self.issue_repository is None or "record_issue_memory" not in tool_set:
+                    return None
+                if match_single_category_quality(text) is None:
+                    return None
+                if validate_issue_event(last.text, text, "statement", "new", None)[
+                    "validation_code"
+                ]:
+                    return None
                 if _has_linked_issue() is not False:
                     return None
                 return ModelResponse(
                     result=[
                         AIMessage(
                             content="",
-                            id=f"dqh-{uuid4().hex}",
-                            name="deterministic_explicit_handoff",
+                            id=f"dqm-{uuid4().hex}",
+                            name="deterministic_quality_memory",
                             tool_calls=[
                                 {
-                                    "name": "handoff_to_human",
+                                    "name": "record_issue_memory",
                                     "args": {
-                                        "reason": "用户明确要求人工",
-                                        "topic": "quality",
-                                        "request_human": True,
+                                        "text": text,
+                                        "quote": text,
+                                        "event_type": "statement",
+                                        "relation": "new",
                                     },
-                                    "id": f"hnd-{uuid4().hex}",
+                                    "id": f"mem-{uuid4().hex}",
                                     "type": "tool_call",
                                 }
                             ],
                         )
                     ]
                 )
-            if self.issue_repository is None or "record_issue_memory" not in tool_set:
+
+            # 多轮保守复用当前质量上下文：仅接受明确回答上一轮缺项或反馈具体已做步骤。
+            if (
+                self.issue_repository is None
+                or "record_issue_memory" not in tool_set
+                or "query_quality_support" not in tool_set
+            ):
                 return None
-            if match_single_category_quality(text) is None:
+            active = _active_quality_context()
+            if active is None:
                 return None
-            if validate_issue_event(last.text, text, "statement", "new", None)["validation_code"]:
-                return None
-            if _has_linked_issue() is not False:
-                return None
-            return ModelResponse(
-                result=[
-                    AIMessage(
-                        content="",
-                        id=f"dqm-{uuid4().hex}",
-                        name="deterministic_quality_memory",
-                        tool_calls=[
-                            {
-                                "name": "record_issue_memory",
-                                "args": {
-                                    "text": text,
-                                    "quote": text,
-                                    "event_type": "statement",
-                                    "relation": "new",
-                                },
-                                "id": f"mem-{uuid4().hex}",
-                                "type": "tool_call",
-                            }
-                        ],
-                    )
-                ]
+            active_category, active_issue = active
+            support_result = state.get("support_result") or {}
+            problem_key = state.get("support_problem_key", "")
+            known_env = " ".join(
+                part
+                for part in (
+                    active_issue,
+                    (state.get("support_environment_history") or {}).get(problem_key, ""),
+                )
+                if part
             )
+            clarify_hints = [
+                *(support_result.get("missing_information") or ()),
+                str(support_result.get("message") or ""),
+            ]
+            clarify_env = None
+            if (
+                state.get("support_phase") == "awaiting_information"
+                and support_result.get("action") == "clarification"
+            ):
+                clarify_env = match_clarification_answer(
+                    text,
+                    active_category,
+                    missing_slot=str(support_result.get("missing_slot") or ""),
+                    missing_information=clarify_hints,
+                )
+            elif state.get("support_phase") == "advised":
+                clarify_env = match_environment_supplement(
+                    text, active_category, known_env=known_env
+                )
+            if clarify_env is not None:
+                verified = _linked_single_snapshot(text)
+                if verified is None:
+                    return None
+                linked_id, snapshot = verified
+                if memory_only_next and (
+                    validate_issue_event(last.text, text, "correction", "correction", snapshot)[
+                        "validated_event_type"
+                    ]
+                    == "correction"
+                    or validate_issue_event(last.text, text, "reopen", "recurrence", snapshot)[
+                        "validated_event_type"
+                    ]
+                    == "reopen"
+                ):
+                    return None
+                if validate_issue_event(last.text, text, "supplement", "same", snapshot)[
+                    "validation_code"
+                ]:
+                    return None
+                return ModelResponse(
+                    result=[
+                        AIMessage(
+                            content="",
+                            id=f"dqc-{uuid4().hex}",
+                            name="deterministic_quality_clarify_memory",
+                            tool_calls=[
+                                {
+                                    "name": "record_issue_memory",
+                                    "args": {
+                                        "issue_id": linked_id,
+                                        "text": text,
+                                        "quote": text,
+                                        "event_type": "supplement",
+                                        "relation": "same",
+                                        "association_quote": text,
+                                    },
+                                    "id": f"mem-{uuid4().hex}",
+                                    "type": "tool_call",
+                                }
+                            ],
+                        )
+                    ]
+                )
+
+            last_advice = state.get("support_advice") or {}
+            has_prior_advice = bool(displayed_advice_text(last_advice))
+            if (
+                has_prior_advice
+                and state.get("support_phase") in {"advised", "awaiting_information"}
+                and match_troubleshooting_feedback(text, active_category, active_issue)
+            ):
+                verified = _linked_single_snapshot(text)
+                if verified is None:
+                    return None
+                linked_id, snapshot = verified
+                if memory_only_next and (
+                    validate_issue_event(last.text, text, "correction", "correction", snapshot)[
+                        "validated_event_type"
+                    ]
+                    == "correction"
+                    or validate_issue_event(last.text, text, "reopen", "recurrence", snapshot)[
+                        "validated_event_type"
+                    ]
+                    == "reopen"
+                ):
+                    return None
+                if (
+                    validate_issue_event(last.text, text, "feedback", "same", snapshot)[
+                        "validation_code"
+                    ]
+                    is None
+                ):
+                    event_type = "feedback"
+                elif (
+                    validate_issue_event(last.text, text, "supplement", "same", snapshot)[
+                        "validation_code"
+                    ]
+                    is None
+                ):
+                    event_type = "supplement"
+                else:
+                    return None
+                return ModelResponse(
+                    result=[
+                        AIMessage(
+                            content="",
+                            id=f"dqf-{uuid4().hex}",
+                            name="deterministic_quality_feedback_memory",
+                            tool_calls=[
+                                {
+                                    "name": "record_issue_memory",
+                                    "args": {
+                                        "issue_id": linked_id,
+                                        "text": text,
+                                        "quote": text,
+                                        "event_type": event_type,
+                                        "relation": "same",
+                                        "association_quote": text,
+                                    },
+                                    "id": f"mem-{uuid4().hex}",
+                                    "type": "tool_call",
+                                }
+                            ],
+                        )
+                    ]
+                )
+
+            # 同质量问题下清晰陈述自身设备正在/刚发生安全风险 -> 先走原记忆校验再直达原质量工具。
+            if (
+                thread_id
+                and state.get("support_phase") in {"advised", "awaiting_information"}
+                and match_followup_safety_risk(text, active_category)
+            ):
+                verified = _linked_single_snapshot(text)
+                if verified is None:
+                    return None
+                linked_id, snapshot = verified
+                if getattr(context, "issue_id", None) and context.issue_id != linked_id:
+                    return None
+                if (
+                    validate_issue_event(last.text, text, "correction", "correction", snapshot)[
+                        "validated_event_type"
+                    ]
+                    == "correction"
+                    or validate_issue_event(last.text, text, "reopen", "recurrence", snapshot)[
+                        "validated_event_type"
+                    ]
+                    == "reopen"
+                ):
+                    return None
+                if validate_issue_event(last.text, text, "supplement", "same", snapshot)[
+                    "validation_code"
+                ]:
+                    return None
+                return ModelResponse(
+                    result=[
+                        AIMessage(
+                            content="",
+                            id=f"dqs-{uuid4().hex}",
+                            name="deterministic_quality_safety_memory",
+                            tool_calls=[
+                                {
+                                    "name": "record_issue_memory",
+                                    "args": {
+                                        "issue_id": linked_id,
+                                        "text": text,
+                                        "quote": text,
+                                        "event_type": "supplement",
+                                        "relation": "same",
+                                        "association_quote": text,
+                                    },
+                                    "id": f"mem-{uuid4().hex}",
+                                    "type": "tool_call",
+                                }
+                            ],
+                        )
+                    ]
+                )
+            return None
 
         # 阶段 2：紧接确定性记忆写入返回且无冲突/待澄清 -> 直接走原 query_quality_support。
         if (
@@ -396,7 +662,13 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
             prev = messages[-2]
             if not (
                 isinstance(prev, AIMessage)
-                and prev.name == "deterministic_quality_memory"
+                and prev.name
+                in {
+                    "deterministic_quality_memory",
+                    "deterministic_quality_clarify_memory",
+                    "deterministic_quality_feedback_memory",
+                    "deterministic_quality_safety_memory",
+                }
                 and prev.tool_calls
                 and prev.tool_calls[0]["id"] == last.tool_call_id
             ):
@@ -412,26 +684,103 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
             if current is None:
                 return None
             text = current.text.strip()
-            matched = match_single_category_quality(text)
-            if matched is None:
-                return None
-            category, environment = matched
+            if prev.name == "deterministic_quality_memory":
+                matched = match_single_category_quality(text)
+                if matched is None:
+                    return None
+                category, environment = matched
+                query_args = {
+                    "category": category,
+                    "issue": text,
+                    "environment": environment,
+                    "is_question": True,
+                    "new_issue": False,
+                }
+                ai_name = "deterministic_quality_query"
+            else:
+                active = _active_quality_context()
+                if active is None:
+                    return None
+                active_category, active_issue = active
+                order_id = state.get("support_order_id", "")
+                if prev.name == "deterministic_quality_clarify_memory":
+                    support_result = state.get("support_result") or {}
+                    if state.get("support_phase") == "awaiting_information":
+                        clarify_hints = [
+                            *(support_result.get("missing_information") or ()),
+                            str(support_result.get("message") or ""),
+                        ]
+                        environment = match_clarification_answer(
+                            text,
+                            active_category,
+                            missing_slot=str(support_result.get("missing_slot") or ""),
+                            missing_information=clarify_hints,
+                        )
+                    elif state.get("support_phase") == "advised":
+                        problem_key = state.get("support_problem_key", "")
+                        known_env = " ".join(
+                            part
+                            for part in (
+                                active_issue,
+                                (state.get("support_environment_history") or {}).get(
+                                    problem_key, ""
+                                ),
+                            )
+                            if part
+                        )
+                        environment = match_environment_supplement(
+                            text, active_category, known_env=known_env
+                        )
+                    else:
+                        environment = None
+                    if environment is None:
+                        return None
+                    query_args = {
+                        "category": active_category,
+                        "issue": active_issue,
+                        "environment": environment,
+                        "is_question": False,
+                        "new_issue": False,
+                    }
+                    ai_name = "deterministic_quality_clarify_query"
+                elif prev.name == "deterministic_quality_safety_memory":
+                    if (
+                        not thread_id
+                        or state.get("support_phase") not in {"advised", "awaiting_information"}
+                        or not match_followup_safety_risk(text, active_category)
+                    ):
+                        return None
+                    query_args = {
+                        "category": active_category,
+                        "issue": text,
+                        "environment": extract_explicit_environment(text),
+                        "is_question": True,
+                        "new_issue": False,
+                    }
+                    ai_name = "deterministic_quality_safety_query"
+                else:
+                    if not match_troubleshooting_feedback(text, active_category, active_issue):
+                        return None
+                    query_args = {
+                        "category": active_category,
+                        "issue": active_issue,
+                        "environment": extract_explicit_environment(text),
+                        "is_question": True,
+                        "new_issue": False,
+                    }
+                    ai_name = "deterministic_quality_feedback_query"
+                if order_id:
+                    query_args["order_id"] = order_id
             return ModelResponse(
                 result=[
                     AIMessage(
                         content="",
                         id=f"dqq-{uuid4().hex}",
-                        name="deterministic_quality_query",
+                        name=ai_name,
                         tool_calls=[
                             {
                                 "name": "query_quality_support",
-                                "args": {
-                                    "category": category,
-                                    "issue": text,
-                                    "environment": environment,
-                                    "is_question": True,
-                                    "new_issue": False,
-                                },
+                                "args": query_args,
                                 "id": f"qry-{uuid4().hex}",
                                 "type": "tool_call",
                             }

@@ -1251,7 +1251,6 @@ def test_charging_overheat_classifies_and_prepends_safety_warning_on_handoff(tmp
 def test_same_problem_dedups_reworded_actions_and_asks_last_result_before_handoff(tmp_path):
     """同问题同操作换文案不复读；无新步骤且未反馈刚给结果时先简短问一次，确认都试过再转人工。"""
     from orderagent.repositories.support_repository import is_solution_attempted
-    from orderagent.tools.support_tools import ASK_LAST_ADVICE_RESULT
 
     engine = build_engine(Settings(after_sales_db_path=tmp_path / "dedup.sqlite3"))
     for idx, text in enumerate(["我蓝牙耳机没声音了咋整", "蓝牙耳机一点声音都没有"]):
@@ -1353,8 +1352,14 @@ def test_same_problem_dedups_reworded_actions_and_asks_last_result_before_handof
     )
     assert s2["support_phase"] == "awaiting_information"
     assert not gw.requests
-    assert s2["messages"][-1].text == ASK_LAST_ADVICE_RESULT
-    assert "重新配对" not in s2["messages"][-1].text
+    reply2 = s2["messages"][-1].text
+    assert reply2.count("？") == 1
+    assert "确认电量或供电" in reply2
+    assert "取消配对后重连蓝牙" in reply2
+    assert "换另一台设备" in reply2
+    assert "声道平衡" not in reply2
+    assert "之前建议里尚未确认" not in reply2
+    assert "重新配对" not in reply2
     assert len(model._requests) == 2  # 无额外模型调用
     assert any(
         e["stage"] == "experience_linkage" and e["skip_reason"] == "already_attempted"

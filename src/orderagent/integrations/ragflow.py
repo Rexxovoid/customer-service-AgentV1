@@ -31,7 +31,11 @@ from orderagent.repositories.support_repository import (
 )
 from orderagent.schemas.support_schema import SupportKnowledge
 from orderagent.settings import PROJECT_ROOT, ConfigurationError
-from orderagent.support_symptoms import adapt_experience_reply, redact_contact_or_pii
+from orderagent.support_symptoms import (
+    adapt_experience_reply,
+    detect_assumed_unstated_os,
+    redact_contact_or_pii,
+)
 
 
 def http_error_context(exc):
@@ -1074,6 +1078,42 @@ class RagflowKnowledge:
                     }
                 )
                 raise ValueError("RAG_REPLY_INVALID")
+            user_ctx = " ".join([query.issue, query.environment, *query.original_statements])
+            if (
+                not selected_experience
+                and not query.issue.startswith("退货规则与适用条件")
+                and detect_assumed_unstated_os(reply, user_ctx) is not None
+            ):
+                os_question = (
+                    "你当前连接的是什么系统或设备"
+                    "（比如 Windows、macOS、iOS 还是 Android）？"
+                )
+                self._diagnostic(
+                    {
+                        "stage": "reply_downgraded_to_clarify",
+                        "chunk_id": selection.chunk_id,
+                        "document": chosen["document"],
+                        "handling": "clarify",
+                        "failure_reasons": ["UNSTATED_OS_ASSUMPTION"],
+                    }
+                )
+                return SupportKnowledge(
+                    id=selection.chunk_id,
+                    category=query.category,
+                    question=query.issue,
+                    answer=excerpt,
+                    customer_reply="",
+                    applicability="仅适用所引原文明确列出的条件；未知条件需核实",
+                    source={
+                        "reference_text": f"RAGFlow / {chosen['document']} / {selection.chunk_id}",
+                        "handling": "clarify",
+                        "selection_source": "ragflow_chunk",
+                        "chunk_id": selection.chunk_id,
+                        "document": chosen["document"],
+                    },
+                    data_origin="ragflow_retrieval",
+                    missing_information=[os_question],
+                )
             self._diagnostic(
                 {
                     "stage": "reply_prepared",
