@@ -16,6 +16,10 @@ from orderagent.schemas.product_schema import ProductQuery
 from orderagent.schemas.return_schema import ReturnAgentState, ReturnQuery
 from orderagent.schemas.support_schema import HandoffQuery, SupportQuery
 from orderagent.support_symptoms import (
+    CANCEL_RETURN_PHRASES,
+    END_CONSULTATION_PHRASES,
+    EXPLICIT_HANDOFF_SHORT_PHRASES,
+    UNRESOLVED_QUALITY_SHORT_PHRASES,
     extract_explicit_environment,
     match_clarification_answer,
     match_environment_supplement,
@@ -126,16 +130,7 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
             return {"tool_execution": execution}
         text = last.text.strip().rstrip("。！？.!?")
         if (
-            (
-                text in RESOLUTION_PHRASES
-                or text
-                in {
-                    "不用了",
-                    "结束咨询",
-                    "结束本次咨询",
-                    "不需要帮助了",
-                }
-            )
+            (text in RESOLUTION_PHRASES or text in END_CONSULTATION_PHRASES)
             and "?" not in last.text
             and "？" not in last.text
         ):
@@ -150,7 +145,7 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
                 "messages": [AIMessage(content=message)],
                 "jump_to": "end",
             }
-        if text in {"不退了", "不用退货了", "不退货了", "取消退货", "取消退货申请"}:
+        if text in CANCEL_RETURN_PHRASES:
             order_id = state.get("return_order_id")
             if order_id and runtime.context and self.order_repository and self.after_sales:
                 if self.order_repository.find_owned(order_id, runtime.context.user_id):
@@ -169,22 +164,7 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
         if (
             state.get("active_support_topic") == "quality"
             and state.get("support_question_scope")
-            and text
-            in {
-                "未解决",
-                "没有解决",
-                "没解决",
-                "不管用",
-                "没用",
-                "无效",
-                "还是没声音",
-                "仍然没声音",
-                "还是没有声音",
-                "还是不行",
-                "还是不响",
-                "试了没用",
-                "方案无效",
-            }
+            and text in UNRESOLVED_QUALITY_SHORT_PHRASES
         ):
             cached = state.get("support_handoff_history", {}).get(
                 f"quality:{state.get('support_problem_key', '')}"
@@ -214,7 +194,7 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
                 }
             # 先记次数再交模型处理；后续工具通过同一消息ID去重，直接补问也不会漏数。
             return {**progress, "tool_execution": execution}
-        if text not in {"转人工", "人工客服", "找客服", "请转人工"}:
+        if text not in EXPLICIT_HANDOFF_SHORT_PHRASES:
             return {"tool_execution": execution}
         topic = state.get("active_support_topic") or (
             "return" if state.get("return_stage") else "quality"

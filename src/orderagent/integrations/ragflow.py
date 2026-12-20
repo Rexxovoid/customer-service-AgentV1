@@ -29,11 +29,18 @@ from orderagent.repositories.support_repository import (
     is_solution_attempted,
     normalize_evidence_text,
 )
-from orderagent.schemas.support_schema import SupportKnowledge
+from orderagent.schemas.support_schema import (
+    ClarifyingSlot,
+    LastAdviceFeedback,
+    SupportKnowledge,
+)
 from orderagent.settings import PROJECT_ROOT, ConfigurationError
 from orderagent.support_symptoms import (
+    SAFETY_RISK_TERMS,
     adapt_experience_reply,
+    contains_contact_or_pii,
     detect_assumed_unstated_os,
+    has_safety_risk_term,
     redact_contact_or_pii,
 )
 
@@ -196,6 +203,85 @@ class RuleSelection(BaseModel):
         Literal["applicable", "missing_information", "not_applicable", "conflict", "unreliable"]
         | None
     ) = None
+    # 方案 A：复用同次选规结构化输出承接语义判断（+0 次 LLM 调用；全部可选以兼容既有夹具）。
+    last_advice_feedback: LastAdviceFeedback | None = Field(
+        default=None,
+        description="仅quality且query.last_displayed_advice非空时判断用户对上次已展示步骤的反馈状态",
+    )
+    unconfirmed_steps: list[str] = Field(
+        default_factory=list,
+        max_length=3,
+        description="仅尚未反馈全部步骤时填写上次已展示建议中未确认的简短步骤名（最多3项）",
+    )
+    clarifying_question: str = Field(
+        default="",
+        max_length=200,
+        description="仅quality且decision=not_applicable且无安全风险、无前置建议时，可填一句追问关键缺失条件的自然单问",
+    )
+    clarifying_slot: ClarifyingSlot | None = Field(
+        default=None,
+        description="与clarifying_question对应的缺失条件槽位",
+    )
+
+
+_INTERNAL_REPLY_MARKERS = ("知识依据", "reference_text", "chunk_id")
+
+
+def _sanitize_selector_unconfirmed_steps(
+    steps: list[str] | tuple[str, ...], *, forbidden_markers: tuple[str, ...] = ()
+) -> tuple[str, ...]:
+    """仅保留简短、安全、无内部标记且不含联系方式的未确认步骤名（最多 3 项）。"""
+    cleaned: list[str] = []
+    markers = (*_INTERNAL_REPLY_MARKERS, *(m for m in forbidden_markers if m))
+    for item in steps or ():
+        text = re.sub(r"\s+", " ", str(item or "")).strip(" ，,。！？!?;；、:：")
+        if not text or len(text) > 24:
+            continue
+        if any(m in text for m in markers):
+            continue
+        if (
+            contains_contact_or_pii(text)
+            or has_safety_risk_term(text)
+            or any(term in text for term in SAFETY_RISK_TERMS)
+        ):
+            continue
+        if text not in cleaned:
+            cleaned.append(text)
+        if len(cleaned) >= 3:
+            break
+    return tuple(cleaned)
+
+
+def _sanitize_selector_clarifying_question(
+    question: str,
+    slot: str | None,
+    *,
+    forbidden_markers: tuple[str, ...] = (),
+) -> tuple[str, str] | None:
+    """校验选规生成的低风险单句补问：单问、非空、无内部标记、无 PII 与安全词。"""
+    text = re.sub(r"\s+", " ", str(question or "")).strip()
+    if not text or len(text) > 120 or "\n" in text:
+        return None
+    q_marks = text.count("？") + text.count("?")
+    if q_marks > 1:
+        return None
+    if q_marks == 0:
+        text = text.rstrip("。！!，,；; ") + "？"
+    elif not text.endswith(("？", "?")):
+        return None
+    if len(text) < 4:
+        return None
+    markers = (*_INTERNAL_REPLY_MARKERS, *(m for m in forbidden_markers if m))
+    if any(m in text for m in markers):
+        return None
+    if (
+        contains_contact_or_pii(text)
+        or has_safety_risk_term(text)
+        or any(term in text for term in SAFETY_RISK_TERMS)
+    ):
+        return None
+    valid_slot = slot if slot in {"side", "connection", "system", "model", "other"} else "other"
+    return valid_slot, text
 
 
 class RagflowKnowledge:
@@ -414,14 +500,24 @@ class RagflowKnowledge:
             )
             wrapped = ValueError(code)
             rag_decision = getattr(exc, "rag_decision", None)
-            if code == "RAG_NO_APPLICABLE_RULE" and rag_decision in {
-                "applicable",
-                "missing_information",
-                "not_applicable",
-                "conflict",
-                "unreliable",
-            }:
-                wrapped.rag_decision = rag_decision
+            if code == "RAG_NO_APPLICABLE_RULE":
+                if rag_decision in {
+                    "applicable",
+                    "missing_information",
+                    "not_applicable",
+                    "conflict",
+                    "unreliable",
+                }:
+                    wrapped.rag_decision = rag_decision
+                for attr in (
+                    "rag_last_advice_feedback",
+                    "rag_unconfirmed_steps",
+                    "rag_clarifying_question",
+                    "rag_clarifying_slot",
+                ):
+                    val = getattr(exc, attr, None)
+                    if val:
+                        setattr(wrapped, attr, val)
             raise wrapped from exc
         finally:
             self._diagnostic({"stage": "rag_finished", "seconds": time.perf_counter() - started})
@@ -751,6 +847,12 @@ class RagflowKnowledge:
             redact_contact_or_pii(stmt, placeholder="[已脱敏]")
             for stmt in selector_query.get("original_statements", [])
         ]
+        if selector_query.get("last_displayed_advice"):
+            selector_query["last_displayed_advice"] = redact_contact_or_pii(
+                selector_query["last_displayed_advice"], placeholder="[已脱敏]"
+            )
+        else:
+            selector_query.pop("last_displayed_advice", None)
         messages = [
             ("system", load_prompt("rag_selection_prompt")),
             (
@@ -923,6 +1025,29 @@ class RagflowKnowledge:
                 "target_knowledge_id": target_id if selected_experience and target_id else None,
             }
         )
+        forbidden_markers = tuple(
+            dict.fromkeys(
+                marker
+                for item_id, item in evidence.items()
+                for marker in (item_id, item.get("document", ""))
+                if marker
+            )
+        )
+        has_last_displayed = bool(quality and (query.last_displayed_advice or "").strip())
+        selector_feedback = (
+            selection.last_advice_feedback
+            if has_last_displayed
+            and selection.last_advice_feedback
+            in {"not_reported", "partially_tried", "all_tried_failed", "not_tried"}
+            else None
+        )
+        selector_unconfirmed = (
+            _sanitize_selector_unconfirmed_steps(
+                selection.unconfirmed_steps, forbidden_markers=forbidden_markers
+            )
+            if selector_feedback in {"not_reported", "partially_tried", "not_tried"}
+            else ()
+        )
         if (
             not selection.applicable
             or selection.handling == "human"
@@ -931,6 +1056,18 @@ class RagflowKnowledge:
             self._diagnostic({"stage": "no_applicable_rule"})
             err = ValueError("RAG_NO_APPLICABLE_RULE")
             err.rag_decision = selection.decision
+            if selector_feedback is not None:
+                err.rag_last_advice_feedback = selector_feedback
+            if selector_unconfirmed:
+                err.rag_unconfirmed_steps = selector_unconfirmed
+            if quality and selection.decision == "not_applicable" and not has_last_displayed:
+                sanitized_q = _sanitize_selector_clarifying_question(
+                    selection.clarifying_question,
+                    selection.clarifying_slot,
+                    forbidden_markers=forbidden_markers,
+                )
+                if sanitized_q is not None:
+                    err.rag_clarifying_slot, err.rag_clarifying_question = sanitized_q
             raise err
         failure_reasons = []
         spans = paragraph_spans.get(selection.chunk_id, [])
@@ -1149,6 +1286,8 @@ class RagflowKnowledge:
                     else "",
                     "source": exp_source,
                     "missing_information": selection.missing_information,
+                    "selection_feedback": selector_feedback,
+                    "selection_unconfirmed_steps": list(selector_unconfirmed),
                 }
             )
         return SupportKnowledge(
@@ -1167,6 +1306,8 @@ class RagflowKnowledge:
             },
             data_origin="ragflow_retrieval",
             missing_information=selection.missing_information,
+            selection_feedback=selector_feedback,
+            selection_unconfirmed_steps=list(selector_unconfirmed),
         )
 
     def _selection_metrics(self, capture, **extra):

@@ -26,6 +26,13 @@ from orderagent.repositories.support_repository import (
 from orderagent.schemas.order_schema import ToolContext, ToolResult
 from orderagent.schemas.support_schema import HandoffQuery, SupportKnowledge, SupportQuery
 from orderagent.support_symptoms import (
+    ALL_DONE_RE,
+    BOTH_SIDES_CORE_TERMS,
+    CLARIFY_FIELD_PREFIX_RE,
+    CLARIFY_PREFIX_RE,
+    OUTCOME_REPORTED_RE,
+    QUESTION_SPLIT_RE,
+    SNAPSHOT_CATEGORY_HINTS,
     adapt_experience_reply,
     extract_action_spans,
     has_explicit_model_code,
@@ -92,15 +99,8 @@ _ACTION_LABELS: dict[str, str] = {
     "charge_cable": "更换充电线或充电口",
 }
 _ALT_JOIN_RE = re.compile(r"^\s*(?:或者|或)\s*$")
-_ALL_DONE_RE = re.compile(
-    r"都试过|都试了|全试过|全试了|全做了|照着做了|照着做完|"
-    r"按你说的试|按刚才的试|刚才那个试|刚才的都试|前面说的都试|步骤都试|方案无效"
-)
-_OUTCOME_REPORTED_RE = re.compile(
-    r"都试过|都试了|全试过|全试了|全做了|试过了|试了没用|试了还是|试了都不行|"
-    r"照着做了|照着做完|按你说的试|按刚才的试|刚才那个试|刚才的都试|前面说的都试|"
-    r"步骤都试|方案无效|不管用|没用|无效"
-)
+_ALL_DONE_RE = ALL_DONE_RE
+_OUTCOME_REPORTED_RE = OUTCOME_REPORTED_RE
 
 
 def displayed_advice_text(last_advice: dict | None) -> str:
@@ -153,20 +153,26 @@ def _unconfirmed_last_advice_actions(
     return tuple(remaining)
 
 
-def _format_unconfirmed_steps_question(remaining_actions: tuple[str, ...]) -> tuple[str, list[str]]:
-    """直接以自然单问点名尚未确认的具体关键步骤，去掉机械前缀；无标签时回退通用追问。"""
-    labels = [_ACTION_LABELS[a] for a in remaining_actions if a in _ACTION_LABELS][:3]
-    if not labels:
+def _format_step_labels_question(labels: list[str] | tuple[str, ...]) -> tuple[str, list[str]]:
+    """以自然单问点名尚未确认的具体步骤名（最多 3 项）；无标签时回退通用追问。"""
+    picked = [str(item).strip() for item in labels if str(item).strip()][:3]
+    if not picked:
         return ASK_LAST_ADVICE_RESULT, ["上次建议排查步骤的执行结果"]
-    if len(labels) == 1:
-        msg = f"{labels[0]}试过了吗？方便告诉我结果，试过还是不行我可以帮你转人工。"
+    if len(picked) == 1:
+        msg = f"{picked[0]}试过了吗？方便告诉我结果，试过还是不行我可以帮你转人工。"
     else:
-        steps_text = "、".join(labels)
+        steps_text = "、".join(picked)
         msg = (
             f"{steps_text}这几步试过了吗？"
             "方便告诉我结果，都试过还是不行我可以帮你转人工。"
         )
-    return msg, labels
+    return msg, picked
+
+
+def _format_unconfirmed_steps_question(remaining_actions: tuple[str, ...]) -> tuple[str, list[str]]:
+    """按动作标签映射自然单问；无结构化标签时回退通用追问。"""
+    labels = [_ACTION_LABELS[a] for a in remaining_actions if a in _ACTION_LABELS][:3]
+    return _format_step_labels_question(labels)
 
 
 def _reported_last_advice_outcome(
@@ -276,8 +282,8 @@ def transfer_support(
 def quality_question(fields: list[str]) -> str:
     """一次只展示一个必要问题，完整缺项仍留在结构化结果供后续核对。"""
     text = next((s.strip() for s in fields if s.strip()), "")
-    text = re.sub(r"^(?:还需要确认|请确认|请问|需核对的条件)[：:，, ]*", "", text)
-    text = re.split(r"[？?]", text, maxsplit=1)[0].strip(" ，,、。；;！!")
+    text = CLARIFY_PREFIX_RE.sub("", text)
+    text = QUESTION_SPLIT_RE.split(text, maxsplit=1)[0].strip(" ，,、。；;！!")
     if not text:
         return ""
     if text.startswith("设备型号、系统或连接环境；"):
@@ -354,12 +360,9 @@ def _snapshot_matches_category(snapshot: dict | None, category: str) -> bool:
             ),
         ]
     ).casefold()
-    hints = {
-        "headphones": ("耳机", "左耳", "右耳", "耳麦", "降噪", "headphone", "earbud"),
-        "mice": ("鼠标", "滚轮", "左键", "右键", "dpi", "mouse"),
-        "keyboards": ("键盘", "轴体", "键帽", "空格键", "背光", "keyboard"),
-    }
-    matched = [cat for cat, words in hints.items() if any(w in text for w in words)]
+    matched = [
+        cat for cat, words in SNAPSHOT_CATEGORY_HINTS.items() if any(w in text for w in words)
+    ]
     return matched == [category]
 
 
@@ -382,10 +385,10 @@ def _field_already_answered(
         return bool(options) and any(has_positive_term(known_text, opt) for opt in options)
     if any(k in low for k in ("一边", "单耳", "单侧", "哪一侧", "哪边", "左耳还是右耳", "两边")):
         if is_known_single_side_audio(known_text) or any(
-            k in known_low for k in ("两边", "双耳", "两只")
+            k in known_low for k in BOTH_SIDES_CORE_TERMS
         ):
             return True
-    cleaned = re.sub(r"^(?:还需要确认|请确认|请问)[：:，, ]*", "", raw).strip("？?。！! ")
+    cleaned = CLARIFY_FIELD_PREFIX_RE.sub("", raw).strip("？?。！! ")
     if ("当前系统" in known_facts or has_known_system(known_text)) and cleaned in {
         "系统",
         "当前系统",
@@ -435,9 +438,7 @@ def _select_clarification_message(
         question = quality_question([item])
         if question and question not in asked_questions:
             return question, True
-        cleaned = re.sub(
-            r"^(?:还需要确认|请确认|请问|需核对的条件)[：:，, ]*", "", (item or "").strip()
-        ).strip("？?。！! ")
+        cleaned = CLARIFY_PREFIX_RE.sub("", (item or "").strip()).strip("？?。！! ")
         if cleaned:
             unanswered_asked.append(cleaned)
     # 若上次展示给用户的建议提及型号且尚未提供、未单独追问过，优先单问具体型号一次。
@@ -519,6 +520,10 @@ class QualityDecisionContext:
     knowledge: SupportKnowledge | None = None
     retrieval_error_code: str | None = None
     rag_decision: str | None = None
+    selector_last_advice_feedback: str | None = None
+    selector_unconfirmed_steps: tuple[str, ...] = ()
+    selector_clarifying_question: str = ""
+    selector_clarifying_slot: str | None = None
 
 
 @dataclass(frozen=True)
@@ -573,12 +578,54 @@ def _with_handoff_suggestion(message: str, question_count: int) -> str:
     return message
 
 
+_SLOT_FIELD_LABELS: dict[str, str] = {
+    "side": "单侧还是双侧无声",
+    "connection": "当前连接方式",
+    "system": "当前系统",
+    "model": "设备品牌和型号",
+    "other": "关键排查条件",
+}
+
+
+def _pick_selector_clarification(
+    question: str,
+    slot: str | None,
+    known_text: str,
+    asked_questions: tuple[str, ...],
+) -> tuple[str, str, str] | None:
+    """复用选规生成的单句低风险补问；若已追问过或对应已知槽位已回答则拒绝。"""
+    text = (question or "").strip()
+    if not text:
+        return None
+    if any(text in asked for asked in asked_questions):
+        return None
+    valid_slot = slot if slot in _SLOT_FIELD_LABELS else "other"
+    known_low = (known_text or "").casefold()
+    if valid_slot == "side" and (
+        is_known_single_side_audio(known_text)
+        or any(term in known_low for term in (*BOTH_SIDES_CORE_TERMS, "左右耳"))
+    ):
+        return None
+    if valid_slot == "connection" and has_known_connection(known_text):
+        return None
+    if valid_slot == "system" and has_known_system(known_text):
+        return None
+    if valid_slot == "model" and has_known_model(known_text):
+        return None
+    return valid_slot, text, _SLOT_FIELD_LABELS[valid_slot]
+
+
 def _make_ask_last_result_decision(
     branch: str,
     remaining_last_actions: tuple[str, ...],
     question_count: int,
+    *,
+    selector_steps: tuple[str, ...] = (),
 ) -> QualityDecision:
-    base_msg, missing_items = _format_unconfirmed_steps_question(remaining_last_actions)
+    if selector_steps:
+        base_msg, missing_items = _format_step_labels_question(selector_steps)
+    else:
+        base_msg, missing_items = _format_unconfirmed_steps_question(remaining_last_actions)
     return QualityDecision(
         action=QualityAction.ASK_LAST_RESULT,
         branch=branch,
@@ -670,9 +717,17 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
         if has_prior_advice
         else ()
     )
-    reported_last = _reported_last_advice_outcome(
-        ctx.latest_user, ctx.last_advice, ctx.all_user_statements
-    )
+    if ctx.selector_last_advice_feedback in {
+        "not_reported",
+        "partially_tried",
+        "not_tried",
+        "all_tried_failed",
+    }:
+        reported_last = ctx.selector_last_advice_feedback == "all_tried_failed"
+    else:
+        reported_last = _reported_last_advice_outcome(
+            ctx.latest_user, ctx.last_advice, ctx.all_user_statements
+        )
     already_asked_last = (
         FLAG_ASKED_LAST_ADVICE_RESULT in ctx.flags
         or ASK_LAST_ADVICE_RESULT in ctx.asked_questions
@@ -695,8 +750,12 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
                 "B07_RAG_ERROR_ASK_LAST_RESULT",
                 remaining_last_actions,
                 ctx.question_count,
+                selector_steps=ctx.selector_unconfirmed_steps,
             )
-        has_tried_feedback = bool(extract_tried_actions([ctx.latest_user]))
+        has_tried_feedback = (
+            bool(extract_tried_actions([ctx.latest_user]))
+            or ctx.selector_last_advice_feedback == "all_tried_failed"
+        )
         if (
             code == "RAG_NO_APPLICABLE_RULE"
             and ctx.rag_decision == "not_applicable"
@@ -742,10 +801,17 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
             and not already_clarified_no_rule
         ):
             known_text = " ".join([query.issue, ctx.effective_env, ctx.latest_user])
-            label = symptom_label(query.category, known_text)
-            picked = pick_low_risk_clarification(
-                query.category, label, known_text, ctx.asked_questions
+            picked = _pick_selector_clarification(
+                ctx.selector_clarifying_question,
+                ctx.selector_clarifying_slot,
+                known_text,
+                ctx.asked_questions,
             )
+            if picked is None:
+                label = symptom_label(query.category, known_text)
+                picked = pick_low_risk_clarification(
+                    query.category, label, known_text, ctx.asked_questions
+                )
             if picked is not None:
                 slot_key, question, field_label = picked
                 return QualityDecision(
@@ -797,6 +863,7 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
                 "B11_NO_KNOWLEDGE_ASK_LAST_RESULT",
                 remaining_last_actions,
                 ctx.question_count,
+                selector_steps=ctx.selector_unconfirmed_steps,
             )
         return QualityDecision(
             action=QualityAction.HANDOFF,
@@ -870,6 +937,7 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
                 "B17_ATTEMPTED_SOLUTION_ASK_LAST_RESULT",
                 remaining_last_actions,
                 ctx.question_count,
+                selector_steps=ctx.selector_unconfirmed_steps,
             )
         base_msg = "刚才给你的排查步骤先不用重复试了，目前没有其他可直接套用的安全方案。"
         if ctx.question_count < SUGGEST_HANDOFF_FROM:
@@ -1253,6 +1321,7 @@ def create_support_tools(
                     snapshot = issue_repository.get(runtime.context.user_id, selected)
             except Exception:
                 snapshot = None
+
         history = {k: list(v) for k, v in state.get("support_advice_history", {}).items()}
         env_history = dict(state.get("support_environment_history", {}))
         clarification_history, flags_history, visible_asked, active_flags = (
@@ -1282,7 +1351,11 @@ def create_support_tools(
         attempts = list(dict.fromkeys([*historical, *history.get(key, [])]))
         last_advice = {} if switched_problem else dict(state.get("support_advice") or {})
         query = query.model_copy(
-            update={"environment": effective_env, "attempted_solutions": attempts}
+            update={
+                "environment": effective_env,
+                "attempted_solutions": attempts,
+                "last_displayed_advice": _last_advice_display_text(last_advice),
+            }
         )
         latest_user = query.original_statements[-1] if query.original_statements else ""
         snapshot_user_texts = (
@@ -1390,12 +1463,25 @@ def create_support_tools(
         knowledge = None
         retrieval_error_code = None
         rag_decision = None
+        selector_feedback = None
+        selector_unconfirmed: tuple[str, ...] = ()
+        selector_clarify_q = ""
+        selector_clarify_slot = None
         try:
             knowledge = repository.find(query)
         except Exception as exc:
             retrieval_error_code = rag_error_code(exc)
             rag_decision = getattr(exc, "rag_decision", None)
+            selector_feedback = getattr(exc, "rag_last_advice_feedback", None)
+            selector_unconfirmed = tuple(getattr(exc, "rag_unconfirmed_steps", ()) or ())
+            selector_clarify_q = str(getattr(exc, "rag_clarifying_question", "") or "")
+            selector_clarify_slot = getattr(exc, "rag_clarifying_slot", None)
         else:
+            if knowledge is not None:
+                selector_feedback = getattr(knowledge, "selection_feedback", None)
+                selector_unconfirmed = tuple(
+                    getattr(knowledge, "selection_unconfirmed_steps", ()) or ()
+                )
             if hasattr(repository, "explain_skipped_experience") and (
                 knowledge is None or knowledge.data_origin != "evolved_experience"
             ):
@@ -1421,6 +1507,10 @@ def create_support_tools(
                 knowledge=knowledge,
                 retrieval_error_code=retrieval_error_code,
                 rag_decision=rag_decision,
+                selector_last_advice_feedback=selector_feedback,
+                selector_unconfirmed_steps=selector_unconfirmed,
+                selector_clarifying_question=selector_clarify_q,
+                selector_clarifying_slot=selector_clarify_slot,
             )
         )
         return apply_decision(post_decision)

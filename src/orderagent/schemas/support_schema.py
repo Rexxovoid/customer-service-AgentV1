@@ -3,6 +3,15 @@ from typing import Literal, NotRequired
 from deepagents.graph import DeepAgentState
 from pydantic import BaseModel, ConfigDict, Field
 
+LastAdviceFeedback = Literal[
+    "not_applicable",
+    "not_reported",
+    "partially_tried",
+    "all_tried_failed",
+    "not_tried",
+]
+ClarifyingSlot = Literal["side", "connection", "system", "model", "other"]
+
 
 class ReportedFact(BaseModel):
     """用户陈述的字段及原文引用；不是可信平台证据，来源由程序补充。"""
@@ -54,6 +63,11 @@ class SupportQuery(BaseModel):
     reported_facts: list[dict] = Field(default_factory=list)
     original_statements: list[str] = Field(default_factory=list)
     search_description: str = Field(default="", max_length=500)
+    last_displayed_advice: str = Field(
+        default="",
+        max_length=1800,
+        description="内部上下文：上一轮实际向用户展示的排查建议正文，由程序写入",
+    )
 
 
 class HandoffQuery(BaseModel):
@@ -85,6 +99,8 @@ class SupportKnowledge(BaseModel):
     missing_information: list[str] = Field(default_factory=list)
     clarify_on_partial_context: bool = False
     incompatible_context: list[str] = Field(default_factory=list)
+    selection_feedback: LastAdviceFeedback | None = None
+    selection_unconfirmed_steps: list[str] = Field(default_factory=list, max_length=3)
 
 
 class SupportAgentState(DeepAgentState):

@@ -4,9 +4,32 @@ import hashlib
 import re
 from collections.abc import Collection
 
-SAFETY_RISK_TERMS = (
+
+def _join_terms(terms: Collection[str]) -> str:
+    """将字面词表安全拼接为正则分支（去重保序），作为单一词表复用基础。"""
+    return "|".join(re.escape(term) for term in dict.fromkeys(terms))
+
+
+def _join_patterns(*groups: str | Collection[str]) -> str:
+    """将多个正则片段或字面词表去重拼接为单一正则分支，避免跨规则复制粘贴。"""
+    parts: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        items = (group,) if isinstance(group, str) else group
+        for item in items:
+            if item and item not in seen:
+                seen.add(item)
+                parts.append(item)
+    return "|".join(parts)
+
+
+# =====================================================================
+# 单一来源规则词表（按 7 类用途收敛：安全词、否定、症状、环境、PII、引用/假设、尝试与短句）
+# =====================================================================
+
+# --- 1. 安全风险词表 ---
+_THERMAL_SAFETY_TERMS: tuple[str, ...] = (
     "鼓包",
-    "冒烟",
     "发烫",
     "很烫",
     "太烫",
@@ -27,6 +50,10 @@ SAFETY_RISK_TERMS = (
     "发热明显",
     "发热发烫",
     "充电发热",
+    "电池膨胀",
+)
+_NON_THERMAL_SAFETY_TERMS: tuple[str, ...] = (
+    "冒烟",
     "烧糊",
     "焦糊",
     "焦味",
@@ -40,9 +67,24 @@ SAFETY_RISK_TERMS = (
     "冒火花",
     "触电",
     "漏电",
-    "电池膨胀",
 )
-_CLAUSE_SPLIT_RE = re.compile(r"[，,。！？!?;；\n]+|但是|不过|可是|而是|反而|但")
+SAFETY_RISK_TERMS: tuple[str, ...] = (*_THERMAL_SAFETY_TERMS, *_NON_THERMAL_SAFETY_TERMS)
+_SAFETY_NEGATED_STEMS: tuple[str, ...] = (
+    "烫",
+    "发热",
+    "过热",
+    "鼓包",
+    "冒烟",
+    "焦味",
+    "异味",
+    "漏液",
+    "进水",
+    "起火",
+    "漏电",
+    "触电",
+)
+_SENTENCE_BREAK_CLASS = r"[，,。！？!?;；\n]+"
+_CLAUSE_SPLIT_RE = re.compile(rf"{_SENTENCE_BREAK_CLASS}|但是|不过|可是|而是|反而|但")
 _SAFETY_TERM_PATTERN = "|".join(
     sorted((re.escape(term) for term in SAFETY_RISK_TERMS), key=len, reverse=True)
 )
@@ -51,15 +93,27 @@ _CHARGING_HEAT_FRAGMENT = (
     r"(?:(?!不|没|无|未)[^，,。！？!?;；]){0,6}发热"
 )
 _SAFETY_RISK_RE = re.compile(rf"(?:{_SAFETY_TERM_PATTERN}|{_CHARGING_HEAT_FRAGMENT})")
+_SAFETY_NEGATION_PREFIX_TERMS: tuple[str, ...] = (
+    "不",
+    "没",
+    "没有",
+    "无",
+    "未",
+    "并未",
+    "并不",
+    "并无",
+    "不算",
+    "谈不上",
+    "绝无",
+    "并非",
+)
 _NEGATION_PREFIX_RE = re.compile(
-    r"(?:不|没|没有|无|未|并未|并不|并无|不算|谈不上|绝无|并非)"
+    rf"(?:{_join_terms(_SAFETY_NEGATION_PREFIX_TERMS)})"
     r"(?:怎么|太|会|见|有|出现|存在|发现)?"
     rf"(?:(?:{_SAFETY_TERM_PATTERN}|发热|烫)[、和及与或])?$"
 )
 _THERMAL_CHARGING_RE = re.compile(
-    r"发烫|很烫|太烫|好烫|滚烫|特别烫|非常烫|有点烫|烫手|烫得|烫人|烫到|过热|"
-    r"异常发热|严重发热|发热严重|发热厉害|发热明显|发热发烫|充电发热|鼓包|电池膨胀|"
-    + _CHARGING_HEAT_FRAGMENT
+    rf"{_join_terms(_THERMAL_SAFETY_TERMS)}|{_CHARGING_HEAT_FRAGMENT}"
 )
 
 
@@ -188,13 +242,14 @@ SYMPTOM_PATTERNS: list[tuple[str | None, str, tuple[str, ...]]] = [
 
 
 _BACKLIGHT_WORDS = ("背光", "灯光", "指示灯", "rgb")
+_BACKLIGHT_WORDS_ALT = _join_terms(_BACKLIGHT_WORDS)
 _BACKLIGHT_OK_RE = re.compile(
-    r"(?:背光|灯光|指示灯|rgb).{0,4}"
+    rf"(?:{_BACKLIGHT_WORDS_ALT}).{{0,4}}"
     r"(?:正常|没问题|好的|亮的|是亮的|可以亮|能亮|没坏|不坏)|"
-    r"(?:不是|并非|并没有|并不是|不是因为).{0,2}(?:背光|灯光|指示灯|rgb)"
+    rf"(?:不是|并非|并没有|并不是|不是因为).{{0,2}}(?:{_BACKLIGHT_WORDS_ALT})"
 )
 _NEGATED_SYMPTOM_PREFIX_RE = re.compile(r"(?:不是|并非|并没有|并不是|不是因为|不算)$")
-_MIC_WORDS = SYMPTOM_PATTERNS[0][2]
+_MIC_WORDS = next(kws for _, label, kws in SYMPTOM_PATTERNS if label == "麦克风无声或收音异常")
 
 
 def _clause_has_positive_keyword(clause: str, keywords: tuple[str, ...]) -> bool:
@@ -282,7 +337,10 @@ AUDIO_SINGLE_SIDE_REPLY = (
 _SINGLE_SIDE_RE = re.compile(
     r"左耳|右耳|左边|右边|单耳|单侧|只有一边|就一边|仅一边|一边没声|一边不出声|一边听不"
 )
-_BOTH_SIDES_RE = re.compile(r"两边|双耳|两只|左右耳|左耳.*右耳|右耳.*左耳")
+BOTH_SIDES_CORE_TERMS: tuple[str, ...] = ("两边", "双耳", "两只")
+_BOTH_SIDES_RE = re.compile(
+    _join_patterns(_join_terms(BOTH_SIDES_CORE_TERMS), "左右耳", r"左耳.*右耳", r"右耳.*左耳")
+)
 
 
 def is_known_single_side_audio(text: str) -> bool:
@@ -320,62 +378,126 @@ _CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"键盘|键帽|键轴|机械键|背光|rgb|空格键|回车键|键位", re.I),
     ),
 )
-_FAST_ROUTE_EXCLUDE_RE = re.compile(
-    r"退货|退款|退钱|换货|退掉|退了|退回|能退|可以退|怎么退|想退|要退|申请退|"
+SNAPSHOT_CATEGORY_HINTS: dict[str, tuple[str, ...]] = {
+    "headphones": ("耳机", "左耳", "右耳", "耳麦", "降噪", "headphone", "earbud"),
+    "mice": ("鼠标", "滚轮", "左键", "右键", "dpi", "mouse"),
+    "keyboards": ("键盘", "轴体", "键帽", "空格键", "背光", "keyboard"),
+}
+
+# --- 2. 方案 B：分层快路由保守门禁（硬门禁共享 + 复杂长尾统一回退主 Agent） ---
+_PII_CALLBACK_TERMS: tuple[str, ...] = ("联系我", "回电", "打给我")
+_EXCLUDE_HANDOFF_AGENT_TERMS: tuple[str, ...] = ("人工", "客服", "真人", "换人", "投诉", "机器人")
+_EXCLUDE_MULTI_INTENT_PAT = (
+    r"顺便|还有|另外|以及|并且|而且|同时|问两个|两个问题|两件事|分别"
+)
+# 层 1：业务越界与敏感凭据门禁（退货/订单物流/商品政策/凭据，全快路由共享）
+_FAST_GATE_OOS_RE = re.compile(
+    r"退(?:货|款|钱|掉|了|回|个)|(?:能|可以|怎么|想|要|申请)退|换货|"
     r"无理由|不想要了|买错了|发错了|少发|漏发|破损|补发|赔|维修|寄修|返修|"
-    r"订单|单号|下单|查单|查一下单|我的单|帮我查|demo-|物流|快递|发货|签收|收货|"
-    r"到货|保修|质保|发票|售后政策|多少钱|价格|参数|推荐|买哪款|对比|介绍|"
-    r"有没有货|库存|支持吗|支不支持|能用吗|兼容吗|哪个好|怎么选|区别|"
-    r"人工|客服|真人|换人|投诉|机器人|结束了|不用了|取消|解决了|已解决|"
-    r"上次|之前|先前|此前|还是|仍然|又|再次|复发|说错了|说反了|讲错了|更正|纠正|"
-    r"不是.+而是|另外一个|另一个|顺便|还有|另外|以及|并且|而且|同时|"
-    r"问两个|两个问题|两件事|分别|"
-    r"如果|假如|假设|要是|万一|的话|若是|会不会|准备|打算|计划|"
-    r"他说|她说|朋友说|别人说|有人说|例如|比如|"
-    r"api_key|password|bearer |cookie|密码|支付密码|[“「『\"\n]",
+    r"订单|单号|下单|查单|查一下单|我的单|帮我查|demo-|物流|快递|发货|签收|收货|到货|"
+    r"保修|质保|发票|售后政策|多少钱|价格|参数|推荐|买哪款|对比|介绍|库存|哪个好|怎么选|区别|"
+    r"api_key|password|bearer |cookie|token|secret|密钥|验证码|银行卡|支付密码|密码",
     re.I,
 )
-_EXPLICIT_ENV_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("Windows 11", re.compile(r"windows\s*11|win\s*11", re.I)),
-    ("Windows 10", re.compile(r"windows\s*10|win\s*10", re.I)),
-    ("Windows", re.compile(r"windows(?!\s*(?:10|11))", re.I)),
-    ("macOS", re.compile(r"mac\s?os|macbook|苹果电脑", re.I)),
-    ("iOS", re.compile(r"ios|iphone|ipad|苹果手机", re.I)),
-    ("Android", re.compile(r"android|安卓", re.I)),
-    ("Linux", re.compile(r"linux", re.I)),
-    ("蓝牙", re.compile(r"蓝牙|bluetooth", re.I)),
-    ("USB接收器", re.compile(r"(?:usb\s*)?接收器|2\.4\s?g", re.I)),
-    ("有线", re.compile(r"有线|插线", re.I)),
-    ("USB", re.compile(r"(?<![a-z])usb(?!\s*(?:接收器|口?充电|线充电|充电))", re.I)),
-    ("无线", re.compile(r"无线", re.I)),
-    ("罗技", re.compile(r"罗技|logitech", re.I)),
-    ("雷蛇", re.compile(r"雷蛇|razer", re.I)),
-    ("海盗船", re.compile(r"海盗船|corsair", re.I)),
-    ("索尼", re.compile(r"索尼|sony", re.I)),
-    ("AirPods", re.compile(r"airpods", re.I)),
-    ("苹果", re.compile(r"苹果|apple", re.I)),
-    ("微软", re.compile(r"微软|microsoft|surface", re.I)),
-    ("樱桃", re.compile(r"樱桃|cherry", re.I)),
-    ("赛睿", re.compile(r"赛睿|steelseries", re.I)),
-    ("冰豹", re.compile(r"冰豹|roccat", re.I)),
-    ("Keychron", re.compile(r"keychron", re.I)),
-    ("IKBC", re.compile(r"ikbc", re.I)),
-    ("华为", re.compile(r"华为|huawei", re.I)),
-    ("小米", re.compile(r"小米|xiaomi", re.I)),
-    ("JBL", re.compile(r"(?<![a-z])jbl(?![a-z])", re.I)),
-    ("Bose", re.compile(r"(?<![a-z])bose(?![a-z])", re.I)),
-    ("森海塞尔", re.compile(r"森海塞尔|sennheiser", re.I)),
-    ("铁三角", re.compile(r"铁三角", re.I)),
-    ("漫步者", re.compile(r"漫步者", re.I)),
-    ("Akko", re.compile(r"(?<![a-z])akko(?![a-z])", re.I)),
-    ("Filco", re.compile(r"(?<![a-z])filco(?![a-z])", re.I)),
-    ("Ducky", re.compile(r"(?<![a-z])ducky(?![a-z])", re.I)),
-    ("VGN", re.compile(r"(?<![a-z])vgn(?![a-z])", re.I)),
-    ("达尔优", re.compile(r"达尔优", re.I)),
-    ("雷柏", re.compile(r"雷柏|rapoo", re.I)),
-    ("HyperX", re.compile(r"hyperx|极度未知", re.I)),
-    ("ROG", re.compile(r"(?<![a-z])rog(?![a-z])", re.I)),
-    ("华硕", re.compile(r"华硕", re.I)),
+# 层 2：非真实陈述与纠错门禁（假设/计划/引用/历史回溯/纠错/引号换行，全快路由共享）
+_FAST_GATE_NON_ACTUAL_RE = re.compile(
+    r"如果|假如|假设|要是|万一|的话|若是|准备|打算|计划|"
+    r"(?:他|她|他们|朋友|别人|有人|刚才|上次|之前)说|例如|比如|举例|引用|"
+    r"上次|之前|先前|此前|复发|(?:说|讲)[错反]了|更正|纠正|"
+    r"[“”‘’「」『』\"'\n]",
+    re.I,
+)
+# 层 3：疑问句门禁（主动人工与多轮补答/反馈/安全快路由共享；首轮故障问句允许问号）
+_FAST_GATE_INTERROGATIVE_RE = re.compile(
+    r"[？?]|吗|么|呢|是否|能否|能不能|可不可以|可以不|行不行|好不好|对不对|"
+    r"是不是|要不要|需不需要|怎么|如何|咋|为何|为什么|难道|干嘛|(?:什么|啥)意思|(?:哪里|在哪)看"
+)
+# 层 4：不确定与推测门禁（主动人工与多轮快路由共享，疑难句直接回退主 Agent）
+_FAST_GATE_UNCERTAINTY_RE = re.compile(
+    r"可能|大概|好像|应该|估计|也许|或许|似乎|仿佛|有点像|疑似|感觉像|"
+    r"不太确定|不确定|不知道|不清楚|错觉|忘[了记]|没注意|看不出|找不到"
+)
+# 各快路由极简增量门禁（仅保留各自特有边界）
+_FIRST_TURN_EXTRA_EXCLUDE_RE = re.compile(
+    _join_patterns(
+        _EXCLUDE_HANDOFF_AGENT_TERMS,
+        r"有没有货|支不支持|(?:支持|能用|兼容)吗|会不会",
+        r"结束了|不用了|取消|解决了|已解决",
+        r"还是|仍然|又|再次|不是.+而是|另一?个",
+        _EXCLUDE_MULTI_INTENT_PAT,
+    ),
+    re.I,
+)
+
+# --- 3. 环境词表（操作系统 / 连接方式 / 品牌 / 型号，单一来源） ---
+_OS_WINDOWS_FAMILY_PAT = r"windows|win\s?(?:10|11)"
+_OS_MACOS_PAT = r"mac\s?os|macbook|苹果电脑"
+_OS_IOS_BOUNDED_PAT = r"(?<![a-z])ios(?![a-z])|iphone|ipad|苹果手机"
+_OS_ANDROID_EXTRACT_PAT = r"android|安卓"
+_OS_ANDROID_KNOWN_PAT = r"android|安卓|鸿蒙"
+_OS_LINUX_BOUNDED_PAT = r"(?<![a-z])linux(?![a-z])"
+
+_OS_EXTRACTION_SPECS: tuple[tuple[str, str], ...] = (
+    ("Windows 11", r"windows\s*11|win\s*11"),
+    ("Windows 10", r"windows\s*10|win\s*10"),
+    ("Windows", r"windows(?!\s*(?:10|11))"),
+    ("macOS", _OS_MACOS_PAT),
+    ("iOS", _OS_IOS_BOUNDED_PAT),
+    ("Android", _OS_ANDROID_EXTRACT_PAT),
+    ("Linux", _OS_LINUX_BOUNDED_PAT),
+)
+_OS_FAMILY_SPECS: tuple[tuple[str, str], ...] = (
+    ("Windows", _OS_WINDOWS_FAMILY_PAT),
+    ("macOS", _OS_MACOS_PAT),
+    ("iOS", _OS_IOS_BOUNDED_PAT),
+    ("Android", _OS_ANDROID_KNOWN_PAT),
+    ("Linux", _OS_LINUX_BOUNDED_PAT),
+)
+_CONN_BLUETOOTH_PAT = r"蓝牙|bluetooth"
+_CONN_RECEIVER_PAT = r"(?:usb\s*)?接收器|2\.4\s?g"
+_CONN_WIRED_PAT = r"有线|插线"
+_CONN_USB_EXTRACT_PAT = r"(?<![a-z])usb(?!\s*(?:接收器|口?充电|线充电|充电))"
+_CONN_WIRELESS_PAT = r"无线"
+_CONN_EXTRACTION_SPECS: tuple[tuple[str, str], ...] = (
+    ("蓝牙", _CONN_BLUETOOTH_PAT),
+    ("USB接收器", _CONN_RECEIVER_PAT),
+    ("有线", _CONN_WIRED_PAT),
+    ("USB", _CONN_USB_EXTRACT_PAT),
+    ("无线", _CONN_WIRELESS_PAT),
+)
+_BRAND_SPECS: tuple[tuple[str, str], ...] = (
+    ("罗技", r"罗技|logitech"),
+    ("雷蛇", r"雷蛇|razer"),
+    ("海盗船", r"海盗船|corsair"),
+    ("索尼", r"索尼|sony"),
+    ("AirPods", r"airpods"),
+    ("苹果", r"苹果|apple"),
+    ("微软", r"微软|microsoft|surface"),
+    ("樱桃", r"樱桃|cherry"),
+    ("赛睿", r"赛睿|steelseries"),
+    ("冰豹", r"冰豹|roccat"),
+    ("Keychron", r"keychron"),
+    ("IKBC", r"ikbc"),
+    ("华为", r"华为|huawei"),
+    ("小米", r"小米|xiaomi"),
+    ("JBL", r"(?<![a-z])jbl(?![a-z])"),
+    ("Bose", r"(?<![a-z])bose(?![a-z])"),
+    ("森海塞尔", r"森海塞尔|sennheiser"),
+    ("铁三角", r"铁三角"),
+    ("漫步者", r"漫步者"),
+    ("Akko", r"(?<![a-z])akko(?![a-z])"),
+    ("Filco", r"(?<![a-z])filco(?![a-z])"),
+    ("Ducky", r"(?<![a-z])ducky(?![a-z])"),
+    ("VGN", r"(?<![a-z])vgn(?![a-z])"),
+    ("达尔优", r"达尔优"),
+    ("雷柏", r"雷柏|rapoo"),
+    ("HyperX", r"hyperx|极度未知"),
+    ("ROG", r"(?<![a-z])rog(?![a-z])"),
+    ("华硕", r"华硕"),
+)
+_EXPLICIT_ENV_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (label, re.compile(pattern, re.I))
+    for label, pattern in (*_OS_EXTRACTION_SPECS, *_CONN_EXTRACTION_SPECS, *_BRAND_SPECS)
 )
 _EXPLICIT_MODEL_CODE_RE = re.compile(
     r"(?<![a-z0-9-])(?:"
@@ -386,12 +508,29 @@ _EXPLICIT_MODEL_CODE_RE = re.compile(
     re.I,
 )
 _EXPLICIT_PRODUCT_LINE_RE = re.compile(r"(?<![a-z])(?:airpods|surface)(?![a-z])", re.I)
+_WIRELESS_RE = re.compile(_CONN_WIRELESS_PAT)
 _CONNECTION_KNOWN_RE = re.compile(
-    r"蓝牙|bluetooth|有线|插线|usb|2\.4\s?g|接收器|type-?c|3\.5", re.I
+    _join_patterns(
+        _CONN_BLUETOOTH_PAT,
+        _CONN_WIRED_PAT,
+        r"usb",
+        _CONN_RECEIVER_PAT,
+        r"type-?c",
+        r"3\.5",
+    ),
+    re.I,
 )
-_ENV_TOKEN_ALT = (
-    r"windows\s*(?:10|11)?|win\s*(?:10|11)|mac\s?os|macbook|苹果电脑|ios|iphone|ipad|"
-    r"苹果手机|android|安卓|linux|蓝牙|bluetooth|(?:usb\s*)?接收器|2\.4\s?g|有线|插线|usb|无线"
+_ENV_TOKEN_ALT = _join_patterns(
+    r"windows\s*(?:10|11)?|win\s*(?:10|11)",
+    _OS_MACOS_PAT,
+    _OS_IOS_BOUNDED_PAT,
+    _OS_ANDROID_EXTRACT_PAT,
+    _OS_LINUX_BOUNDED_PAT,
+    _CONN_BLUETOOTH_PAT,
+    _CONN_RECEIVER_PAT,
+    _CONN_WIRED_PAT,
+    r"usb",
+    _CONN_WIRELESS_PAT,
 )
 _ENV_NEGATION_PREFIX_RE = re.compile(
     r"(?:不是|非|并非|不用|没用|没有用|未用|从不用|从没用|没怎么用|不走|不连|没连|没有连|未连|"
@@ -401,15 +540,14 @@ _ENV_NEGATION_PREFIX_RE = re.compile(
     re.I,
 )
 _SYSTEM_KNOWN_RE = re.compile(
-    r"windows|win\s?(?:10|11)|mac\s?os|macbook|苹果电脑|iphone|ipad|ios|android|安卓|鸿蒙|linux",
+    _join_patterns(*(pattern for _, pattern in _OS_FAMILY_SPECS)),
     re.I,
 )
 _MODEL_KNOWN_RE = re.compile(
-    r"罗技|logitech|雷蛇|razer|海盗船|corsair|索尼|sony|苹果|apple|airpods|"
-    r"微软|microsoft|surface|樱桃|cherry|赛睿|steelseries|roccat|冰豹|"
-    r"华为|huawei|小米|xiaomi|jbl|bose|森海塞尔|sennheiser|铁三角|漫步者|"
-    r"ikbc|keychron|akko|filco|ducky|vgn|达尔优|雷柏|rapoo|hyperx|极度未知|"
-    r"rog|华硕|(?<![a-z0-9-])(?:g\d{3}|mx\s?\w+|k\d{2,4}|wh-\w+|wf-\w+)(?![a-z0-9-])",
+    _join_patterns(
+        *(pattern for _, pattern in _BRAND_SPECS),
+        r"(?<![a-z0-9-])(?:g\d{3}|mx\s?\w+|k\d{2,4}|wh-\w+|wf-\w+)(?![a-z0-9-])",
+    ),
     re.I,
 )
 _LOW_RISK_CLARIFY_SLOTS: dict[str, tuple[str, ...]] = {
@@ -427,56 +565,45 @@ _LOW_RISK_CLARIFY_SLOTS: dict[str, tuple[str, ...]] = {
     "充电异常/续航衰减": ("model",),
 }
 
+# --- 4. PII / 联系方式词表（单一来源） ---
+_PII_PHONE_LABEL_PAT = r"手机号|手机号码|电话号|电话号码|联系电话|联系方式"
+_PII_ID_HINT_PAT = r"身份证|证件号|护照号|银行卡"
+_PII_ID_VALUE_LABEL_PAT = r"身份证号?|证件号?|护照号?|银行卡号?"
+_PII_WECHAT_ALIAS_PAT = r"(?<![a-z])(?:vx|wx|wechat)(?![a-z])"
+_PII_QQ_HINT_PAT = r"qq号|企鹅号"
+_PII_QQ_VALUE_LABEL_PAT = r"(?<![a-z])(?:qq号?|企鹅号)"
+_PII_ADDRESS_LABEL_PAT = r"收货地址|收件地址|寄件地址|家庭地址|联系地址|收件人|联系人"
 
 _CONTACT_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)(?<![a-z0-9._%+-])[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}"),
     re.compile(r"(?<![\da-zA-Z])(?:\+?86[- ]?)?1[3-9]\d[- ]?\d{4}[- ]?\d{4}(?![\da-zA-Z])"),
     re.compile(r"(?<![\da-zA-Z])0\d{2,3}[- ]?\d{7,8}(?![\da-zA-Z])"),
     re.compile(
-        r"(?i)(?:身份证号?|证件号?|护照号?|银行卡号?)\s*(?:[:：=]|是|为)?\s*"
+        rf"(?i)(?:{_PII_ID_VALUE_LABEL_PAT})\s*(?:[:：=]|是|为)?\s*"
         r"[a-z]{0,2}\d[\da-z -]{4,22}[\da-z]"
     ),
-    re.compile(
-        r"(?:手机号|手机号码|电话号|电话号码|联系电话|联系方式)\s*(?:[:：=]|是|为)?\s*"
-        r"\+?\d[\d -]{5,20}\d"
-    ),
+    re.compile(rf"(?:{_PII_PHONE_LABEL_PAT})\s*(?:[:：=]|是|为)?\s*\+?\d[\d -]{{5,20}}\d"),
     re.compile(r"(?:手机|电话)\s*[:：=]\s*\+?\d[\d -]{5,20}\d"),
-    re.compile(
-        r"(?i)(?:微信号?|(?<![a-z])(?:vx|wx|wechat)(?![a-z]))\s*(?:[:：=]|是|为)?\s*"
-        r"[a-z0-9_-]{5,24}"
-    ),
-    re.compile(r"(?i)(?<![a-z])(?:qq号?|企鹅号)\s*(?:[:：=]|是|为)?\s*\d{5,12}(?!\d)"),
-    re.compile(
-        r"(?:收货地址|收件地址|寄件地址|家庭地址|联系地址|地址|收件人|联系人)"
-        r"\s*[:：=]\s*[^，,。！？!?;；\n\"\\]{1,60}"
-    ),
+    re.compile(rf"(?i)(?:微信号?|{_PII_WECHAT_ALIAS_PAT})\s*(?:[:：=]|是|为)?\s*[a-z0-9_-]{{5,24}}"),
+    re.compile(rf"(?i){_PII_QQ_VALUE_LABEL_PAT}\s*(?:[:：=]|是|为)?\s*\d{{5,12}}(?!\d)"),
+    re.compile(rf"(?:{_PII_ADDRESS_LABEL_PAT}|地址)\s*[:：=]\s*[^，,。！？!?;；\n\"\\]{{1,60}}"),
     re.compile(r"(?<![\da-zA-Z])\d{8,}[Xx]?(?![\da-zA-Z])"),
 )
 _CONTACT_HINT_RE = re.compile(
-    r"(?i)微信号|(?<![a-z])(?:vx|wx|wechat)(?![a-z])|qq号|企鹅号|加微信|加我微信|"
-    r"加qq|加我qq|手机号|手机号码|电话号|电话号码|联系电话|联系方式|身份证|证件号|"
-    r"护照号|银行卡|收货地址|收件地址|寄件地址|家庭地址|联系地址|收件人|联系人|"
-    r"联系我|回电|打给我"
+    rf"(?i)微信号|{_PII_WECHAT_ALIAS_PAT}|{_PII_QQ_HINT_PAT}|加微信|加我微信|"
+    rf"加qq|加我qq|{_PII_PHONE_LABEL_PAT}|{_PII_ID_HINT_PAT}|"
+    rf"{_PII_ADDRESS_LABEL_PAT}|{_join_terms(_PII_CALLBACK_TERMS)}"
 )
 _EXTERNAL_CODE_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2,}-[A-Z0-9]+-[A-Z0-9-]{2,}")
 _HANDOFF_SPLIT_RE = re.compile(r"[，,。！？!?;；、]+")
-_HANDOFF_EXCLUDE_RE = re.compile(
-    r"[？?]|吗|么|呢|是否|能不能|可不可以|可以吗|可以不|行不行|行吗|好不好|好吗|对不对|对吗|"
-    r"能不|怎么转|如何转|有没有人工|有人工吗|是不是|要不要|需不需要|难道|干嘛|为什么|为何|"
-    r"如果|假如|假设|要是|万一|的话|若是|除非|否则|不然|或者|等会|待会|一会|稍后|回头|"
-    r"不行再|没用再|解决不了再|实在不行|可能|大概|或许|也许|考虑|打算|准备|计划|"
-    r"他说|她说|他们说|朋友说|别人说|有人说|例如|比如|举例|引用|刚才说|上次说|之前说|"
-    r"退货|退款|退钱|换货|退掉|退了|退回|退个|申请退|能退|可以退|怎么退|想退|要退|"
-    r"无理由|不想要了|买错了|发错了|少发|漏发|补发|赔|维修|寄修|返修|"
-    r"订单|单号|下单|查单|我的单|帮我查|查一下|查下|demo-|物流|快递|发货|签收|收货|到货|"
-    r"保修|质保|发票|售后政策|多少钱|价格|参数|推荐|买哪款|对比|介绍|库存|"
-    r"顺便|还有|另外|以及|并且|而且|同时|问两个|两个问题|两件事|分别|投诉|"
-    r"取消|修改|改地址|换地址|删除|注销|账号|密码|"
-    r"帮我看|看看|看下|告诉我|怎么解决|怎么办|咋办|咋整|怎么修|如何处理|怎么用|怎么连|"
-    r"怎么配对|怎么开|怎么关|怎么调|怎么设置|问一下|问下|咨询一下|先排查|先试试|自己先|"
-    r"上次|之前|先前|此前|还是|仍然|又|再次|复发|说错了|说反了|讲错了|更正|纠正|"
-    r"解决了|已解决|恢复正常|结束咨询|不退了|联系我|回电|打给我|"
-    r"[“”‘’「」『』\"'\n]",
+_HANDOFF_EXTRA_EXCLUDE_RE = re.compile(
+    _join_patterns(
+        r"除非|否则|不然|或者|等会|待会|一会|稍后|回头|不行再|没用再|解决不了再|实在不行|考虑",
+        r"先排查|先试试|自己先|帮我看|看[看下]|告诉我|问一?下|咨询一下|查一?下|有没有人工|能不",
+        r"投诉|取消|修改|[改换]地址|删除|注销|账号|还是|仍然|又|再次|解决了|已解决|恢复正常|结束咨询",
+        _EXCLUDE_MULTI_INTENT_PAT,
+        _PII_CALLBACK_TERMS,
+    ),
     re.I,
 )
 _HANDOFF_NEGATION_RE = re.compile(
@@ -549,12 +676,38 @@ def has_positive_term(text: str, term: str) -> bool:
     return _has_positive_env(text, re.compile(re.escape(token), re.I))
 
 
+def _passes_fast_route_gate(
+    src: str,
+    *,
+    include_interrogative: bool = False,
+    include_uncertainty: bool = False,
+    extra_excludes: tuple[re.Pattern[str], ...] = (),
+) -> bool:
+    """统一快路由保守门禁：命中 PII、业务越界、非真实陈述或疑难特征即返回 False 回退主 Agent。"""
+    if (
+        contains_contact_or_pii(src)
+        or _FAST_GATE_OOS_RE.search(src)
+        or _FAST_GATE_NON_ACTUAL_RE.search(src)
+    ):
+        return False
+    if include_interrogative and _FAST_GATE_INTERROGATIVE_RE.search(src):
+        return False
+    if include_uncertainty and _FAST_GATE_UNCERTAINTY_RE.search(src):
+        return False
+    return not any(pattern.search(src) for pattern in extra_excludes)
+
+
 def match_explicit_handoff_request(text: str) -> bool:
     """极保守识别首轮明确主动转人工表达；否定、条件、引用、疑问与混合意图均返回 False。"""
     src = (text or "").strip()
     if not (2 <= len(src) <= 120):
         return False
-    if _HANDOFF_EXCLUDE_RE.search(src):
+    if not _passes_fast_route_gate(
+        src,
+        include_interrogative=True,
+        include_uncertainty=True,
+        extra_excludes=(_HANDOFF_EXTRA_EXCLUDE_RE,),
+    ):
         return False
     clauses = [clause.strip() for clause in _HANDOFF_SPLIT_RE.split(src) if clause.strip()]
     if not clauses or len(clauses) > 4:
@@ -669,7 +822,8 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("anc_mode", re.compile(r"降噪还是通透|通透模式|降噪模式|耳塞是否贴合")),
     ("charge_cable", re.compile(r"原装充电线|原装线|换.*充电线|常规充电口")),
 )
-_TRIED_CLAUSE_SPLIT_RE = re.compile(r"[，,。！？!?;；\n]+")
+# --- 5. 尝试标记、结果反馈、澄清前缀与中间件短句词表（单一来源） ---
+_TRIED_CLAUSE_SPLIT_RE = re.compile(_SENTENCE_BREAK_CLASS)
 _TRIED_MARKER_RE = re.compile(
     r"已经|已(?=确认|检查|排查|试|换|调|插|重|配对|直连|拔|清)|刚才|刚刚|"
     r"刚(?=换|重|插|试|查|确认|配对|直连)|试过|试了|检查过|检查了|查过|调过|"
@@ -679,7 +833,69 @@ _EXPLICIT_BATTERY_VERIFIED_RE = re.compile(
     r"电量(?:正常|充足|满|够用|没问题)|满电|充满电|电池(?:正常|已经换新|刚换|换新了)|"
     r"换(?:过|了)?(?:新)?电池"
 )
-_UNTRIED_PREFIX_RE = re.compile(r"还没|尚未|没试过|没检查|未检查|没有检查|没有试|没试|未试")
+_UNTRIED_CORE_TERMS: tuple[str, ...] = ("还没", "尚未", "没试", "没检查", "未检查", "没有检查")
+_UNTRIED_EXTRA_TERMS: tuple[str, ...] = ("没有试", "未试")
+_UNTRIED_PREFIX_RE = re.compile(_join_terms((*_UNTRIED_CORE_TERMS, *_UNTRIED_EXTRA_TERMS)))
+
+_ALL_DONE_TERMS: tuple[str, ...] = (
+    "都试过",
+    "都试了",
+    "全试过",
+    "全试了",
+    "全做了",
+    "照着做了",
+    "照着做完",
+    "按你说的试",
+    "按刚才的试",
+    "刚才那个试",
+    "刚才的都试",
+    "前面说的都试",
+    "步骤都试",
+    "方案无效",
+)
+_OUTCOME_REPORTED_EXTRA_TERMS: tuple[str, ...] = (
+    "试过了",
+    "试了没用",
+    "试了还是",
+    "试了都不行",
+    "不管用",
+    "没用",
+    "无效",
+)
+ALL_DONE_RE = re.compile(_join_terms(_ALL_DONE_TERMS))
+OUTCOME_REPORTED_RE = re.compile(_join_terms((*_ALL_DONE_TERMS, *_OUTCOME_REPORTED_EXTRA_TERMS)))
+
+CLARIFY_PREFIX_RE = re.compile(r"^(?:还需要确认|请确认|请问|需核对的条件)[：:，, ]*")
+CLARIFY_FIELD_PREFIX_RE = re.compile(r"^(?:还需要确认|请确认|请问)[：:，, ]*")
+QUESTION_SPLIT_RE = re.compile(r"[？?]")
+
+# 中间件确定性短句控制词表（与 tool_policy.before_model 共享）
+END_CONSULTATION_PHRASES: frozenset[str] = frozenset(
+    {"不用了", "结束咨询", "结束本次咨询", "不需要帮助了"}
+)
+CANCEL_RETURN_PHRASES: frozenset[str] = frozenset(
+    {"不退了", "不用退货了", "不退货了", "取消退货", "取消退货申请"}
+)
+UNRESOLVED_QUALITY_SHORT_PHRASES: frozenset[str] = frozenset(
+    {
+        "未解决",
+        "没有解决",
+        "没解决",
+        "不管用",
+        "没用",
+        "无效",
+        "还是没声音",
+        "仍然没声音",
+        "还是没有声音",
+        "还是不行",
+        "还是不响",
+        "试了没用",
+        "方案无效",
+    }
+)
+EXPLICIT_HANDOFF_SHORT_PHRASES: frozenset[str] = frozenset(
+    {"转人工", "人工客服", "找客服", "请转人工"}
+)
 
 
 def extract_action_spans(text: str) -> tuple[tuple[int, int, str], ...]:
@@ -734,29 +950,27 @@ def extract_tried_actions(statements: Collection[str]) -> frozenset[str]:
     return frozenset(actions)
 
 
-_FOLLOWUP_COMMON_EXCLUDE_RE = re.compile(
-    r"[？?]|吗|么|呢|是否|能不能|可不可以|怎么|如何|为什么|为何|啥意思|什么意思|哪里看|在哪看|"
-    r"人工|客服|真人|换人|投诉|机器人|转接|"
-    r"退货|退款|退钱|换货|退掉|退了|退回|退个|申请退|能退|可以退|想退|要退|"
-    r"无理由|不想要了|买错了|发错了|少发|漏发|破损|补发|赔|维修|寄修|返修|"
-    r"订单|单号|下单|查单|我的单|帮我查|demo-|物流|快递|发货|签收|收货|到货|"
-    r"保修|质保|发票|售后政策|多少钱|价格|参数|推荐|买哪款|对比|介绍|库存|"
-    r"哪个好|怎么选|区别|"
-    r"解决了|已解决|恢复正常|正常了|不用了|结束咨询|不退了|取消|"
-    r"不是|并非|没用过|不用|没有用|未用|不走|不连|没连|不支持|"
-    r"说错了|说反了|讲错了|更正|纠正|换个|换一个|另外一个|另一个|顺便|还有个|再问|新问题|"
-    r"上次|之前|先前|此前|复发|不知道|不清楚|不确定|忘了|忘记|没注意|看不出|找不到|"
-    r"如果|假如|假设|要是|万一|的话|若是|可能|大概|好像|应该|估计|也许|准备|打算|计划|"
-    r"他说|她说|朋友说|别人说|有人说|例如|比如|"
-    r"api_key|password|bearer |cookie|密码|支付密码|[“”‘’「」『』\"'\n]",
+_FOLLOWUP_EXTRA_EXCLUDE_RE = re.compile(
+    _join_patterns(
+        _EXCLUDE_HANDOFF_AGENT_TERMS,
+        r"转接|解决了|已解决|恢复正常|正常了|不用了|结束咨询|取消",
+        r"不是|并非|没用过|不用|没有用|未用|不走|不连|没连|不支持",
+        r"(?:换一?|另一)个|顺便|还有个|再问|新问题",
+    ),
     re.I,
 )
 _CLARIFY_EXTRA_EXCLUDE_RE = re.compile(
-    r"试过|试了|没用|无效|不管用|还是|仍然|好了|还没|尚未|没试|没检查|未检查|没有检查"
+    _join_patterns(
+        ("试过", "试了", "没用", "无效", "不管用", "还是", "仍然", "好了"),
+        _UNTRIED_CORE_TERMS,
+    )
 )
 _FEEDBACK_EXTRA_EXCLUDE_RE = re.compile(
-    r"还没|尚未|没试|没检查|未检查|没有检查|没有试|未试|"
-    r"(?:已经|现在|终于)?(?:变好了|修好了|好了)(?=$|[，,。！!])"
+    _join_patterns(
+        _UNTRIED_CORE_TERMS,
+        _UNTRIED_EXTRA_TERMS,
+        r"(?:已经|现在|终于)?(?:变好了|修好了|好了)(?=$|[，,。！!])",
+    )
 )
 _UNRESOLVED_FEEDBACK_RE = re.compile(
     r"还是|仍然|仍旧|依然|依旧|没声音|没有声音|无声|不出声|听不见|听不到|不响|"
@@ -764,16 +978,14 @@ _UNRESOLVED_FEEDBACK_RE = re.compile(
     r"乱跳|回滚|连击|双击|串键|卡顿|漂移|杂音|电流声"
 )
 _SAFETY_FOLLOWUP_EXTRA_EXCLUDE_RE = re.compile(
-    r"似乎|仿佛|有点像|疑似|感觉像|会不会|是不是|算不算|正常不|不太确定|错觉|"
-    r"设想|假定|以后|将来|未来|待会儿|等会儿|"
-    r"朋友|同事|别人|人家|他人|家人|室友|同学|网上|评论|评测|听说|"
-    r"说明书|上面写|写着|举例|比方|"
-    r"token|secret|密钥|验证码|银行卡|"
-    r"两件事|两个问题|另外|此外|还有一|再顺便|顺带|同时问|另买|新买的|"
-    r"别的(?:耳机|鼠标|键盘|设备)|其他(?:耳机|鼠标|键盘|设备)|"
-    r"换了?(?:一只|一副|一台|一件|个新)|"
-    r"(?:没有|没|不|未|无|并非|不算|谈不上)[^，,。！？!?;；]{0,6}"
-    r"(?:烫|发热|过热|鼓包|冒烟|焦味|异味|漏液|进水|起火|漏电|触电)",
+    _join_patterns(
+        r"会不会|算不算|正常不|设想|假定|以后|将来|未来|待会儿|等会儿",
+        r"朋友|同事|别人|人家|他人|家人|室友|同学|网上|评论|评测|听说|说明书|上面写|写着|比方",
+        r"两件事|两个问题|另外|此外|还有一|再顺便|顺带|同时问|另买|新买的",
+        r"(?:别的|其他)(?:耳机|鼠标|键盘|设备)|换了?(?:一只|一副|一台|一件|个新)",
+        rf"(?:{_join_terms(_SAFETY_NEGATION_PREFIX_TERMS)})[^，,。！？!?;；]{{0,6}}"
+        rf"(?:{_join_terms(_SAFETY_NEGATED_STEMS)})",
+    ),
     re.I,
 )
 
@@ -785,10 +997,11 @@ def match_followup_safety_risk(text: str, active_category: str) -> bool:
         return False
     if not has_safety_risk_term(src):
         return False
-    if (
-        contains_contact_or_pii(src)
-        or _FOLLOWUP_COMMON_EXCLUDE_RE.search(src)
-        or _SAFETY_FOLLOWUP_EXTRA_EXCLUDE_RE.search(src)
+    if not _passes_fast_route_gate(
+        src,
+        include_interrogative=True,
+        include_uncertainty=True,
+        extra_excludes=(_FOLLOWUP_EXTRA_EXCLUDE_RE, _SAFETY_FOLLOWUP_EXTRA_EXCLUDE_RE),
     ):
         return False
     other_cats = [
@@ -857,11 +1070,11 @@ def match_clarification_answer(
     src = (text or "").strip()
     if active_category not in {"headphones", "mice", "keyboards"} or not (1 <= len(src) <= 160):
         return None
-    if (
-        contains_contact_or_pii(src)
-        or has_safety_risk_term(src)
-        or _FOLLOWUP_COMMON_EXCLUDE_RE.search(src)
-        or _CLARIFY_EXTRA_EXCLUDE_RE.search(src)
+    if has_safety_risk_term(src) or not _passes_fast_route_gate(
+        src,
+        include_interrogative=True,
+        include_uncertainty=True,
+        extra_excludes=(_FOLLOWUP_EXTRA_EXCLUDE_RE, _CLARIFY_EXTRA_EXCLUDE_RE),
     ):
         return None
     other_cats = [
@@ -897,11 +1110,11 @@ def match_environment_supplement(
     src = (text or "").strip()
     if active_category not in {"headphones", "mice", "keyboards"} or not (1 <= len(src) <= 160):
         return None
-    if (
-        contains_contact_or_pii(src)
-        or has_safety_risk_term(src)
-        or _FOLLOWUP_COMMON_EXCLUDE_RE.search(src)
-        or _CLARIFY_EXTRA_EXCLUDE_RE.search(src)
+    if has_safety_risk_term(src) or not _passes_fast_route_gate(
+        src,
+        include_interrogative=True,
+        include_uncertainty=True,
+        extra_excludes=(_FOLLOWUP_EXTRA_EXCLUDE_RE, _CLARIFY_EXTRA_EXCLUDE_RE),
     ):
         return None
     other_cats = [
@@ -921,12 +1134,8 @@ def match_environment_supplement(
     return env[:200]
 
 
-_OS_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("Windows", re.compile(r"windows|win\s?(?:10|11)", re.I)),
-    ("macOS", re.compile(r"mac\s?os|macbook|苹果电脑", re.I)),
-    ("iOS", re.compile(r"(?<![a-z])ios(?![a-z])|iphone|ipad|苹果手机", re.I)),
-    ("Android", re.compile(r"android|安卓|鸿蒙", re.I)),
-    ("Linux", re.compile(r"(?<![a-z])linux(?![a-z])", re.I)),
+_OS_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (name, re.compile(pattern, re.I)) for name, pattern in _OS_FAMILY_SPECS
 )
 _OS_CONDITIONAL_PREFIX_RE = re.compile(
     r"(?:如果|若|假如|假设|要是)(?:你|您)?(?:当前|现在)?"
@@ -971,11 +1180,11 @@ def match_troubleshooting_feedback(
     src = (text or "").strip()
     if active_category not in {"headphones", "mice", "keyboards"} or not (2 <= len(src) <= 160):
         return False
-    if (
-        contains_contact_or_pii(src)
-        or has_safety_risk_term(src)
-        or _FOLLOWUP_COMMON_EXCLUDE_RE.search(src)
-        or _FEEDBACK_EXTRA_EXCLUDE_RE.search(src)
+    if has_safety_risk_term(src) or not _passes_fast_route_gate(
+        src,
+        include_interrogative=True,
+        include_uncertainty=True,
+        extra_excludes=(_FOLLOWUP_EXTRA_EXCLUDE_RE, _FEEDBACK_EXTRA_EXCLUDE_RE),
     ):
         return False
     other_cats = [
@@ -998,7 +1207,7 @@ def match_single_category_quality(text: str) -> tuple[str, str] | None:
     src = (text or "").strip()
     if not (2 <= len(src) <= 200):
         return None
-    if _FAST_ROUTE_EXCLUDE_RE.search(src) or contains_contact_or_pii(src):
+    if not _passes_fast_route_gate(src, extra_excludes=(_FIRST_TURN_EXTRA_EXCLUDE_RE,)):
         return None
     matched = [cat for cat, pattern in _CATEGORY_PATTERNS if pattern.search(src)]
     if len(matched) != 1:
@@ -1030,7 +1239,7 @@ def pick_low_risk_clarification(
         elif slot == "connection":
             if _has_positive_env(low, _CONNECTION_KNOWN_RE):
                 continue
-            if _has_positive_env(low, re.compile(r"无线")):
+            if _has_positive_env(low, _WIRELESS_RE):
                 question = f"这款{cat_noun}目前是用蓝牙还是 USB 接收器连接的？"
             elif category == "keyboards":
                 question = "这款键盘目前是通过有线、蓝牙还是 USB 接收器连接的？"
