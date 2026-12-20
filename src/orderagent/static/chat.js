@@ -177,9 +177,9 @@ function productPoints(product) {
 
 function productTile(product) {
   const card = el("article", "product");
-  card.tabIndex = 0;
-  card.setAttribute("role", "button");
-  card.setAttribute("aria-label", `${product.brand} ${product.name}`);
+  const open = el("button", "product-open");
+  open.type = "button";
+  open.setAttribute("aria-label", `${product.brand} ${product.name}`);
   const visual = el("div", `product-visual ${palette(product.brand)}`);
   visual.append(icon(product.category, "art"), el("span", "product-tag", product.category_name));
   const body = el("div", "product-body");
@@ -187,6 +187,9 @@ function productTile(product) {
   brand.append(icon("store", "ic tiny"), document.createTextNode(storeName(product.brand)));
   const points = el("div", "product-points");
   productPoints(product).forEach(point => points.append(el("span", "", point)));
+  body.append(brand, el("div", "product-name", product.name), points);
+  open.append(visual, body);
+  open.addEventListener("click", () => openProduct(product));
   const foot = el("div", "product-foot");
   const price = el("div", "price", formatPrice(product));
   price.append(el("span", "price-note", "历史参考价"));
@@ -194,12 +197,9 @@ function productTile(product) {
   ask.type = "button";
   ask.title = "咨询店铺客服";
   ask.append(icon("chat"), el("span", "", "问客服"));
-  ask.addEventListener("click", event => { event.stopPropagation(); openChat({brand: product.brand, product}); });
+  ask.addEventListener("click", () => openChat({brand: product.brand, product}));
   foot.append(price, ask);
-  body.append(brand, el("div", "product-name", product.name), points, foot);
-  card.append(visual, body);
-  card.addEventListener("click", () => openProduct(product));
-  card.addEventListener("keydown", event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openProduct(product); } });
+  card.append(open, foot);
   return card;
 }
 
@@ -346,6 +346,7 @@ function renderAuth(session) {
   authenticated = session.authenticated;
   $("#login-trigger").hidden = authenticated;
   $("#user-menu").hidden = !authenticated;
+  $("#history-toggle").disabled = !authenticated;
   $("#profile-name").textContent = authenticated ? session.username : "用户";
   $("#avatar").textContent = authenticated ? (session.username || "U").replace(/^demo_/, "").slice(0, 1).toUpperCase() : "U";
 }
@@ -471,14 +472,18 @@ function orderCard(card) {
   [["发货", card.shipping_status], ["物流", card.logistics_status], ["运单号", card.tracking_number || "暂无"], ["售后", card.after_sales_progress]]
     .filter(([, value]) => value)
     .forEach(([key, value]) => rows.append(el("dt", "", key), el("dd", "", value)));
-  const items = el("ul", "card-items");
-  (card.items || []).forEach(item => {
-    const li = el("li");
-    li.append(el("span", "", item.name || item.model), el("small", "", `${item.model || ""} × ${item.quantity || 1}`));
-    items.append(li);
-  });
   const foot = el("p", "card-foot", `${card.synthetic ? "模拟订单 · " : ""}快照时间 ${card.snapshot_at ? new Date(card.snapshot_at).toLocaleString("zh-CN", {hour12: false}) : "未知"}，非平台实时数据`);
-  box.append(head, rows, items, foot);
+  box.append(head, rows);
+  if (Array.isArray(card.items) && card.items.length > 0) {
+    const items = el("ul", "card-items");
+    card.items.forEach(item => {
+      const li = el("li");
+      li.append(el("span", "", item.name || item.model), el("small", "", `${item.model || ""} × ${item.quantity || 1}`));
+      items.append(li);
+    });
+    box.append(items);
+  }
+  box.append(foot);
   return box;
 }
 
@@ -582,7 +587,8 @@ function renderConversation(snapshot) {
   conversation = snapshot.conversation;
   writable = snapshot.writable;
   storedMessages = snapshot.messages;
-  if (storedMessages.length) activeStore = storeOf(conversation.id);
+  const boundStore = readStoreMap()[conversation.id];
+  if (storedMessages.length || typeof boundStore === "string") activeStore = storeOf(conversation.id);
   renderStoreHeader();
   renderMessages();
   const human = conversation.channel === "human" && conversation.status !== "closed";
@@ -621,9 +627,16 @@ async function loadHistory(reset = false) {
   const seq = ++historySeq;
   if (reset) {
     historyOffset = 0;
-    historyList.replaceChildren();
+    historyList.replaceChildren(el("p", "history-empty", "正在加载历史咨询…"));
+    $("#history-more").hidden = true;
   }
-  const data = await request(`/api/conversations?offset=${historyOffset}&limit=20`);
+  let data;
+  try {
+    data = await request(`/api/conversations?offset=${historyOffset}&limit=20`);
+  } catch (error) {
+    if (reset && seq === historySeq) historyList.replaceChildren();
+    throw error;
+  }
   if (seq !== historySeq) return;
   if (reset) {
     historyOffset = 0;
@@ -635,9 +648,10 @@ async function loadHistory(reset = false) {
     button.type = "button";
     button.dataset.id = item.id;
     const logo = el("span", "store-logo");
+    logo.setAttribute("aria-hidden", "true");
     storeLogo(logo, brand);
     const text = el("span", "history-text");
-    text.append(el("strong", "", storeName(brand)), el("span", "history-title", item.title));
+    text.append(el("span", "history-store", storeName(brand)), el("span", "history-title", item.title));
     const meta = el("span", "history-meta");
     meta.append(el("span", `status-badge status-${item.status}`, statuses[item.status] || item.status), el("time", "", formatTime(item.updated_at)));
     button.append(logo, text, meta);
@@ -650,6 +664,8 @@ async function loadHistory(reset = false) {
         activeStore = storeOf(item.id);
         contextProduct = null;
         renderConversation(snapshot);
+        input.value = "";
+        input.dispatchEvent(new Event("input"));
         setHistoryPanel(false);
       } catch (error) {
         if (error.status === 401) {
@@ -763,9 +779,13 @@ $("#forget-memory").addEventListener("click", async () => {
   setBusy(true);
   let connected = true;
   try {
-    const result = await request("/api/memory/forget", {confirm: "forget_my_memory"});
-    window.alert(result.recomputed ? "长期记忆已清除，请重新登录。" : "长期记忆已清除，经验统计待管理员重新分析。");
-    window.location.reload();
+    await request("/api/memory/forget", {confirm: "forget_my_memory"});
+    authenticated = false;
+    activeStore = PLATFORM;
+    contextProduct = null;
+    setDrawer(false);
+    connected = await connect();
+    if (connected) toast("长期记忆已清除，请重新登录。");
   } catch (error) {
     if (error.status === 401) connected = await connect();
     toast(error.message);
@@ -802,9 +822,10 @@ $("#hero-service").addEventListener("click", () => openChat({brand: PLATFORM}));
 $("#chat-close").addEventListener("click", () => setDrawer(false));
 $("#drawer-backdrop").addEventListener("click", () => setDrawer(false));
 $("#history-toggle").addEventListener("click", async () => {
+  if (!authenticated) return;
   const open = $("#history-panel").hidden;
   setHistoryPanel(open);
-  if (open && authenticated && !busy) {
+  if (open && !busy) {
     try { await loadHistory(true); } catch (error) {
       if (error.status === 401) {
         const connected = await connect();
@@ -974,7 +995,12 @@ document.querySelectorAll(".suggestion").forEach(button => {
 });
 document.addEventListener("keydown", event => {
   if (event.key !== "Escape") return;
-  if (!$("#login-panel").hidden) { pendingChat = null; closeModal("#login-panel"); }
+  if (!$("#user-dropdown").hidden) {
+    $("#user-dropdown").hidden = true;
+    $("#user-chip").setAttribute("aria-expanded", "false");
+    $("#user-chip").focus();
+  }
+  else if (!$("#login-panel").hidden) { pendingChat = null; closeModal("#login-panel"); }
   else if (!$("#product-modal").hidden) closeModal("#product-modal");
   else if (!$("#history-panel").hidden) setHistoryPanel(false);
   else setDrawer(false);

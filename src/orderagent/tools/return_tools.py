@@ -37,6 +37,24 @@ from orderagent.tools.support_tools import support_reply, transfer_support
 CST = timezone(timedelta(hours=8))
 
 
+def _format_missing_questions(items: list[str]) -> str:
+    """合并多项待补充问题，去掉项尾标点以免出现“？、”并保留问句或句末标点。"""
+    cleaned: list[str] = []
+    has_question = False
+    for raw in items:
+        text = raw.strip()
+        if not text:
+            continue
+        if text.rstrip("。").endswith(("？", "?")):
+            has_question = True
+        stripped = text.rstrip("？?。").strip()
+        if stripped:
+            cleaned.append(stripped)
+    if not cleaned:
+        return ""
+    return "、".join(cleaned) + ("？" if has_question else "。")
+
+
 def return_handoff(
     state: dict,
     context: ToolContext | None,
@@ -864,7 +882,8 @@ def create_return_tool(
                 return handoff(f"{code}：{RAG_ERROR_MESSAGES.get(code, '售后规则知识服务异常')}")
             if rule and rule.source.get("handling") == "clarify" and rule.missing_information:
                 return finish(
-                    "已找到相关退货规则，还需补充：" + "、".join(rule.missing_information),
+                    "已找到相关退货规则，还需补充："
+                    + _format_missing_questions(rule.missing_information),
                     "collecting",
                     missing_fields=rule.missing_information,
                 )

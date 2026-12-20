@@ -4,10 +4,10 @@
   --surface: #ffffff;
   --ink: #15171c;
   --ink-2: #4a4e57;
-  --muted: #8a8e97;
+  --muted: #666b75;
   --line: #e7e5df;
-  --accent: #ff5a2c;
-  --accent-ink: #d9441b;
+  --accent: #d44015;
+  --accent-ink: #b83712;
   --accent-soft: #fff0ea;
   --ok: #16a34a;
   --warn: #b45309;
@@ -120,18 +120,19 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 
 /* 商品卡 */
 .product-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 18px; }
-.product { display: flex; flex-direction: column; background: var(--surface); border-radius: var(--radius); overflow: hidden; box-shadow: var(--shadow); transition: transform .25s, box-shadow .25s; text-align: left; border: 0; padding: 0; }
+.product { display: flex; flex-direction: column; background: var(--surface); border-radius: var(--radius); overflow: hidden; box-shadow: var(--shadow); transition: transform .25s, box-shadow .25s; }
 .product:hover { transform: translateY(-4px); box-shadow: 0 2px 4px rgba(21, 23, 28, .05), 0 18px 40px rgba(21, 23, 28, .12); }
-.product-visual { position: relative; aspect-ratio: 4 / 3; display: grid; place-items: center; }
+.product-open { display: flex; flex-direction: column; flex: 1; width: 100%; border: 0; background: transparent; padding: 0; text-align: left; }
+.product-visual { width: 100%; position: relative; aspect-ratio: 4 / 3; display: grid; place-items: center; }
 .product-visual .art { width: 44%; height: 44%; transition: transform .35s; filter: drop-shadow(0 10px 14px rgba(0, 0, 0, .14)); }
-.product:hover .art { transform: scale(1.08) rotate(-4deg); }
+.product:hover .art, .product-open:hover .art { transform: scale(1.08) rotate(-4deg); }
 .product-tag { position: absolute; top: 12px; left: 12px; font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; background: rgba(255, 255, 255, .78); color: var(--ink-2); }
-.product-body { padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 6px; flex: 1; }
+.product-body { width: 100%; padding: 14px 16px 6px; display: flex; flex-direction: column; gap: 6px; flex: 1; }
 .product-brand { font-size: 12px; font-weight: 700; color: var(--muted); letter-spacing: .03em; display: flex; align-items: center; gap: 6px; }
 .product-name { font-weight: 700; font-size: 15px; line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 42px; }
 .product-points { display: flex; flex-wrap: wrap; gap: 4px; min-height: 22px; }
 .product-points span { font-size: 11px; color: var(--ink-2); background: var(--bg); padding: 2px 7px; border-radius: 6px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.product-foot { display: flex; align-items: center; justify-content: space-between; margin-top: auto; padding-top: 6px; }
+.product-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 16px 16px; margin-top: auto; }
 .price { font-weight: 800; font-size: 20px; color: var(--accent-ink); }
 .price small { font-size: 12px; margin-right: 1px; }
 .price-note { font-size: 11px; color: var(--muted); display: block; font-weight: 500; }
@@ -252,8 +253,8 @@ body.chat-open .chat-drawer { transform: none; }
 .history-item:hover { border-color: #cfccc4; }
 .history-item.active { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .history-item .store-logo { width: 36px; height: 36px; font-size: 14px; border-radius: 11px; }
-.history-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.history-text strong { font-size: 13px; color: var(--muted); font-weight: 600; }
+.history-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.history-text strong, .history-store { font-size: 13px; color: var(--muted); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .history-title { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .history-meta { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; font-size: 11px; color: var(--muted); }
 .history-empty { color: var(--muted); text-align: center; padding: 24px 0; }
@@ -315,25 +316,25 @@ body.chat-open .chat-drawer { transform: none; }
 .candidate small { color: var(--muted); font-size: 11px; }
 
 /* 输入区 */
-.chat-foot { padding: 10px 14px 12px; background: var(--surface); border-top: 1px solid var(--line); display: grid; gap: 8px; }
-.context-bar { display: flex; align-items: center; gap: 10px; padding: 8px 8px 8px 10px; border-radius: 14px; background: var(--bg); }
+.chat-foot { padding: 10px 14px 12px; background: var(--surface); border-top: 1px solid var(--line); display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.context-bar { min-width: 0; display: flex; align-items: center; gap: 10px; padding: 8px 8px 8px 10px; border-radius: 14px; background: var(--bg); }
 .context-art { width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center; flex: none; }
 .context-art .ic { width: 22px; height: 22px; }
-.context-bar div { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.3; }
+.context-bar > div { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.3; }
 .context-bar small { color: var(--muted); font-size: 11px; }
-.context-bar strong { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#context-send { border: 0; background: var(--ink); color: #fff; font-weight: 700; font-size: 12px; padding: 7px 12px; border-radius: 999px; white-space: nowrap; }
-.context-dismiss { border: 0; background: transparent; color: var(--muted); width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px; }
+.context-bar strong { display: block; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#context-send { flex: none; border: 0; background: var(--ink); color: #fff; font-weight: 700; font-size: 12px; padding: 7px 12px; border-radius: 999px; white-space: nowrap; }
+.context-dismiss { flex: none; border: 0; background: transparent; color: var(--muted); width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px; }
 .context-dismiss .ic { width: 14px; height: 14px; }
 .service-banner { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #1d4ed8; background: #eef4ff; border-radius: 12px; padding: 8px 12px; }
-.service-banner span:nth-child(2) { flex: 1; }
-.service-dot { width: 8px; height: 8px; border-radius: 50%; background: #2563eb; animation: blink 1.6s infinite; }
-.service-banner button { border: 0; background: #fff; color: #1d4ed8; font-weight: 700; font-size: 12px; padding: 5px 10px; border-radius: 999px; }
+.service-banner span:nth-child(2) { flex: 1; min-width: 0; }
+.service-dot { width: 8px; height: 8px; border-radius: 50%; background: #2563eb; animation: blink 1.6s infinite; flex: none; }
+.service-banner button, #end-service { flex: none; border: 0; background: #fff; color: #1d4ed8; font-weight: 700; font-size: 12px; padding: 5px 10px; border-radius: 999px; }
 .notice { font-size: 13px; color: var(--warn); background: #fff7ed; border-radius: 12px; padding: 8px 12px; display: flex; gap: 10px; align-items: center; justify-content: space-between; }
 .notice button { border: 0; background: #fff; color: var(--warn); font-weight: 700; font-size: 12px; padding: 5px 10px; border-radius: 999px; flex: none; }
-.composer { position: relative; display: flex; align-items: flex-end; gap: 8px; border: 1px solid var(--line); border-radius: 18px; padding: 6px 6px 6px 14px; background: var(--bg); transition: border-color .2s, box-shadow .2s, background .2s; }
+.composer { min-width: 0; position: relative; display: flex; align-items: flex-end; gap: 8px; border: 1px solid var(--line); border-radius: 18px; padding: 6px 6px 6px 14px; background: var(--bg); transition: border-color .2s, box-shadow .2s, background .2s; }
 .composer:focus-within { border-color: var(--accent); background: #fff; box-shadow: 0 0 0 4px var(--accent-soft); }
-.composer textarea { flex: 1; border: 0; outline: 0; resize: none; background: transparent; padding: 8px 0; max-height: 150px; line-height: 1.5; }
+.composer textarea { flex: 1; min-width: 0; border: 0; outline: 0; resize: none; background: transparent; padding: 8px 0; max-height: 150px; line-height: 1.5; }
 .char-count { flex: none; font-size: 11px; line-height: 40px; color: var(--muted); white-space: nowrap; }
 .char-count.over { color: #dc2626; }
 #send-button { width: 40px; height: 40px; flex: none; display: grid; place-items: center; border-radius: 13px; border: 0; background: var(--accent); color: #fff; }
@@ -343,7 +344,7 @@ body.chat-open .chat-drawer { transform: none; }
 .float-service { position: fixed; right: 24px; bottom: 24px; z-index: 40; display: inline-flex; align-items: center; gap: 8px; height: 54px; padding: 0 22px; border-radius: 999px; border: 0; background: var(--ink); color: #fff; font-weight: 700; box-shadow: 0 14px 30px rgba(21, 23, 28, .3); transition: transform .2s; }
 .float-service:hover { transform: translateY(-2px); }
 .float-service .ic { width: 20px; height: 20px; color: var(--accent); }
-body.chat-open .float-service { opacity: 0; pointer-events: none; }
+body.chat-open .float-service { opacity: 0; pointer-events: none; visibility: hidden; }
 .toast { position: fixed; left: 50%; bottom: 32px; transform: translateX(-50%); z-index: 70; background: var(--ink); color: #fff; padding: 10px 18px; border-radius: 999px; font-size: 14px; box-shadow: var(--shadow-lg); animation: rise .2s; }
 
 /* 响应式 */
@@ -376,9 +377,14 @@ body.chat-open .float-service { opacity: 0; pointer-events: none; }
   .hero-stats { gap: 22px; }
   .hero-tile strong { font-size: 20px; }
   .tile-art { width: 90px; height: 90px; }
-  .product-grid { grid-template-columns: repeat(2, 1fr); gap: 10px; }
-  .product-body { padding: 10px 12px 12px; }
+  .product-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .product-body { padding: 10px 12px 4px; }
+  .product-foot { padding: 4px 12px 12px; }
   .product-ask span { display: none; }
+  .detail-info { padding: 20px 18px; }
+  .detail-actions .btn { min-height: 44px; height: auto; padding: 10px 16px; }
+  .service-banner { flex-wrap: wrap; }
+  #end-service { flex: none; }
   .promises { grid-template-columns: 1fr; }
   .float-service span { display: none; }
   .float-service { padding: 0 17px; }

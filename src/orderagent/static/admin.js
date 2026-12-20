@@ -9,6 +9,7 @@
 const $ = selector => document.querySelector(selector);
 const categoryNames = {headphones: "耳机", mice: "鼠标", keyboards: "键盘"};
 const statusLabels = {draft: "待审核", published: "已发布", rejected: "已驳回", rolled_back: "已回滚"};
+const filterLabels = {"": "全部", ...statusLabels};
 const kindLabels = {new_solution: "高频盲区新增", optimize_existing: "已有方案优化"};
 const answerSourceLabels = {
   ragflow_chunk: {cls: "", label: "云端原文"},
@@ -36,6 +37,20 @@ const skipReasonLabels = {
 const clarificationReasonLabels = {
   low_risk_no_applicable_rule_missing_context: "低风险补问关键条件",
   low_risk_post_advice_tried_no_applicable_rule: "已试方案仍无适用规则（询问是否转人工）",
+};
+const missingSlotLabels = {
+  side: "故障侧",
+  connection: "连接方式",
+  system: "系统/设备",
+  model: "型号",
+  other: "其他条件",
+};
+const runTriggerLabels = {
+  synthetic: "合成测试",
+  web_admin: "后台触发",
+  auto: "自动检测",
+  forget: "遗忘重算",
+  manual: "CLI手动",
 };
 const SANDBOX_EMPTY_HINT = "在左侧输入用户口语化售后问题，点击「立即测试命中」查看本地检索器会选中的方案、来源与权重。";
 const holdoutStates = {
@@ -187,6 +202,24 @@ async function request(path, body) {
   return data;
 }
 
+function setExportModalOpen(open) {
+  $("#export-modal").hidden = !open;
+  document.body.style.overflow = open ? "hidden" : "";
+}
+
+function updateProposalFilterCounts() {
+  const all = overview?.proposals || [];
+  const counts = {"": all.length, draft: 0, published: 0, rolled_back: 0, rejected: 0};
+  all.forEach(p => {
+    if (Object.prototype.hasOwnProperty.call(counts, p.status)) counts[p.status] += 1;
+  });
+  document.querySelectorAll("#proposal-filters .pfilter").forEach(btn => {
+    const key = btn.dataset.status ?? "";
+    const base = filterLabels[key] || btn.textContent;
+    btn.textContent = overview ? `${base} (${counts[key] ?? 0})` : base;
+  });
+}
+
 async function connect() {
   try {
     const session = await request("/api/admin/session");
@@ -197,6 +230,8 @@ async function connect() {
     if (!isAdmin) {
       overviewSeq += 1;
       overview = null;
+      setExportModalOpen(false);
+      updateProposalFilterCounts();
       $("#proposal-list").replaceChildren();
       $("#sandbox-result").replaceChildren();
       $("#admin-password").focus();
@@ -279,10 +314,19 @@ function renderOverview() {
 }
 
 function renderProposals() {
+  updateProposalFilterCounts();
   const container = $("#proposal-list");
-  const list = (overview?.proposals || []).filter(p => !proposalFilter || p.status === proposalFilter);
+  const allProposals = overview?.proposals || [];
+  const list = allProposals.filter(p => !proposalFilter || p.status === proposalFilter);
   if (!list.length) {
-    container.replaceChildren(el("div", "empty", "当前筛选条件下暂无经验草案。可点击上方「运行演化分析」扫描高频售后问题。"));
+    let emptyMsg = "暂无经验草案。可点击上方「运行演化分析」扫描高频售后问题，或运行合成测试生成样例。";
+    if (proposalFilter) {
+      const label = statusLabels[proposalFilter] || proposalFilter;
+      emptyMsg = allProposals.length
+        ? `当前「${label}」筛选下暂无经验草案（共 ${allProposals.length} 条其他状态草案，可切换上方筛选标签查看）。`
+        : `当前「${label}」筛选下暂无经验草案。`;
+    }
+    container.replaceChildren(el("div", "empty", emptyMsg));
     return;
   }
   container.replaceChildren(...list.map(p => {
@@ -367,13 +411,15 @@ function renderProposals() {
     function showComparison(c, label) {
       const reasons = Array.isArray(c.reasons) ? c.reasons : [];
       report.textContent = label + (c.passed ? "通过" : "未通过") +
-        " · 检索覆盖 " + c.before_hits + " → " + c.after_hits + "（共 " + c.positive_count + " 条）" +
-        " · 新方案命中 " + c.candidate_hits + "/" + c.positive_count +
-        (c.holdout_count ? " · 留出命中 " + c.holdout_hits + "/" + c.holdout_count : "") +
-        " · 对照 " + c.control_count + " · 回退 " + c.regressions +
+        " · 检索覆盖 " + (c.before_hits ?? 0) + " → " + (c.after_hits ?? 0) + "（共 " + (c.positive_count ?? 0) + " 条）" +
+        " · 新方案命中 " + (c.candidate_hits ?? 0) + "/" + (c.positive_count ?? 0) +
+        (c.holdout_count ? " · 留出命中 " + (c.holdout_hits ?? 0) + "/" + c.holdout_count : "") +
+        " · 对照 " + (c.control_count ?? 0) + " · 回退 " + (c.regressions ?? 0) +
         (reasons.length ? " · " + reasons.join("；") : "");
     }
-    if (p.comparison?.positive_count) showComparison(p.comparison, "上次发布对比");
+    if (typeof p.comparison?.passed === "boolean") {
+      showComparison(p.comparison, p.status === "rolled_back" ? "上次发布对比（当前已回滚）" : "上次发布对比");
+    }
     [fQuestion.ctrl, fApplicability.ctrl, fAnswer.ctrl, fReply.ctrl, fAliases.ctrl].forEach(ctrl => {
       ctrl.addEventListener("input", () => { invalidatePreview("内容已调整，请重新对比。"); });
     });
@@ -476,11 +522,11 @@ function renderProposals() {
       cardActionBtns.push(rb);
       btns.append(rb);
     }
-    if (p.status === "draft") {
+    if (p.status === "draft" || p.status === "rolled_back") {
       const rej = el("button", "btn danger small", "驳回");
       rej.type = "button";
       rej.addEventListener("click", () => {
-        if (!window.confirm(`确认驳回草案 ${p.id}？驳回后该草案状态将变更为已驳回，不会发布到客服。`)) return;
+        if (!window.confirm(`确认驳回${p.status === "rolled_back" ? "已回滚的" : ""}草案 ${p.id}？驳回后该草案状态将变更为已驳回，不会发布到客服。`)) return;
         submitReview("reject", "驳回");
       });
       cardActionBtns.push(rej);
@@ -597,9 +643,16 @@ function renderDecisions() {
   }
   tbody.replaceChildren(...list.map(d => {
     const tr = el("tr");
+    const isReturnScope = d.decision_scope === "return_policy";
+    const scopeLabel = isReturnScope ? "退货规则" : "质量排查";
     const src = answerSourceLabels[d.answer_source] || {cls: "", label: d.answer_source || "未知"};
     const srcTd = el("td");
-    srcTd.append(el("span", `dev-tag ${src.cls}`, src.label));
+    const tagWrap = el("div", "decision-tags");
+    tagWrap.append(
+      el("span", `dev-tag ${isReturnScope ? "scope-return" : "scope-quality"}`, scopeLabel),
+      el("span", `dev-tag ${src.cls}`, src.label),
+    );
+    srcTd.append(tagWrap);
 
     const idParts = [];
     if (d.knowledge_id) idParts.push(d.knowledge_id);
@@ -611,7 +664,8 @@ function renderDecisions() {
     const statusParts = [];
     if (d.clarification_reason) {
       const reasonLabel = clarificationReasonLabels[d.clarification_reason] || d.clarification_reason;
-      statusParts.push(`${reasonLabel}${d.missing_slot ? ` (${d.missing_slot})` : ""}`);
+      const slotLabel = d.missing_slot ? (missingSlotLabels[d.missing_slot] || d.missing_slot) : "";
+      statusParts.push(`${reasonLabel}${slotLabel ? ` (${slotLabel})` : ""}`);
     }
     if (d.skip_reason) statusParts.push(`跳过：${skipReasonLabels[d.skip_reason] || d.skip_reason}`);
     if (d.rerank_order_changed === true) statusParts.push("重排改序");
@@ -620,14 +674,20 @@ function renderDecisions() {
 
     const t = d.timings || {};
     const bindLabel = d.binding_cached === true ? "绑定(复用)" : "绑定";
-    const timingText = [
+    const toolLabel = isReturnScope ? "退货工具" : "质量工具";
+    const toolSec = isReturnScope ? (t.return_tool_seconds ?? t.tool_seconds) : t.tool_seconds;
+    const timingItems = [
       `${bindLabel} ${formatStageSec(t.binding_seconds)}`,
       `检索 ${formatStageSec(t.retrieval_seconds)}`,
       `选规 ${formatStageSec(t.selection_seconds)}`,
       `RAG合计 ${formatStageSec(t.rag_total_seconds)}`,
-      `质量工具 ${formatStageSec(t.tool_seconds)}`,
-      `整轮请求 ${formatStageSec(t.turn_seconds)}`,
-    ].join(" · ");
+      `${toolLabel} ${formatStageSec(toolSec)}`,
+      `整轮 ${formatStageSec(t.turn_seconds)}`,
+    ];
+    const timingTd = el("td");
+    const timingWrap = el("div", "timing-badges");
+    timingWrap.append(...timingItems.map(item => el("span", "timing-badge", item)));
+    timingTd.append(timingWrap);
 
     tr.append(
       el("td", "mono", formatIsoTime(d.created_at)),
@@ -635,7 +695,7 @@ function renderDecisions() {
       srcTd,
       el("td", "mono", idParts.length ? idParts.join(" · ") : "—"),
       el("td", "", statusParts.length ? statusParts.join("；") : "—"),
-      el("td", "mono", timingText),
+      timingTd,
     );
     return tr;
   }));
@@ -656,11 +716,20 @@ function renderRuns() {
     const tr = el("tr");
     const counts = r.summary?.refinement;
     const label = counts ? "润色成功 " + counts.succeeded + "/" + counts.attempted : "已启用润色";
+    let modeText = r.use_llm
+      ? `${label} · 语义归类 ${r.summary?.semantic?.matched || 0}`
+      : "离线统计";
+    if (r.trigger === "synthetic" && typeof r.summary?.holdout_hits === "number") {
+      const total = r.summary.holdout_count;
+      modeText += typeof total === "number"
+        ? ` · 留出命中 ${r.summary.holdout_hits}/${total}`
+        : ` · 留出命中 ${r.summary.holdout_hits}`;
+    }
     tr.append(
       el("td", "mono", r.id),
       el("td", "mono", formatTime(r.created_at)),
-      el("td", "", r.trigger === "synthetic" ? "合成测试" : r.trigger),
-      el("td", "", r.use_llm ? label + " · 语义归类 " + (r.summary?.semantic?.matched || 0) : "离线统计"),
+      el("td", "", runTriggerLabels[r.trigger] || r.trigger || "—"),
+      el("td", "", modeText),
       el("td", "mono", String(r.min_frequency)),
       el("td", "mono", String(r.scanned_issues)),
       el("td", "mono", String(r.scanned_events)),
@@ -772,7 +841,7 @@ $("#evo-export").addEventListener("click", async event => {
     const res = await request("/api/admin/evolution/export-ragflow", {});
     $("#export-meta").textContent = `已导出 ${res.count} 条已发布经验 → ${res.markdown_path}`;
     $("#export-preview").textContent = res.preview;
-    $("#export-modal").hidden = false;
+    setExportModalOpen(true);
   } catch (error) {
     toast(error.message || "导出失败");
     if (error.status === 401 || error.status === 403) await connect();
@@ -782,7 +851,7 @@ $("#evo-export").addEventListener("click", async event => {
 });
 
 ["#export-close", "#export-backdrop"].forEach(id => {
-  $(id).addEventListener("click", () => { $("#export-modal").hidden = true; });
+  $(id).addEventListener("click", () => { setExportModalOpen(false); });
 });
 
 $("#sandbox-form").addEventListener("submit", async event => {
@@ -880,7 +949,7 @@ document.querySelectorAll("#proposal-filters .pfilter").forEach(btn => {
 });
 
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape") $("#export-modal").hidden = true;
+  if (event.key === "Escape") setExportModalOpen(false);
 });
 
 connect();

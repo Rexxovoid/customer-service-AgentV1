@@ -169,8 +169,19 @@ def summarize_quality_decision(
         ),
         None,
     )
+    return_step = next(
+        (
+            s
+            for s in reversed(steps)
+            if s.get("type") == "tool" and s.get("name") == "handle_return"
+        ),
+        None,
+    )
     if quality_step is None and not rag_diagnostics:
         return None
+    decision_scope = (
+        "return_policy" if (quality_step is None and return_step is not None) else "quality"
+    )
     linkage = next(
         (d for d in reversed(rag_diagnostics) if d.get("stage") == "experience_linkage"), {}
     )
@@ -242,28 +253,42 @@ def summarize_quality_decision(
         val = item.get("seconds") if item else None
         return round(float(val), 4) if isinstance(val, (int, float)) else None
 
+    tool_name = "handle_return" if decision_scope == "return_policy" else "query_quality_support"
     tool_exec = next(
         (
             d
             for d in reversed(tool_diagnostics)
-            if d.get("stage") == "tool_execution" and d.get("tool") == "query_quality_support"
+            if d.get("stage") == "tool_execution" and d.get("tool") == tool_name
         ),
         None,
     )
-    tool_sec = tool_exec.get("seconds") if tool_exec else (quality_step or {}).get("seconds")
+    tool_sec = (
+        tool_exec["seconds"]
+        if tool_exec is not None and tool_exec.get("seconds") is not None
+        else (quality_step or return_step or {}).get("seconds")
+    )
     rag_error = next(
         (d.get("error_code") for d in reversed(rag_diagnostics) if d.get("error_code")),
         None,
     )
-    error_code = (
-        (state or {}).get("support_error_code")
-        or (quality_step or {}).get("code")
-        or rag_error
-        or None
-    )
+    if decision_scope == "return_policy":
+        error_code = (
+            (state or {}).get("return_error_code")
+            or (return_step or {}).get("code")
+            or rag_error
+            or None
+        )
+    else:
+        error_code = (
+            (state or {}).get("support_error_code")
+            or (quality_step or {}).get("code")
+            or rag_error
+            or None
+        )
     return {
         "request_id": request_id,
         "created_at": created_at,
+        "decision_scope": decision_scope,
         "answer_source": answer_source,
         "knowledge_id": knowledge_id,
         "data_origin": data_origin,
