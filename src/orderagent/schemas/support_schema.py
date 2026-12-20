@@ -104,6 +104,7 @@ class SupportAgentState(DeepAgentState):
     support_advice_history: NotRequired[dict]
     support_environment_history: NotRequired[dict]
     support_clarification_history: NotRequired[dict]
+    support_flags: NotRequired[dict[str, set[str]]]
     support_result: NotRequired[dict]
     support_handoff_history: NotRequired[dict]
     support_handoff_topic: NotRequired[str]

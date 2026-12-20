@@ -14,6 +14,10 @@ class ToolContext(BaseModel):
     historical_attempts: tuple[str, ...] = Field(
         default=(), description="兼容字段：历史已提供方案，用户是否尝试须另查反馈"
     )
+    fast_safety_handoff: bool = Field(
+        default=False,
+        description="仅由中间件在多轮安全风险确定性路由校验后注入，模型无法通过工具参数伪造",
+    )
 
 
 class OrderQuery(BaseModel):

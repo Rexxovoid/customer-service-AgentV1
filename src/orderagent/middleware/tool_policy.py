@@ -1,4 +1,6 @@
 import time
+from dataclasses import replace
+from threading import Lock
 from uuid import uuid4
 
 from langchain.agents.middleware import AgentMiddleware, ModelResponse, hook_config
@@ -79,6 +81,24 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
         self.after_sales = after_sales
         self.issue_repository = issue_repository
         self.deterministic_quality_routing = deterministic_quality_routing
+        self._safety_fast_handoff_calls: dict[str, tuple[str, str]] = {}
+        self._safety_calls_lock = Lock()
+
+    def _register_safety_fast_handoff_call(self, call_id: str, thread_id: str, user_id: str):
+        """登记多轮安全确定性路由签发的一次性工具调用令牌，限制容量防内存增长。"""
+        with self._safety_calls_lock:
+            if len(self._safety_fast_handoff_calls) >= 1024:
+                oldest = next(iter(self._safety_fast_handoff_calls))
+                self._safety_fast_handoff_calls.pop(oldest, None)
+            self._safety_fast_handoff_calls[call_id] = (thread_id, user_id)
+
+    def _consume_safety_fast_handoff_call(
+        self, call_id: str, thread_id: str, user_id: str
+    ) -> bool:
+        """一次性核销并校验令牌归属，仅当前线程与同用户的受控调用可获得快速安全通道。"""
+        with self._safety_calls_lock:
+            expected = self._safety_fast_handoff_calls.pop(call_id, None)
+        return bool(expected and thread_id and user_id and expected == (thread_id, user_id))
 
     @hook_config(can_jump_to=["end"])
     def before_model(self, state, runtime):
@@ -771,6 +791,9 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
                     ai_name = "deterministic_quality_feedback_query"
                 if order_id:
                     query_args["order_id"] = order_id
+            call_id = f"qry-{uuid4().hex}"
+            if ai_name == "deterministic_quality_safety_query":
+                self._register_safety_fast_handoff_call(call_id, thread_id, user_id)
             return ModelResponse(
                 result=[
                     AIMessage(
@@ -781,7 +804,7 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
                             {
                                 "name": "query_quality_support",
                                 "args": query_args,
-                                "id": f"qry-{uuid4().hex}",
+                                "id": call_id,
                                 "type": "tool_call",
                             }
                         ],
@@ -878,11 +901,17 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
         """仅执行整批预检允许的原调用，真实执行仍交官方handler，不重排或重放。"""
         decision = request.state.get("tool_execution", {})
         last = request.state["messages"][-1]
+        thread_id = request.runtime.config.get("configurable", {}).get("thread_id", "")
+        context = request.runtime.context
+        user_id = context.user_id if isinstance(context, ToolContext) else ""
+        fast_safety_authorized = self._consume_safety_fast_handoff_call(
+            request.tool_call["id"], thread_id, user_id
+        )
         if decision.get("batch_id") != last.id:
             decision = evaluate_batch(
                 request.state,
-                request.runtime.context,
-                request.runtime.config.get("configurable", {}).get("thread_id", ""),
+                context,
+                thread_id,
                 self.argument_schemas,
             )
         error = decision["errors"].get(request.tool_call["id"])
@@ -897,8 +926,18 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
             started = time.perf_counter()
             outcome = "exception"
             code, error_type, memory_status = None, None, None
+            exec_request = request
+            if (
+                fast_safety_authorized
+                and request.tool_call["name"] == "query_quality_support"
+                and isinstance(context, ToolContext)
+            ):
+                fast_context = context.model_copy(update={"fast_safety_handoff": True})
+                exec_request = replace(
+                    request, runtime=replace(request.runtime, context=fast_context)
+                )
             try:
-                result = handler(request)
+                result = handler(exec_request)
                 message = result
                 if isinstance(result, Command):
                     message = next(

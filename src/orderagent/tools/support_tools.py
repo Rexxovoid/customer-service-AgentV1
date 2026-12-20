@@ -2,6 +2,9 @@ import json
 import re
 import sqlite3
 import time
+from dataclasses import dataclass, field, replace
+from enum import Enum
+from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from langchain.tools import ToolRuntime, tool
@@ -21,7 +24,7 @@ from orderagent.repositories.support_repository import (
     is_solution_attempted,
 )
 from orderagent.schemas.order_schema import ToolContext, ToolResult
-from orderagent.schemas.support_schema import HandoffQuery, SupportQuery
+from orderagent.schemas.support_schema import HandoffQuery, SupportKnowledge, SupportQuery
 from orderagent.support_symptoms import (
     adapt_experience_reply,
     extract_action_spans,
@@ -44,17 +47,35 @@ from orderagent.tools.session_policy import (
 )
 
 SAFETY_HANDOFF_PREFIX = "请立即停止充电和使用，断开电源并不要拆机。"
+SAFETY_RISK_HANDOFF_REASON = "用户反馈发烫/异味等安全风险，不放行普通排查，直接转人工"
 NO_RULE_CLARIFY_REASON = "low_risk_no_applicable_rule_missing_context"
-_NO_RULE_CLARIFY_MARKER = "__no_rule_clarified__"
 OFFER_HANDOFF_AFTER_TRIED_REASON = "low_risk_post_advice_tried_no_applicable_rule"
-_OFFER_HANDOFF_AFTER_TRIED_MARKER = "__offered_handoff_after_tried__"
 POST_CLARIFY_MODEL_REASON = "补充条件后仍无适用规则；已核对但缺对应型号可验证步骤"
 POST_CLARIFY_GENERAL_REASON = "补充条件后仍无适用规则；已核对但缺对应型号或条件可验证步骤"
 ASK_LAST_ADVICE_RESULT = (
     "刚才给你的排查步骤你试过了吗？方便告诉我结果，"
     "如果都试过还是不行我可以帮你转人工处理。"
 )
+# 结构化问题级状态标记（写入 SupportAgentState.support_flags[problem_key]）
+FLAG_ASKED_LAST_ADVICE_RESULT = "asked_last_advice_result"
+FLAG_NO_RULE_CLARIFIED = "no_rule_clarified"
+FLAG_OFFERED_HANDOFF_AFTER_TRIED = "offered_handoff_after_tried"
+# 旧检查点混合列表哨兵，仅保留用于兼容读取，不再写入 support_clarification_history
+_NO_RULE_CLARIFY_MARKER = "__no_rule_clarified__"
+_OFFER_HANDOFF_AFTER_TRIED_MARKER = "__offered_handoff_after_tried__"
 _ASK_LAST_RESULT_MARKER = "__asked_last_advice_result__"
+_LEGACY_CLARIFICATION_MARKERS: dict[str, str] = {
+    _ASK_LAST_RESULT_MARKER: FLAG_ASKED_LAST_ADVICE_RESULT,
+    _NO_RULE_CLARIFY_MARKER: FLAG_NO_RULE_CLARIFIED,
+    _OFFER_HANDOFF_AFTER_TRIED_MARKER: FLAG_OFFERED_HANDOFF_AFTER_TRIED,
+}
+_ORDER_ERROR_MESSAGES: dict[str, str] = {
+    "ORDER_SOURCE_REQUIRED": "暂时无法确认订单来源，请提供订单号或核对之前的订单。",
+    "ORDER_SOURCE_AMBIGUOUS": "之前问过多个问题或订单，请先确认这次要查哪一笔。",
+    "ORDER_SOURCE_UNAVAILABLE": "暂时无法核对之前的订单记录，请提供订单号。",
+    "CONTEXT_REQUIRED": "登录状态暂时无法确认，请重新登录后查询。",
+    "ORDER_PRODUCT_MISMATCH": "订单与商品品类不符。",
+}
 _ACTION_LABELS: dict[str, str] = {
     "channel_balance": "检查左右声道平衡",
     "output_device": "核对系统默认输出设备",
@@ -464,6 +485,551 @@ def support_reply(state) -> str:
     )
 
 
+class QualityAction(str, Enum):
+    """质量咨询显式状态机动作枚举。"""
+
+    FAIL_ORDER = "fail_order"
+    RETRIEVE = "retrieve"
+    ADVISE = "advise"
+    CLARIFY = "clarify"
+    ASK_LAST_RESULT = "ask_last_result"
+    OFFER_HANDOFF = "offer_handoff"
+    HANDOFF = "handoff"
+
+
+@dataclass(frozen=True)
+class QualityDecisionContext:
+    """质量咨询纯函数决策层只读上下文（无 IO、无外部可变状态）。"""
+
+    retrieved: bool = False
+    order_error_code: str | None = None
+    query: SupportQuery | None = None
+    question_count: int = 1
+    has_cached_handoff: bool = False
+    conflict_fields: tuple[str, ...] = ()
+    effective_env: str = ""
+    attempts: tuple[str, ...] = ()
+    latest_user: str = ""
+    all_user_statements: tuple[str, ...] = ()
+    safety_risk: bool = False
+    fast_safety_handoff: bool = False
+    last_advice: dict[str, Any] = field(default_factory=dict)
+    asked_questions: tuple[str, ...] = ()
+    flags: frozenset[str] = frozenset()
+    knowledge: SupportKnowledge | None = None
+    retrieval_error_code: str | None = None
+    rag_decision: str | None = None
+
+
+@dataclass(frozen=True)
+class QualityDecision:
+    """纯函数决策输出，完整描述动作、分支标识、文案、状态写入意图与诊断事件。"""
+
+    action: QualityAction
+    branch: str
+    message: str = ""
+    reason: str = ""
+    error_code: str | None = ""
+    safety_risk: bool = False
+    preserve_error_code: bool = False
+    reset_advice: bool = False
+    persist_histories: bool = True
+    append_clarification: str | None = None
+    add_flags: frozenset[str] = frozenset()
+    advice: dict[str, Any] | None = None
+    new_advice_entries: tuple[str, ...] = ()
+    result_extras: dict[str, Any] = field(default_factory=dict)
+    diagnostic: tuple[str, dict[str, Any]] | None = None
+
+
+def extract_clarification_and_flags(
+    state: dict[str, Any], key: str
+) -> tuple[dict[str, list[str]], dict[str, set[str]], tuple[str, ...], frozenset[str]]:
+    """读取用户可见澄清历史与结构化状态标记，兼容旧检查点里的混合列表。"""
+    clarification_history = {
+        k: list(v) for k, v in (state.get("support_clarification_history") or {}).items()
+    }
+    flags_history = {k: set(v) for k, v in (state.get("support_flags") or {}).items()}
+    visible: list[str] = []
+    flags = set(flags_history.get(key, set()))
+    for item in clarification_history.get(key, ()):
+        mapped = _LEGACY_CLARIFICATION_MARKERS.get(item)
+        if mapped is not None:
+            flags.add(mapped)
+            continue
+        visible.append(item)
+        if item == ASK_LAST_ADVICE_RESULT:
+            flags.add(FLAG_ASKED_LAST_ADVICE_RESULT)
+    if key in clarification_history:
+        clarification_history[key] = list(visible)
+    if flags:
+        flags_history[key] = set(flags)
+    return clarification_history, flags_history, tuple(visible), frozenset(flags)
+
+
+def _with_handoff_suggestion(message: str, question_count: int) -> str:
+    if SUGGEST_HANDOFF_FROM <= question_count < AUTO_HANDOFF_FROM:
+        return message + HANDOFF_SUGGESTION
+    return message
+
+
+def _make_ask_last_result_decision(
+    branch: str,
+    remaining_last_actions: tuple[str, ...],
+    question_count: int,
+) -> QualityDecision:
+    base_msg, missing_items = _format_unconfirmed_steps_question(remaining_last_actions)
+    return QualityDecision(
+        action=QualityAction.ASK_LAST_RESULT,
+        branch=branch,
+        message=_with_handoff_suggestion(base_msg, question_count),
+        error_code="",
+        append_clarification=base_msg,
+        add_flags=frozenset({FLAG_ASKED_LAST_ADVICE_RESULT}),
+        result_extras={"missing_information": missing_items},
+    )
+
+
+def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
+    """质量咨询显式状态机纯决策函数（无 IO、无副作用，按对照契约表 B01–B20 判定）。"""
+    # 阶段 1：订单来源/归属/品类校验失败（不计次、不写业务状态）
+    if ctx.order_error_code is not None:
+        branch = (
+            "B02_ORDER_PRODUCT_MISMATCH"
+            if ctx.order_error_code == "ORDER_PRODUCT_MISMATCH"
+            else "B01_ORDER_VALIDATION_FAILED"
+        )
+        return QualityDecision(
+            action=QualityAction.FAIL_ORDER,
+            branch=branch,
+            error_code=ctx.order_error_code,
+            message=_ORDER_ERROR_MESSAGES.get(
+                ctx.order_error_code, "订单不存在或不属于当前用户。"
+            ),
+            persist_histories=False,
+        )
+
+    # 阶段 3：检索前门禁决策
+    if not ctx.retrieved:
+        if ctx.has_cached_handoff:
+            return QualityDecision(
+                action=QualityAction.HANDOFF,
+                branch="B03_CACHED_HANDOFF_REUSE",
+                reason="当前问题已转人工，复用交接结果",
+                error_code=None,
+                preserve_error_code=True,
+                persist_histories=False,
+            )
+        if ctx.question_count >= AUTO_HANDOFF_FROM:
+            return QualityDecision(
+                action=QualityAction.HANDOFF,
+                branch="B04_AUTO_HANDOFF_LIMIT",
+                reason="同一质量问题第6次有效求解仍未解决，自动转人工",
+                error_code=None,
+                preserve_error_code=True,
+                persist_histories=False,
+            )
+        if ctx.conflict_fields:
+            fields = list(ctx.conflict_fields)
+            message = (
+                "你前后提到的"
+                + "、".join(fields)
+                + "不一致，请说明这次的情况。如果前面说错了，请明确指出要更正的内容。"
+            )
+            return QualityDecision(
+                action=QualityAction.CLARIFY,
+                branch="B05_ISSUE_FACT_CONFLICT",
+                message=message,
+                error_code="ISSUE_FACT_CONFLICT",
+                reset_advice=True,
+                persist_histories=False,
+                result_extras={"missing_information": fields},
+            )
+        if ctx.safety_risk and ctx.fast_safety_handoff:
+            return QualityDecision(
+                action=QualityAction.HANDOFF,
+                branch="B06_FAST_SAFETY_HANDOFF",
+                reason=SAFETY_RISK_HANDOFF_REASON,
+                error_code="",
+                safety_risk=True,
+                persist_histories=False,
+            )
+        return QualityDecision(
+            action=QualityAction.RETRIEVE,
+            branch="PRE_RETRIEVE",
+            error_code="",
+        )
+
+    # 阶段 5：检索后纯决策
+    query = ctx.query
+    if query is None:
+        raise ValueError("retrieved=True 时必须提供 query")
+    has_prior_advice = bool(_last_advice_display_text(ctx.last_advice))
+    remaining_last_actions = (
+        _unconfirmed_last_advice_actions(ctx.last_advice, ctx.all_user_statements)
+        if has_prior_advice
+        else ()
+    )
+    reported_last = _reported_last_advice_outcome(
+        ctx.latest_user, ctx.last_advice, ctx.all_user_statements
+    )
+    already_asked_last = (
+        FLAG_ASKED_LAST_ADVICE_RESULT in ctx.flags
+        or ASK_LAST_ADVICE_RESULT in ctx.asked_questions
+    )
+    already_clarified_no_rule = FLAG_NO_RULE_CLARIFIED in ctx.flags
+    already_offered_after_tried = FLAG_OFFERED_HANDOFF_AFTER_TRIED in ctx.flags
+    can_ask_last_result = (
+        query.is_question
+        and has_prior_advice
+        and not ctx.safety_risk
+        and not reported_last
+        and not already_asked_last
+    )
+
+    # 5A：知识检索抛出异常
+    if ctx.retrieval_error_code is not None:
+        code = ctx.retrieval_error_code
+        if code in {"RAG_NO_APPLICABLE_RULE", "RAG_NO_CANDIDATES"} and can_ask_last_result:
+            return _make_ask_last_result_decision(
+                "B07_RAG_ERROR_ASK_LAST_RESULT",
+                remaining_last_actions,
+                ctx.question_count,
+            )
+        has_tried_feedback = bool(extract_tried_actions([ctx.latest_user]))
+        if (
+            code == "RAG_NO_APPLICABLE_RULE"
+            and ctx.rag_decision == "not_applicable"
+            and not ctx.safety_risk
+            and query.is_question
+            and has_prior_advice
+            and reported_last
+            and has_tried_feedback
+            and not already_asked_last
+            and not already_offered_after_tried
+            and ctx.question_count < SUGGEST_HANDOFF_FROM
+        ):
+            msg = (
+                "刚才给你的排查步骤先不用重复试了，目前没有其他可直接套用的安全方案。"
+                "需要我帮你转人工继续看看吗？"
+            )
+            return QualityDecision(
+                action=QualityAction.OFFER_HANDOFF,
+                branch="B08_POST_ADVICE_TRIED_OFFER_HANDOFF",
+                message=msg,
+                error_code=code,
+                add_flags=frozenset({FLAG_OFFERED_HANDOFF_AFTER_TRIED}),
+                result_extras={
+                    "code": code,
+                    "clarification_reason": OFFER_HANDOFF_AFTER_TRIED_REASON,
+                    "missing_information": ["是否需要转人工处理"],
+                },
+                diagnostic=(
+                    "rag_diagnostic",
+                    {
+                        "stage": "no_applicable_rule_clarification",
+                        "error_code": code,
+                        "clarification_reason": OFFER_HANDOFF_AFTER_TRIED_REASON,
+                        "missing_slot": None,
+                    },
+                ),
+            )
+        if (
+            code == "RAG_NO_APPLICABLE_RULE"
+            and ctx.rag_decision == "not_applicable"
+            and not ctx.safety_risk
+            and not has_prior_advice
+            and not already_clarified_no_rule
+        ):
+            known_text = " ".join([query.issue, ctx.effective_env, ctx.latest_user])
+            label = symptom_label(query.category, known_text)
+            picked = pick_low_risk_clarification(
+                query.category, label, known_text, ctx.asked_questions
+            )
+            if picked is not None:
+                slot_key, question, field_label = picked
+                return QualityDecision(
+                    action=QualityAction.CLARIFY,
+                    branch="B09_NO_RULE_LOW_RISK_CLARIFY",
+                    message=_with_handoff_suggestion(question, ctx.question_count),
+                    error_code=code,
+                    reset_advice=True,
+                    append_clarification=question,
+                    add_flags=frozenset({FLAG_NO_RULE_CLARIFIED}),
+                    result_extras={
+                        "code": code,
+                        "clarification_reason": NO_RULE_CLARIFY_REASON,
+                        "missing_slot": slot_key,
+                        "missing_information": [field_label],
+                    },
+                    diagnostic=(
+                        "rag_diagnostic",
+                        {
+                            "stage": "no_applicable_rule_clarification",
+                            "error_code": code,
+                            "clarification_reason": NO_RULE_CLARIFY_REASON,
+                            "missing_slot": slot_key,
+                        },
+                    ),
+                )
+        reason = RAG_ERROR_MESSAGES.get(code, "知识服务异常，无法核实适用规则")
+        if code == "RAG_NO_APPLICABLE_RULE" and ctx.rag_decision == "not_applicable":
+            if already_clarified_no_rule:
+                known_text = " ".join([query.issue, ctx.effective_env, ctx.latest_user])
+                has_model = "型号" in " ".join(ctx.asked_questions) or has_known_model(known_text)
+                reason = POST_CLARIFY_MODEL_REASON if has_model else POST_CLARIFY_GENERAL_REASON
+            elif already_offered_after_tried:
+                reason = "已完成已给排查步骤且仍无其他适用规则"
+        return QualityDecision(
+            action=QualityAction.HANDOFF,
+            branch="B10_RETRIEVAL_ERROR_HANDOFF",
+            reason=f"{code}：{reason}",
+            error_code=code,
+            safety_risk=ctx.safety_risk,
+            persist_histories=False,
+        )
+
+    # 5B：本地知识检索返回 None
+    knowledge = ctx.knowledge
+    if knowledge is None:
+        if can_ask_last_result:
+            return _make_ask_last_result_decision(
+                "B11_NO_KNOWLEDGE_ASK_LAST_RESULT",
+                remaining_last_actions,
+                ctx.question_count,
+            )
+        return QualityDecision(
+            action=QualityAction.HANDOFF,
+            branch="B12_NO_KNOWLEDGE_HANDOFF",
+            reason="未查询到适用的故障知识",
+            error_code="KNOWLEDGE_NO_RULE",
+            safety_risk=ctx.safety_risk,
+            persist_histories=False,
+        )
+
+    # 5C：检索命中知识记录
+    handling = knowledge.source.get("handling", "basic_troubleshooting")
+    if ctx.safety_risk:
+        return QualityDecision(
+            action=QualityAction.HANDOFF,
+            branch="B13_POST_RETRIEVAL_SAFETY_HANDOFF",
+            reason=SAFETY_RISK_HANDOFF_REASON,
+            error_code="",
+            safety_risk=True,
+            persist_histories=False,
+        )
+    if handling not in {"basic_troubleshooting", "clarify"}:
+        return QualityDecision(
+            action=QualityAction.HANDOFF,
+            branch="B14_UNSUPPORTED_HANDLING_HANDOFF",
+            reason="规则冲突或知识不支持自动排查",
+            error_code="",
+            safety_risk=False,
+            persist_histories=False,
+        )
+
+    advice = knowledge.model_dump(mode="json")
+    if handling == "clarify":
+        known_text = " ".join([*ctx.all_user_statements, ctx.effective_env])
+        tried_actions = extract_tried_actions(ctx.all_user_statements)
+        base_msg, is_new_question = _select_clarification_message(
+            knowledge.missing_information,
+            known_text,
+            list(ctx.asked_questions),
+            tried_actions,
+            last_advice_text=_last_advice_display_text(ctx.last_advice),
+            category=query.category,
+        )
+        if not base_msg:
+            return QualityDecision(
+                action=QualityAction.HANDOFF,
+                branch="B15_EMPTY_CLARIFY_HANDOFF",
+                reason="相关规则缺少可核实的澄清条件",
+                error_code="",
+                safety_risk=False,
+                persist_histories=False,
+            )
+        return QualityDecision(
+            action=QualityAction.CLARIFY,
+            branch="B16_RULE_CLARIFY",
+            message=_with_handoff_suggestion(base_msg, ctx.question_count),
+            error_code="",
+            append_clarification=base_msg if is_new_question else None,
+            advice=advice,
+        )
+
+    adapted_reply = adapt_experience_reply(knowledge, query)
+    if is_solution_attempted(
+        knowledge.answer,
+        ctx.attempts,
+        adapted_reply,
+        user_statements=ctx.all_user_statements,
+    ):
+        if can_ask_last_result:
+            return _make_ask_last_result_decision(
+                "B17_ATTEMPTED_SOLUTION_ASK_LAST_RESULT",
+                remaining_last_actions,
+                ctx.question_count,
+            )
+        base_msg = "刚才给你的排查步骤先不用重复试了，目前没有其他可直接套用的安全方案。"
+        if ctx.question_count < SUGGEST_HANDOFF_FROM:
+            base_msg += "需要我帮你转人工继续看看吗？"
+        return QualityDecision(
+            action=QualityAction.OFFER_HANDOFF,
+            branch="B18_ATTEMPTED_SOLUTION_OFFER_HANDOFF",
+            message=_with_handoff_suggestion(base_msg, ctx.question_count),
+            error_code="",
+            advice=advice,
+        )
+
+    if not adapted_reply:
+        if knowledge.data_origin == "ragflow_retrieval":
+            return QualityDecision(
+                action=QualityAction.HANDOFF,
+                branch="B19_EMPTY_RAG_REPLY_HANDOFF",
+                reason="知识缺少可可靠展示的用户排查方案",
+                error_code="RAG_REPLY_INVALID",
+                safety_risk=False,
+                persist_histories=False,
+            )
+        # 本地摘要已有可直接使用的条件/安全步骤，不额外调用模型。
+        adapted_reply = knowledge.answer
+    advice["customer_reply"] = adapted_reply
+    return QualityDecision(
+        action=QualityAction.ADVISE,
+        branch="B20_ADVISE",
+        message=_with_handoff_suggestion(adapted_reply, ctx.question_count),
+        error_code="",
+        advice=advice,
+        new_advice_entries=(knowledge.answer, adapted_reply),
+    )
+
+
+def _validate_quality_order_binding(
+    state: dict[str, Any],
+    context: Any,
+    config: Any,
+    binding: str,
+    category: str,
+    order_repository,
+    issue_repository,
+) -> str | None:
+    """校验待绑定订单的来源、当前归属与商品品类；通过返回 None，失败返回稳定错误码。"""
+    if not binding or order_repository is None:
+        return None
+    # 来源与归属分开：只认可真实工具消息，再回读当前用户数据库，不信模型自报来源。
+    order_pattern = re.compile(
+        r"(?<![A-Za-z0-9_-])" + re.escape(binding) + r"(?![A-Za-z0-9_-])"
+    )
+    source = (
+        "current_user_message"
+        if any(
+            isinstance(m, HumanMessage) and order_pattern.search(m.text)
+            for m in state["messages"]
+        )
+        else None
+    )
+    error_code = "ORDER_SOURCE_REQUIRED"
+    calls = {
+        call["id"]: call
+        for message in state["messages"]
+        if isinstance(message, AIMessage)
+        for call in message.tool_calls
+    }
+    user = context.user_id if isinstance(context, ToolContext) else None
+    if source is None and any(
+        isinstance(m, ToolMessage)
+        and m.name == "query_order"
+        and m.status != "error"
+        and calls.get(m.tool_call_id, {}).get("name") == "query_order"
+        and calls[m.tool_call_id].get("args", {}).get("order_id") == binding
+        and isinstance(m.artifact, dict)
+        and m.artifact.get("ok") is True
+        and (m.artifact.get("data") or {}).get("order_id") == binding
+        for m in state["messages"]
+    ):
+        source = "order_query_result"
+    for message in reversed(state["messages"]):
+        if source or not user:
+            break
+        if not isinstance(message, ToolMessage) or message.status == "error":
+            continue
+        call = calls.get(message.tool_call_id, {})
+        if call.get("name") != message.name:
+            continue
+        if message.name == "recall_issue_memory" and issue_repository is not None:
+            try:
+                payload = json.loads(message.content)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict) or payload.get("ok") is not True:
+                continue
+            data = payload.get("data") or {}
+            if not isinstance(data, dict):
+                continue
+            if data.get("id") and call.get("args", {}).get("issue_id") != data["id"]:
+                continue
+            candidates = data.get("issues", [])
+            orders = data.get("orders", [])
+            if len(candidates) > 1 or len(orders) > 1:
+                error_code = "ORDER_SOURCE_AMBIGUOUS"
+                break
+            try:
+                if any(row.get("order_id") == binding for row in orders) and any(
+                    row.get("order_id") == binding and row.get("source") == "owned_order_query"
+                    for row in issue_repository.orders(user)
+                ):
+                    source = "remembered_order"
+                for candidate in [data] if data.get("id") else candidates:
+                    if source:
+                        break
+                    saved = issue_repository.get(user, candidate["id"])
+                    visible_ids = (
+                        {e["id"] for e in data.get("events", []) if isinstance(e, dict)}
+                        if data.get("id")
+                        else None
+                    )
+                    if visible_ids is None and (
+                        candidate.get("title") != saved["title"]
+                        or not order_pattern.search(saved["title"])
+                    ):
+                        continue
+                    if any(
+                        e["source"] == "user_statement"
+                        and e.get("message_id")
+                        and (visible_ids is None or e["id"] in visible_ids)
+                        and order_pattern.search(e["payload"].get("quote", ""))
+                        for e in saved["events"]
+                    ):
+                        source = "historical_user_reference"
+            except LookupError:
+                # 历史引用已失效或不属于当前用户，不能使用旧工具快照放行。
+                continue
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+                error_code = "ORDER_SOURCE_UNAVAILABLE"
+    if not user:
+        error_code = "CONTEXT_REQUIRED"
+    owned = order_repository.find_owned(binding, user) if source and user else None
+    if source and user and owned is None:
+        error_code = "ORDER_NOT_FOUND"
+    emit_diagnostic(
+        "order_source_diagnostic",
+        {
+            "stage": "order_source_validation",
+            "source": source,
+            "error_code": None if owned is not None else error_code,
+            "ownership_verified": owned is not None,
+        },
+        config=config,
+    )
+    if owned is None:
+        return error_code
+    prefix = {"headphones": "HP-P-", "mice": "MS-P-", "keyboards": "KB-P-"}[category]
+    if not any(item.product_id.startswith(prefix) for item in owned.items):
+        return "ORDER_PRODUCT_MISMATCH"
+    return None
+
+
 def create_support_tools(
     repository, gateway: HandoffGateway, *, order_repository=None, issue_repository=None
 ) -> list[BaseTool]:
@@ -631,132 +1197,23 @@ def create_support_tools(
             }
         )
         binding = order_id or ("" if new_issue else state.get("support_order_id", ""))
-        if binding and order_repository is not None:
-            # 来源与归属分开：只认可真实工具消息，再回读当前用户数据库，不信模型自报来源。
-            order_pattern = re.compile(
-                r"(?<![A-Za-z0-9_-])" + re.escape(binding) + r"(?![A-Za-z0-9_-])"
+        order_error = _validate_quality_order_binding(
+            state,
+            runtime.context,
+            runtime.config,
+            binding,
+            category,
+            order_repository,
+            issue_repository,
+        )
+        if order_error is not None:
+            decision = decide_quality_action(QualityDecisionContext(order_error_code=order_error))
+            return command(
+                runtime,
+                {},
+                ToolResult.failure(decision.error_code or order_error, decision.message),
             )
-            source = (
-                "current_user_message"
-                if any(
-                    isinstance(m, HumanMessage) and order_pattern.search(m.text)
-                    for m in state["messages"]
-                )
-                else None
-            )
-            error_code = "ORDER_SOURCE_REQUIRED"
-            calls = {
-                call["id"]: call
-                for message in state["messages"]
-                if isinstance(message, AIMessage)
-                for call in message.tool_calls
-            }
-            user = runtime.context.user_id if isinstance(runtime.context, ToolContext) else None
-            if source is None and any(
-                isinstance(m, ToolMessage)
-                and m.name == "query_order"
-                and m.status != "error"
-                and calls.get(m.tool_call_id, {}).get("name") == "query_order"
-                and calls[m.tool_call_id].get("args", {}).get("order_id") == binding
-                and isinstance(m.artifact, dict)
-                and m.artifact.get("ok") is True
-                and (m.artifact.get("data") or {}).get("order_id") == binding
-                for m in state["messages"]
-            ):
-                source = "order_query_result"
-            for message in reversed(state["messages"]):
-                if source or not user:
-                    break
-                if not isinstance(message, ToolMessage) or message.status == "error":
-                    continue
-                call = calls.get(message.tool_call_id, {})
-                if call.get("name") != message.name:
-                    continue
-                if message.name == "recall_issue_memory" and issue_repository is not None:
-                    try:
-                        payload = json.loads(message.content)
-                    except (TypeError, ValueError):
-                        continue
-                    if not isinstance(payload, dict) or payload.get("ok") is not True:
-                        continue
-                    data = payload.get("data") or {}
-                    if not isinstance(data, dict):
-                        continue
-                    if data.get("id") and call.get("args", {}).get("issue_id") != data["id"]:
-                        continue
-                    candidates = data.get("issues", [])
-                    orders = data.get("orders", [])
-                    if len(candidates) > 1 or len(orders) > 1:
-                        error_code = "ORDER_SOURCE_AMBIGUOUS"
-                        break
-                    try:
-                        if any(row.get("order_id") == binding for row in orders) and any(
-                            row.get("order_id") == binding
-                            and row.get("source") == "owned_order_query"
-                            for row in issue_repository.orders(user)
-                        ):
-                            source = "remembered_order"
-                        for candidate in [data] if data.get("id") else candidates:
-                            if source:
-                                break
-                            saved = issue_repository.get(user, candidate["id"])
-                            visible_ids = (
-                                {e["id"] for e in data.get("events", []) if isinstance(e, dict)}
-                                if data.get("id")
-                                else None
-                            )
-                            if visible_ids is None and (
-                                candidate.get("title") != saved["title"]
-                                or not order_pattern.search(saved["title"])
-                            ):
-                                continue
-                            if any(
-                                e["source"] == "user_statement"
-                                and e.get("message_id")
-                                and (visible_ids is None or e["id"] in visible_ids)
-                                and order_pattern.search(e["payload"].get("quote", ""))
-                                for e in saved["events"]
-                            ):
-                                source = "historical_user_reference"
-                    except LookupError:
-                        # 历史引用已失效或不属于当前用户，不能使用旧工具快照放行。
-                        continue
-                    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
-                        error_code = "ORDER_SOURCE_UNAVAILABLE"
-            if not user:
-                error_code = "CONTEXT_REQUIRED"
-            owned = order_repository.find_owned(binding, user) if source and user else None
-            if source and user and owned is None:
-                error_code = "ORDER_NOT_FOUND"
-            emit_diagnostic(
-                "order_source_diagnostic",
-                {
-                    "stage": "order_source_validation",
-                    "source": source,
-                    "error_code": None if owned is not None else error_code,
-                    "ownership_verified": owned is not None,
-                },
-                config=runtime.config,
-            )
-            if owned is None:
-                message = {
-                    "ORDER_SOURCE_REQUIRED": "暂时无法确认订单来源，请提供订单号或核对之前的订单。",
-                    "ORDER_SOURCE_AMBIGUOUS": "之前问过多个问题或订单，请先确认这次要查哪一笔。",
-                    "ORDER_SOURCE_UNAVAILABLE": "暂时无法核对之前的订单记录，请提供订单号。",
-                    "CONTEXT_REQUIRED": "登录状态暂时无法确认，请重新登录后查询。",
-                }.get(error_code, "订单不存在或不属于当前用户。")
-                return command(
-                    runtime,
-                    {},
-                    ToolResult.failure(error_code, message),
-                )
-            prefix = {"headphones": "HP-P-", "mice": "MS-P-", "keyboards": "KB-P-"}[category]
-            if not any(item.product_id.startswith(prefix) for item in owned.items):
-                return command(
-                    runtime,
-                    {},
-                    ToolResult.failure("ORDER_PRODUCT_MISMATCH", "订单与商品品类不符。"),
-                )
+
         state.update(
             advance_question(
                 state,
@@ -796,35 +1253,11 @@ def create_support_tools(
                     snapshot = issue_repository.get(runtime.context.user_id, selected)
             except Exception:
                 snapshot = None
-        if state.get("support_handoff_history", {}).get(f"quality:{key}"):
-            return handoff(runtime, state, "当前问题已转人工，复用交接结果")
-        if state["support_question_count"] >= AUTO_HANDOFF_FROM:
-            return handoff(runtime, state, "同一质量问题第6次有效求解仍未解决，自动转人工")
         history = {k: list(v) for k, v in state.get("support_advice_history", {}).items()}
         env_history = dict(state.get("support_environment_history", {}))
-        clarification_history = {
-            k: list(v) for k, v in state.get("support_clarification_history", {}).items()
-        }
-        if snapshot and snapshot.get("conflicts"):
-            fields = list(snapshot["conflicts"])
-            message = (
-                "你前后提到的"
-                + "、".join(fields)
-                + "不一致，请说明这次的情况。如果前面说错了，请明确指出要更正的内容。"
-            )
-            result = {
-                "action": "clarification",
-                "message": message,
-                "missing_information": fields,
-                "request_count": state["support_question_count"],
-            }
-            state.update(
-                support_phase="awaiting_information",
-                support_result=result,
-                support_advice={},
-                support_error_code="ISSUE_FACT_CONFLICT",
-            )
-            return command(runtime, state, ToolResult(ok=True, data=result))
+        clarification_history, flags_history, visible_asked, active_flags = (
+            extract_clarification_and_flags(state, key)
+        )
         prev_key = runtime.state.get("support_problem_key")
         switched_problem = bool(prev_key and prev_key != key) or new_issue
         previous_env = "" if new_issue else env_history.get(key, "")
@@ -847,6 +1280,7 @@ def create_support_tools(
                 if text
             )
         attempts = list(dict.fromkeys([*historical, *history.get(key, [])]))
+        last_advice = {} if switched_problem else dict(state.get("support_advice") or {})
         query = query.model_copy(
             update={"environment": effective_env, "attempted_solutions": attempts}
         )
@@ -873,289 +1307,123 @@ def create_support_tools(
             )
         )
         safety_risk = has_safety_risk_term(" ".join([query.issue, query.environment, latest_user]))
-        last_advice = {} if switched_problem else dict(state.get("support_advice") or {})
-        has_prior_advice = bool(_last_advice_display_text(last_advice))
-        remaining_last_actions = (
-            _unconfirmed_last_advice_actions(last_advice, all_user_statements)
-            if has_prior_advice
-            else ()
-        )
-        reported_last = _reported_last_advice_outcome(
-            latest_user, last_advice, all_user_statements
-        )
-        asked_for_key = clarification_history.get(key, [])
-        already_asked_last = (
-            _ASK_LAST_RESULT_MARKER in asked_for_key or ASK_LAST_ADVICE_RESULT in asked_for_key
-        )
-        can_ask_last_result = (
-            query.is_question
-            and has_prior_advice
-            and not safety_risk
-            and not reported_last
-            and not already_asked_last
+        fast_safety_handoff = bool(
+            isinstance(runtime.context, ToolContext) and runtime.context.fast_safety_handoff
         )
 
-        def ask_last_advice_result():
-            msg, missing_items = _format_unconfirmed_steps_question(remaining_last_actions)
-            clarification_history[key] = [
-                *clarification_history.get(key, []),
-                _ASK_LAST_RESULT_MARKER,
-                msg,
-            ]
-            if SUGGEST_HANDOFF_FROM <= state["support_question_count"] < AUTO_HANDOFF_FROM:
-                msg += HANDOFF_SUGGESTION
-            res = {
-                "action": "clarification",
-                "message": msg,
-                "missing_information": missing_items,
+        def apply_decision(decision: QualityDecision) -> Command:
+            if decision.diagnostic is not None:
+                diag_name, diag_payload = decision.diagnostic
+                emit_diagnostic(diag_name, diag_payload, config=runtime.config)
+            if not decision.preserve_error_code and decision.error_code is not None:
+                state["support_error_code"] = decision.error_code
+            if decision.action == QualityAction.HANDOFF:
+                return handoff(
+                    runtime,
+                    state,
+                    decision.reason,
+                    safety_risk=decision.safety_risk,
+                )
+            if decision.append_clarification:
+                clarification_history[key] = [*visible_asked, decision.append_clarification]
+            if decision.add_flags:
+                flags_history[key] = set(active_flags) | set(decision.add_flags)
+            if decision.new_advice_entries:
+                history[key] = list(dict.fromkeys([*attempts, *decision.new_advice_entries]))
+            is_advice = decision.action == QualityAction.ADVISE
+            result = {
+                "action": "advice" if is_advice else "clarification",
+                "message": decision.message,
                 "request_count": state["support_question_count"],
+                **decision.result_extras,
+                **(decision.advice or {}),
             }
-            state.update(
-                support_advice=last_advice,
-                support_advice_history=history,
-                support_environment_history=env_history,
-                support_clarification_history=clarification_history,
-                support_phase="awaiting_information",
-                support_result=res,
-                support_error_code="",
-            )
-            return command(
-                runtime,
-                state,
-                ToolResult(ok=True, data=res),
-                allow_advice_write=allow_advice_write,
-            )
-
-        state["support_error_code"] = ""
-        caller = runtime.state["messages"][-1] if runtime.state.get("messages") else None
-        if (
-            safety_risk
-            and isinstance(caller, AIMessage)
-            and caller.name == "deterministic_quality_safety_query"
-        ):
-            return handoff(
-                runtime,
-                state,
-                "用户反馈发烫/异味等安全风险，不放行普通排查，直接转人工",
-                safety_risk=True,
-            )
-        try:
-            knowledge = repository.find(query)
-        except Exception as exc:
-            code = rag_error_code(exc)
-            if code in {"RAG_NO_APPLICABLE_RULE", "RAG_NO_CANDIDATES"} and can_ask_last_result:
-                return ask_last_advice_result()
-            state["support_error_code"] = code
-            rag_decision = getattr(exc, "rag_decision", None)
-            asked_list = clarification_history.get(key, [])
-            already_clarified_no_rule = _NO_RULE_CLARIFY_MARKER in asked_list
-            already_offered_after_tried = _OFFER_HANDOFF_AFTER_TRIED_MARKER in asked_list
-            if (
-                code == "RAG_NO_APPLICABLE_RULE"
-                and rag_decision == "not_applicable"
-                and not safety_risk
-                and query.is_question
-                and has_prior_advice
-                and reported_last
-                and bool(extract_tried_actions([latest_user]))
-                and not already_asked_last
-                and not already_offered_after_tried
-                and state["support_question_count"] < SUGGEST_HANDOFF_FROM
-            ):
-                msg = (
-                    "刚才给你的排查步骤先不用重复试了，目前没有其他可直接套用的安全方案。"
-                    "需要我帮你转人工继续看看吗？"
-                )
-                clarification_history[key] = [*asked_list, _OFFER_HANDOFF_AFTER_TRIED_MARKER]
-                emit_diagnostic(
-                    "rag_diagnostic",
-                    {
-                        "stage": "no_applicable_rule_clarification",
-                        "error_code": code,
-                        "clarification_reason": OFFER_HANDOFF_AFTER_TRIED_REASON,
-                        "missing_slot": None,
-                    },
-                    config=runtime.config,
-                )
-                res = {
-                    "action": "clarification",
-                    "message": msg,
-                    "code": code,
-                    "clarification_reason": OFFER_HANDOFF_AFTER_TRIED_REASON,
-                    "missing_information": ["是否需要转人工处理"],
-                    "request_count": state["support_question_count"],
-                }
-                state.update(
-                    support_advice=last_advice,
+            update_fields: dict[str, Any] = {
+                "support_phase": "advised" if is_advice else "awaiting_information",
+                "support_result": result,
+                "support_advice": (
+                    decision.advice
+                    if is_advice
+                    else ({} if decision.reset_advice else last_advice)
+                ),
+            }
+            if decision.persist_histories:
+                update_fields.update(
                     support_advice_history=history,
                     support_environment_history=env_history,
                     support_clarification_history=clarification_history,
-                    support_phase="awaiting_information",
-                    support_result=res,
+                    support_flags=flags_history,
                 )
-                return command(
-                    runtime,
-                    state,
-                    ToolResult(ok=True, data=res),
-                    allow_advice_write=allow_advice_write,
-                )
-            if (
-                code == "RAG_NO_APPLICABLE_RULE"
-                and rag_decision == "not_applicable"
-                and not safety_risk
-                and not has_prior_advice
-                and not already_clarified_no_rule
+            state.update(update_fields)
+            return command(
+                runtime,
+                state,
+                ToolResult(ok=True, data=result),
+                allow_advice_write=allow_advice_write,
+            )
+
+        pre_ctx = QualityDecisionContext(
+            retrieved=False,
+            query=query,
+            question_count=state["support_question_count"],
+            has_cached_handoff=bool(
+                state.get("support_handoff_history", {}).get(f"quality:{key}")
+            ),
+            conflict_fields=tuple(snapshot["conflicts"])
+            if snapshot and snapshot.get("conflicts")
+            else (),
+            effective_env=effective_env,
+            attempts=tuple(attempts),
+            latest_user=latest_user,
+            all_user_statements=all_user_statements,
+            safety_risk=safety_risk,
+            fast_safety_handoff=fast_safety_handoff,
+            last_advice=last_advice,
+            asked_questions=visible_asked,
+            flags=active_flags,
+        )
+        pre_decision = decide_quality_action(pre_ctx)
+        if pre_decision.action != QualityAction.RETRIEVE:
+            return apply_decision(pre_decision)
+
+        state["support_error_code"] = ""
+        knowledge = None
+        retrieval_error_code = None
+        rag_decision = None
+        try:
+            knowledge = repository.find(query)
+        except Exception as exc:
+            retrieval_error_code = rag_error_code(exc)
+            rag_decision = getattr(exc, "rag_decision", None)
+        else:
+            if hasattr(repository, "explain_skipped_experience") and (
+                knowledge is None or knowledge.data_origin != "evolved_experience"
             ):
-                known_text = " ".join([query.issue, effective_env, latest_user])
-                label = symptom_label(query.category, known_text)
-                picked = pick_low_risk_clarification(
-                    query.category, label, known_text, asked_list
-                )
-                if picked is not None:
-                    slot_key, question, field_label = picked
-                    msg = question
-                    clarification_history[key] = [*asked_list, _NO_RULE_CLARIFY_MARKER, question]
-                    if SUGGEST_HANDOFF_FROM <= state["support_question_count"] < AUTO_HANDOFF_FROM:
-                        msg += HANDOFF_SUGGESTION
+                explained = repository.explain_skipped_experience(query)
+                if explained is not None:
+                    skip_reason, skipped_target = explained
                     emit_diagnostic(
                         "rag_diagnostic",
                         {
-                            "stage": "no_applicable_rule_clarification",
-                            "error_code": code,
-                            "clarification_reason": NO_RULE_CLARIFY_REASON,
-                            "missing_slot": slot_key,
+                            "stage": "experience_linkage",
+                            "experience_id": None,
+                            "experience_mode": None,
+                            "target_knowledge_id": skipped_target,
+                            "skip_reason": skip_reason,
                         },
                         config=runtime.config,
                     )
-                    res = {
-                        "action": "clarification",
-                        "message": msg,
-                        "code": code,
-                        "clarification_reason": NO_RULE_CLARIFY_REASON,
-                        "missing_slot": slot_key,
-                        "missing_information": [field_label],
-                        "request_count": state["support_question_count"],
-                    }
-                    state.update(
-                        support_advice={},
-                        support_advice_history=history,
-                        support_environment_history=env_history,
-                        support_clarification_history=clarification_history,
-                        support_phase="awaiting_information",
-                        support_result=res,
-                    )
-                    return command(
-                        runtime,
-                        state,
-                        ToolResult(ok=True, data=res),
-                        allow_advice_write=allow_advice_write,
-                    )
-            reason = RAG_ERROR_MESSAGES.get(code, "知识服务异常，无法核实适用规则")
-            if code == "RAG_NO_APPLICABLE_RULE" and rag_decision == "not_applicable":
-                if already_clarified_no_rule:
-                    known_text = " ".join([query.issue, effective_env, latest_user])
-                    has_model = "型号" in " ".join(asked_list) or has_known_model(known_text)
-                    reason = (
-                        POST_CLARIFY_MODEL_REASON if has_model else POST_CLARIFY_GENERAL_REASON
-                    )
-                elif already_offered_after_tried:
-                    reason = "已完成已给排查步骤且仍无其他适用规则"
-            return handoff(runtime, state, f"{code}：{reason}", safety_risk=safety_risk)
-        if hasattr(repository, "explain_skipped_experience") and (
-            knowledge is None or knowledge.data_origin != "evolved_experience"
-        ):
-            explained = repository.explain_skipped_experience(query)
-            if explained is not None:
-                skip_reason, skipped_target = explained
-                emit_diagnostic(
-                    "rag_diagnostic",
-                    {
-                        "stage": "experience_linkage",
-                        "experience_id": None,
-                        "experience_mode": None,
-                        "target_knowledge_id": skipped_target,
-                        "skip_reason": skip_reason,
-                    },
-                    config=runtime.config,
-                )
-        if knowledge is None:
-            if can_ask_last_result:
-                return ask_last_advice_result()
-            state["support_error_code"] = "KNOWLEDGE_NO_RULE"
-            return handoff(runtime, state, "未查询到适用的故障知识", safety_risk=safety_risk)
-        handling = knowledge.source.get("handling", "basic_troubleshooting")
-        if safety_risk:
-            return handoff(
-                runtime,
-                state,
-                "用户反馈发烫/异味等安全风险，不放行普通排查，直接转人工",
-                safety_risk=True,
+
+        post_decision = decide_quality_action(
+            replace(
+                pre_ctx,
+                retrieved=True,
+                knowledge=knowledge,
+                retrieval_error_code=retrieval_error_code,
+                rag_decision=rag_decision,
             )
-        if handling not in {"basic_troubleshooting", "clarify"}:
-            return handoff(
-                runtime, state, "规则冲突或知识不支持自动排查", safety_risk=safety_risk
-            )
-        advice = knowledge.model_dump(mode="json")
-        user_statements = all_user_statements
-        if handling == "clarify":
-            known_text = " ".join([*all_user_statements, effective_env])
-            asked = clarification_history.get(key, [])
-            tried_actions = extract_tried_actions(all_user_statements)
-            message, is_new_question = _select_clarification_message(
-                knowledge.missing_information,
-                known_text,
-                asked,
-                tried_actions,
-                last_advice_text=_last_advice_display_text(last_advice),
-                category=query.category,
-            )
-            if not message:
-                return handoff(runtime, state, "相关规则缺少可核实的澄清条件")
-            if is_new_question:
-                clarification_history[key] = [*asked, message]
-            phase = "awaiting_information"
-        elif is_solution_attempted(
-            knowledge.answer,
-            attempts,
-            adapt_experience_reply(knowledge, query),
-            user_statements=user_statements,
-        ):
-            if can_ask_last_result:
-                return ask_last_advice_result()
-            message = "刚才给你的排查步骤先不用重复试了，目前没有其他可直接套用的安全方案。"
-            if state["support_question_count"] < SUGGEST_HANDOFF_FROM:
-                message += "需要我帮你转人工继续看看吗？"
-            phase = "awaiting_information"
-        else:
-            message = adapt_experience_reply(knowledge, query)
-            if not message:
-                if knowledge.data_origin == "ragflow_retrieval":
-                    state["support_error_code"] = "RAG_REPLY_INVALID"
-                    return handoff(runtime, state, "知识缺少可可靠展示的用户排查方案")
-                # 本地摘要已有可直接使用的条件/安全步骤，不额外调用模型。
-                message = knowledge.answer
-            advice["customer_reply"] = message
-            history[key] = list(dict.fromkeys([*attempts, knowledge.answer, message]))
-            phase = "advised"
-        if SUGGEST_HANDOFF_FROM <= state["support_question_count"] < AUTO_HANDOFF_FROM:
-            message += HANDOFF_SUGGESTION
-        result = {
-            "action": "advice" if phase == "advised" else "clarification",
-            "message": message,
-            "request_count": state["support_question_count"],
-            **advice,
-        }
-        state.update(
-            support_advice=advice if phase == "advised" else last_advice,
-            support_advice_history=history,
-            support_environment_history=env_history,
-            support_clarification_history=clarification_history,
-            support_phase=phase,
-            support_result=result,
         )
-        return command(
-            runtime, state, ToolResult(ok=True, data=result), allow_advice_write=allow_advice_write
-        )
+        return apply_decision(post_decision)
 
     @tool("handoff_to_human")
     def handoff_to_human(
