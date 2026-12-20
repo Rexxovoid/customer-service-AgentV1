@@ -19,7 +19,7 @@ from openai import (
     LengthFinishReasonError,
     PermissionDeniedError,
 )
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from ragflow_sdk import RAGFlow
 from requests.adapters import HTTPAdapter
 
@@ -222,6 +222,36 @@ class RuleSelection(BaseModel):
         default=None,
         description="与clarifying_question对应的缺失条件槽位",
     )
+
+    @field_validator("clarifying_slot", "last_advice_feedback", mode="before")
+    @classmethod
+    def _empty_str_to_none(cls, value):
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("clarifying_question", "customer_reply", mode="before")
+    @classmethod
+    def _null_str_to_empty(cls, value):
+        if value is None:
+            return ""
+        return value
+
+    @field_validator("missing_information", mode="before")
+    @classmethod
+    def _null_list_to_empty(cls, value):
+        if value is None:
+            return []
+        return value
+
+    @field_validator("unconfirmed_steps", mode="before")
+    @classmethod
+    def _normalize_unconfirmed_steps(cls, value):
+        if value is None:
+            return []
+        if isinstance(value, (list, tuple)):
+            return list(value)[:3]
+        return value
 
 
 _INTERNAL_REPLY_MARKERS = ("知识依据", "reference_text", "chunk_id")

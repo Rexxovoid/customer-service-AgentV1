@@ -4,7 +4,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from orderagent.evolution.engine import EvolutionEngine
 from orderagent.evolution.rehearsal import preview_cases, rehearse
@@ -28,7 +28,7 @@ class EvolutionRunRequest(BaseModel):
 class ProposalReviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["preview", "publish", "reject", "rollback", "update"]
-    review_note: str = Field(default="", max_length=500)
+    review_note: str | None = Field(default=None, max_length=300)
     question: str | None = Field(default=None, max_length=200)
     answer: str | None = Field(default=None, max_length=2000)
     customer_reply: str | None = Field(default=None, max_length=1800)
@@ -161,14 +161,22 @@ def build_admin_router(ctx: WebRuntime) -> APIRouter:
                 review_note=body.review_note,
                 preview_cases=preview_cases() if body.action == "preview" else None,
             )
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except ValidationError:
+            raise HTTPException(
+                400, "经验字段格式不合法，请检查标题、回复及条件格式。"
+            ) from None
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         finally:
             ctx.evolution_lock.release()
-        result = {"proposal": proposal, "overview": admin_overview()}
-        if body.action == "preview" and "holdout_preview" in proposal["comparison"]:
-            result["holdout_preview"] = proposal["comparison"].pop("holdout_preview")
-        return result
+        extra = (
+            {"holdout_preview": proposal["comparison"].pop("holdout_preview")}
+            if body.action == "preview" and "holdout_preview" in proposal["comparison"]
+            else {}
+        )
+        return {"proposal": proposal, "overview": admin_overview(), **extra}
 
     @router.post("/api/admin/evolution/weights/{knowledge_id}/reset")
     def admin_evolution_weight_reset(
@@ -178,6 +186,8 @@ def build_admin_router(ctx: WebRuntime) -> APIRouter:
     ):
         try:
             stat = ctx.evolution_repo.reset_weight(knowledge_id, weight=body.weight, lock=body.lock)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         return {"stat": stat, "overview": admin_overview()}

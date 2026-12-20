@@ -282,7 +282,7 @@ class EvolutionEngine:
         """只在问题事件变化、到期或首次分析时运行。"""
         with self.issues.connect() as db:
             signature = self._signature(db, self.issues.cutoff())
-        runs = self.evolution.list_runs(limit=1)
+        runs = [r for r in self.evolution.list_runs(limit=100) if r.get("trigger") != "synthetic"]
         if runs and runs[0]["summary"].get("signature") == signature:
             return None
         if (
@@ -782,7 +782,13 @@ class EvolutionEngine:
             question=refined.question,
             answer=refined.answer,
             customer_reply=refined.customer_reply,
-            aliases=list(dict.fromkeys([*draft["aliases"], *refined.aliases]))[:16],
+            aliases=list(
+                dict.fromkeys(
+                    alias
+                    for alias in [*draft["aliases"], *refined.aliases]
+                    if normalize_issue(alias)
+                )
+            )[:16],
             missing_information=refined.missing_information or draft["missing_information"],
         )
 

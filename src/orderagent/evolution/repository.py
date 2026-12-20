@@ -161,10 +161,13 @@ class EvolutionRepository:
     def _ensure_snapshot(self) -> int:
         """仅按SQLite版本号+文件状态缓存已发布经验与权重，避免热路径重复全表反序列化。"""
         with self.connect() as db:
+            db.execute("BEGIN")
             token = self._db_token(db)
             with self._snapshot_lock:
-                if self._snapshot_token == token:
-                    return token[0]
+                hit = self._snapshot_token == token
+            if hit:
+                db.commit()
+                return token[0]
             rows = db.execute(
                 "SELECT * FROM experience_proposals WHERE status='published' "
                 "ORDER BY sample_count DESC, updated_at DESC"
@@ -184,6 +187,7 @@ class EvolutionRepository:
                 "FROM knowledge_stats",
                 (self.min_users,),
             ).fetchall()
+            db.commit()
             weights_all: dict[str, float] = {}
             weights_by_cat: dict[str, dict[str, float]] = {}
             for cat, kid, weight in weight_rows:
@@ -631,7 +635,7 @@ class EvolutionRepository:
         action: str,
         *,
         edits: dict | None = None,
-        review_note: str = "",
+        review_note: str | None = None,
         preview_cases: dict[str, list[str]] | None = None,
     ) -> dict:
         """管理员审核/编辑/发布/回滚经验草案；发布前强校验SupportKnowledge结构。"""
@@ -641,6 +645,12 @@ class EvolutionRepository:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             item = self._read_proposal(db, proposal_id)
+            if action == "publish" and item["status"] == "published":
+                raise ValueError("该经验已发布，如需调整线上内容请点击保存更新。")
+            if action == "reject" and item["status"] in {"published", "rejected"}:
+                raise ValueError("仅待审核或已回滚草案可执行驳回。")
+            if action == "rollback" and item["status"] != "published":
+                raise ValueError("仅已发布的经验支持回滚")
             if edits:
                 for text_field in ("question", "answer", "customer_reply", "applicability"):
                     if text_field in edits and edits[text_field] is not None:
@@ -706,13 +716,17 @@ class EvolutionRepository:
             elif action == "reject":
                 next_status = "rejected"
             elif action == "rollback":
-                if item["status"] != "published":
-                    raise ValueError("仅已发布的经验支持回滚")
                 next_status = "rolled_back"
-            elif action == "update" and item["status"] == "published":
-                version += 1
+            elif action == "update":
+                if item["status"] == "published":
+                    version += 1
+                else:
+                    db.execute(
+                        "UPDATE experience_proposals SET comparison=? WHERE id=?",
+                        (json.dumps({}), proposal_id),
+                    )
 
-            note = review_note.strip() if review_note else item["review_note"]
+            note = item["review_note"] if review_note is None else review_note.strip()
             db.execute(
                 """
                 UPDATE experience_proposals SET

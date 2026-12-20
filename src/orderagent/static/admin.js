@@ -33,6 +33,11 @@ const skipReasonLabels = {
   selector_chose_original: "规则选择器优先采用原文",
   stale_or_rolled_back: "复核时经验已变更或回滚",
 };
+const clarificationReasonLabels = {
+  low_risk_no_applicable_rule_missing_context: "低风险补问关键条件",
+  low_risk_post_advice_tried_no_applicable_rule: "已试方案仍无适用规则（询问是否转人工）",
+};
+const SANDBOX_EMPTY_HINT = "在左侧输入用户口语化售后问题，点击「立即测试命中」查看本地检索器会选中的方案、来源与权重。";
 const holdoutStates = {
   gained: {cls: "gained", label: "新增命中", change: "未命中 → 命中"},
   lost: {cls: "lost", label: "失去命中", change: "命中 → 未命中"},
@@ -43,6 +48,8 @@ const holdoutStates = {
 let csrf = "";
 let overview = null;
 let proposalFilter = "";
+let overviewSeq = 0;
+let refreshInFlight = 0;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -188,11 +195,18 @@ async function connect() {
     $("#console").hidden = !isAdmin;
     $("#auth-screen").hidden = isAdmin;
     if (!isAdmin) {
+      overviewSeq += 1;
       overview = null;
+      $("#proposal-list").replaceChildren();
+      $("#sandbox-result").replaceChildren();
       $("#admin-password").focus();
       return;
     }
+    $("#admin-login-error").textContent = "";
     $("#admin-user-pill").textContent = session.username;
+    if (!$("#sandbox-result").children.length) {
+      $("#sandbox-result").replaceChildren(el("div", "empty", SANDBOX_EMPTY_HINT));
+    }
     await refreshOverview();
   } catch (error) {
     $("#admin-login-error").textContent = error.message || "无法连接本地服务";
@@ -200,12 +214,22 @@ async function connect() {
 }
 
 async function refreshOverview() {
+  const seq = ++overviewSeq;
+  const refreshBtn = $("#evo-refresh");
+  refreshInFlight += 1;
+  if (refreshBtn) refreshBtn.disabled = true;
   try {
-    overview = await request("/api/admin/evolution/overview");
+    const nextOverview = await request("/api/admin/evolution/overview");
+    if (seq !== overviewSeq) return;
+    overview = nextOverview;
     renderOverview();
   } catch (error) {
+    if (seq !== overviewSeq) return;
     if (error.status === 401 || error.status === 403) await connect();
     else toast(error.message || "加载演化数据失败");
+  } finally {
+    refreshInFlight = Math.max(0, refreshInFlight - 1);
+    if (refreshBtn) refreshBtn.disabled = refreshInFlight > 0;
   }
 }
 
@@ -217,11 +241,12 @@ function renderOverview() {
   const simulation = overview.rehearsal;
   $("#rehearsal").hidden = !simulation;
   if (simulation) {
-    const s = simulation.summary;
+    const s = simulation.summary || {};
+    const groups = Array.isArray(s.groups) ? s.groups : [];
     $("#rehearsal-summary").textContent = "最近合成测试 · " + simulation.scanned_issues +
-      " 条生成样本 · 留出问法命中 " + s.holdout_hits + "/" + s.holdout_count +
-      " · " + s.passed + " 条通过对比 · 展开查看各组结果";
-    $("#rehearsal-results").replaceChildren(...s.groups.map(g => el("span", "",
+      " 条生成样本 · 留出问法命中 " + (s.holdout_hits ?? 0) + "/" + (s.holdout_count ?? 0) +
+      " · " + (s.passed ?? 0) + " 条通过对比 · 展开查看各组结果";
+    $("#rehearsal-results").replaceChildren(...groups.map(g => el("span", "",
       categoryNames[g.category] + " · " + g.label + " " + g.matched + "/" + g.total +
       (g.existing ? "（已有同主题）" : g.passed ? "（通过）" : "（待核对）"))));
   }
@@ -349,19 +374,29 @@ function renderProposals() {
         (reasons.length ? " · " + reasons.join("；") : "");
     }
     if (p.comparison?.positive_count) showComparison(p.comparison, "上次发布对比");
-    editor.addEventListener("input", () => { invalidatePreview("内容已调整，请重新对比。"); });
+    [fQuestion.ctrl, fApplicability.ctrl, fAnswer.ctrl, fReply.ctrl, fAliases.ctrl].forEach(ctrl => {
+      ctrl.addEventListener("input", () => { invalidatePreview("内容已调整，请重新对比。"); });
+    });
+    let reviewInFlight = false;
+    const cardActionBtns = [];
     const submitReview = async (action, label) => {
+      if (reviewInFlight) return;
+      reviewInFlight = true;
+      cardActionBtns.forEach(b => { b.disabled = true; });
       const ticket = ++previewTicket;
       if (action === "preview") {
         clearHoldoutPreview();
         report.textContent = "正在对比当前编辑…";
       }
       try {
-        const edits = action === "rollback" || action === "reject" ? {} : readEdits();
+        const edits = action === "rollback" || action === "reject"
+          ? {review_note: fNote.ctrl.value.trim()}
+          : readEdits();
         const res = await request(`/api/admin/evolution/proposals/${encodeURIComponent(p.id)}/review`, {action, ...edits});
         if (action === "preview") {
           if (ticket !== previewTicket || !card.isConnected) return;
-          if (JSON.stringify(edits) !== JSON.stringify(readEdits())) {
+          const comparable = x => JSON.stringify({...x, review_note: ""});
+          if (comparable(edits) !== comparable(readEdits())) {
             invalidatePreview("内容已调整，请重新对比。");
             return;
           }
@@ -370,16 +405,27 @@ function renderProposals() {
           renderHoldoutPreview(holdoutBox, res.holdout_preview);
           return;
         }
+        overviewSeq += 1;
         overview = res.overview;
         renderOverview();
         toast(`${p.id} 已${label}`);
       } catch (error) {
+        const msg = error.message || (action === "preview" ? "对比失败，请检查内容或稍后重试。" : "操作失败");
         if (action === "preview") {
-          if (ticket !== previewTicket || !card.isConnected) return;
-          clearHoldoutPreview();
-          report.textContent = "对比失败，请检查内容或稍后重试。";
+          if (ticket === previewTicket && card.isConnected) {
+            clearHoldoutPreview();
+            report.textContent = msg;
+          }
+        } else if (card.isConnected) {
+          report.textContent = msg;
         }
-        toast(error.message || "操作失败");
+        toast(msg);
+        if (error.status === 401 || error.status === 403) await connect();
+      } finally {
+        reviewInFlight = false;
+        if (card.isConnected) {
+          cardActionBtns.forEach(b => { b.disabled = false; });
+        }
       }
     };
 
@@ -387,7 +433,7 @@ function renderProposals() {
     const info = el("span", "mono", (p.metrics.synthetic ? "模拟用户 " : "独立用户 ") + (p.metrics.user_count || 0) + " 人 · " +
       (p.metrics.expires_at ? "最早证据到期 " + formatTime(p.metrics.expires_at) : "样本不足或待重新分析"));
     const btns = el("div", "proposal-btns");
-    const suggestion = overview.rehearsal?.summary.groups.find(g => g.proposal_id === p.id)?.suggestion;
+    const suggestion = overview.rehearsal?.summary?.groups?.find?.(g => g.proposal_id === p.id)?.suggestion;
     if (suggestion) {
       const use = el("button", "btn small", "试填精简建议");
       use.type = "button";
@@ -403,27 +449,41 @@ function renderProposals() {
     const preview = el("button", "btn small", "发布前对比");
     preview.type = "button";
     preview.addEventListener("click", () => submitReview("preview"));
+    cardActionBtns.push(preview);
     btns.append(preview);
     if (p.status !== "published") {
       const pub = el("button", "btn success small", p.metrics.synthetic ? "审核并发布到客服" : "批准发布");
       pub.type = "button";
-      pub.addEventListener("click", () => submitReview("publish", "发布，后续质量咨询可匹配"));
+      pub.addEventListener("click", () => {
+        if (!window.confirm(`确认发布经验 ${p.id}？发布后将立即参与后续售后质量咨询匹配。`)) return;
+        submitReview("publish", "发布，后续质量咨询可匹配");
+      });
+      cardActionBtns.push(pub);
       btns.append(pub);
     }
     const save = el("button", "btn small", p.status === "published" ? "保存并更新线上话术" : "保存修改");
     save.type = "button";
     save.addEventListener("click", () => submitReview("update", "保存"));
+    cardActionBtns.push(save);
     btns.append(save);
     if (p.status === "published") {
       const rb = el("button", "btn warn small", "一键回滚");
       rb.type = "button";
-      rb.addEventListener("click", () => submitReview("rollback", "回滚下线"));
+      rb.addEventListener("click", () => {
+        if (!window.confirm(`确认回滚经验 ${p.id}？回滚后将撤下该本地经验，不再参与后续咨询匹配。`)) return;
+        submitReview("rollback", "回滚下线");
+      });
+      cardActionBtns.push(rb);
       btns.append(rb);
     }
     if (p.status === "draft") {
       const rej = el("button", "btn danger small", "驳回");
       rej.type = "button";
-      rej.addEventListener("click", () => submitReview("reject", "驳回"));
+      rej.addEventListener("click", () => {
+        if (!window.confirm(`确认驳回草案 ${p.id}？驳回后该草案状态将变更为已驳回，不会发布到客服。`)) return;
+        submitReview("reject", "驳回");
+      });
+      cardActionBtns.push(rej);
       btns.append(rej);
     }
     actions.append(info, btns);
@@ -490,12 +550,21 @@ function renderWeights() {
     const resetBtn = el("button", "btn small", "重置 1.0");
     resetBtn.type = "button";
     resetBtn.addEventListener("click", async () => {
+      if (resetBtn.disabled) return;
+      if (!window.confirm(`确认将方案 ${s.knowledge_id} 的排序权重重置为 1.000？这会解除手动锁定并恢复默认排序权重。`)) return;
+      resetBtn.disabled = true;
       try {
         const res = await request(`/api/admin/evolution/weights/${encodeURIComponent(s.knowledge_id)}/reset`, {weight: 1.0, lock: false});
+        overviewSeq += 1;
         overview = res.overview;
         renderOverview();
         toast(`${s.knowledge_id} 权重已重置为 1.000`);
-      } catch (error) { toast(error.message || "重置失败"); }
+      } catch (error) {
+        toast(error.message || "重置失败");
+        if (error.status === 401 || error.status === 403) await connect();
+      } finally {
+        if (resetBtn.isConnected) resetBtn.disabled = false;
+      }
     });
     opTd.append(resetBtn);
     tr.append(
@@ -540,8 +609,9 @@ function renderDecisions() {
     if (d.target_knowledge_id) idParts.push(`目标 ${d.target_knowledge_id}`);
 
     const statusParts = [];
-    if (d.clarification_reason === "low_risk_no_applicable_rule_missing_context") {
-      statusParts.push(`低风险补问关键条件${d.missing_slot ? ` (${d.missing_slot})` : ""}`);
+    if (d.clarification_reason) {
+      const reasonLabel = clarificationReasonLabels[d.clarification_reason] || d.clarification_reason;
+      statusParts.push(`${reasonLabel}${d.missing_slot ? ` (${d.missing_slot})` : ""}`);
     }
     if (d.skip_reason) statusParts.push(`跳过：${skipReasonLabels[d.skip_reason] || d.skip_reason}`);
     if (d.rerank_order_changed === true) statusParts.push("重排改序");
@@ -590,7 +660,7 @@ function renderRuns() {
       el("td", "mono", r.id),
       el("td", "mono", formatTime(r.created_at)),
       el("td", "", r.trigger === "synthetic" ? "合成测试" : r.trigger),
-      el("td", "", r.use_llm ? label + " · 语义归类 " + (r.summary.semantic?.matched || 0) : "离线统计"),
+      el("td", "", r.use_llm ? label + " · 语义归类 " + (r.summary?.semantic?.matched || 0) : "离线统计"),
       el("td", "mono", String(r.min_frequency)),
       el("td", "mono", String(r.scanned_issues)),
       el("td", "mono", String(r.scanned_events)),
@@ -626,12 +696,21 @@ $("#admin-login-form").addEventListener("submit", async event => {
 });
 
 async function doLogout() {
+  const btn = $("#admin-logout");
+  if (btn && btn.disabled) return;
+  if (btn) btn.disabled = true;
   try {
     await request("/api/admin/logout", {});
+    overviewSeq += 1;
     overview = null;
     await connect();
     toast("已退出登录");
-  } catch (error) { toast(error.message || "退出失败"); }
+  } catch (error) {
+    toast(error.message || "退出失败");
+    if (error.status === 401 || error.status === 403) await connect();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 $("#admin-logout").addEventListener("click", doLogout);
@@ -639,16 +718,19 @@ $("#evo-refresh").addEventListener("click", refreshOverview);
 
 $("#evo-rehearse").addEventListener("click", async event => {
   const btn = event.currentTarget;
+  if (btn.disabled) return;
   btn.disabled = true;
   btn.textContent = "正在回放…";
   try {
     const res = await request("/api/admin/evolution/rehearse", {});
+    overviewSeq += 1;
     overview = res.overview;
     renderOverview();
     $("#rehearsal").open = true;
     toast("回放完成，新增 " + res.run.proposals_created + " 条，刷新 " + res.run.proposals_updated + " 条，未自动发布");
   } catch (error) {
     toast(error.message || "合成测试失败");
+    if (error.status === 401 || error.status === 403) await connect();
   } finally {
     btn.disabled = false;
     btn.textContent = "运行 160 条合成测试";
@@ -657,31 +739,46 @@ $("#evo-rehearse").addEventListener("click", async event => {
 
 $("#evo-run").addEventListener("click", async () => {
   const btn = $("#evo-run");
+  if (btn.disabled) return;
   btn.disabled = true;
   btn.textContent = "分析中…";
   try {
-    const minFreq = Math.max(1, Math.min(100, Number($("#evo-min-freq").value) || 2));
+    const minFreqInput = $("#evo-min-freq");
+    const rawMinFreq = minFreqInput.value.trim();
+    const parsedMinFreq = rawMinFreq === "" ? NaN : Math.trunc(Number(rawMinFreq));
+    const minFreq = Number.isFinite(parsedMinFreq) ? Math.max(1, Math.min(100, parsedMinFreq)) : 2;
+    minFreqInput.value = String(minFreq);
     const useLlm = $("#evo-use-llm").checked;
     const res = await request("/api/admin/evolution/run", {min_frequency: minFreq, use_llm: useLlm});
+    overviewSeq += 1;
     overview = res.overview;
     renderOverview();
     const r = res.run;
     toast(`分析完成：调优权重 ${r.weights_updated} 项，新增草案 ${r.proposals_created} 条${res.llm_fallback ? "（未完成的模型步骤已使用离线结果）" : ""}`);
   } catch (error) {
     toast(error.message || "演化分析失败");
+    if (error.status === 401 || error.status === 403) await connect();
   } finally {
     btn.disabled = false;
     btn.textContent = "运行演化分析";
   }
 });
 
-$("#evo-export").addEventListener("click", async () => {
+$("#evo-export").addEventListener("click", async event => {
+  const btn = event.currentTarget;
+  if (btn.disabled) return;
+  btn.disabled = true;
   try {
     const res = await request("/api/admin/evolution/export-ragflow", {});
     $("#export-meta").textContent = `已导出 ${res.count} 条已发布经验 → ${res.markdown_path}`;
     $("#export-preview").textContent = res.preview;
     $("#export-modal").hidden = false;
-  } catch (error) { toast(error.message || "导出失败"); }
+  } catch (error) {
+    toast(error.message || "导出失败");
+    if (error.status === 401 || error.status === 403) await connect();
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 ["#export-close", "#export-backdrop"].forEach(id => {
@@ -690,16 +787,26 @@ $("#evo-export").addEventListener("click", async () => {
 
 $("#sandbox-form").addEventListener("submit", async event => {
   event.preventDefault();
+  const issueInput = $("#sim-issue");
+  const issue = issueInput.value.trim();
+  const box = $("#sandbox-result");
+  if (!issue) {
+    issueInput.focus();
+    const msg = "请输入要测试的用户口语提问或症状（不能为空或纯空格）。";
+    box.replaceChildren(el("div", "empty", msg));
+    toast(msg);
+    return;
+  }
   const btn = $("#sim-submit");
+  if (btn.disabled) return;
   btn.disabled = true;
   btn.textContent = "测试中…";
   try {
     const res = await request("/api/admin/evolution/simulate", {
       category: $("#sim-category").value,
-      issue: $("#sim-issue").value.trim(),
+      issue,
       environment: $("#sim-env").value.trim(),
     });
-    const box = $("#sandbox-result");
     const skipHint = res.skip_reason
       ? `未套用已发布经验：${skipReasonLabels[res.skip_reason] || res.skip_reason}${res.skipped_target_knowledge_id ? `（目标 ${res.skipped_target_knowledge_id}）` : ""}`
       : "";
@@ -740,7 +847,10 @@ $("#sandbox-form").addEventListener("submit", async event => {
     }
     box.replaceChildren(card);
   } catch (error) {
-    toast(error.message || "沙盒测试失败");
+    const msg = error.message || "沙盒测试失败";
+    box.replaceChildren(el("div", "empty", msg));
+    toast(msg);
+    if (error.status === 401 || error.status === 403) await connect();
   } finally {
     btn.disabled = false;
     btn.textContent = "立即测试命中";

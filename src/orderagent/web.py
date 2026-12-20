@@ -222,6 +222,12 @@ def create_web_app(
 
     @app.exception_handler(LookupError)
     async def missing_conversation(request, exc):
+        request.state.error = {
+            "error_type": type(exc).__name__,
+            "cause_type": None,
+            "root_cause_type": None,
+            "cause_category": "not_found",
+        }
         return JSONResponse(
             {"detail": "会话不存在或无权访问", "request_id": request.state.request_id},
             status_code=404,
@@ -229,6 +235,12 @@ def create_web_app(
 
     @app.exception_handler(ChatConflict)
     async def conflicting_chat(request, exc):
+        request.state.error = {
+            "error_type": type(exc).__name__,
+            "cause_type": None,
+            "root_cause_type": None,
+            "cause_category": "conflict",
+        }
         return JSONResponse(
             {"detail": str(exc), "request_id": request.state.request_id}, status_code=409
         )

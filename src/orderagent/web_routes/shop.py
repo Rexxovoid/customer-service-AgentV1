@@ -209,9 +209,12 @@ def build_shop_router(ctx: WebRuntime) -> APIRouter:
         collector = Collector()
         result = None
         reserved = False
+        agent_invoked = False
         chat_started = time.perf_counter()
         try:
             if session.conversation_id is None:
+                if body.conversation_id is not None:
+                    raise ChatConflict("当前会话已切换或重置，请刷新后重试。")
                 ctx.new_conversation(session)
             conversation = session.conversation_id
             if body.conversation_id is not None and body.conversation_id != conversation:
@@ -276,6 +279,7 @@ def build_shop_router(ctx: WebRuntime) -> APIRouter:
                 ) as tracking,
             ):
                 try:
+                    agent_invoked = True
                     result = ctx.agent.invoke(
                         {
                             "messages": [
@@ -350,6 +354,7 @@ def build_shop_router(ctx: WebRuntime) -> APIRouter:
                     "answer": answer,
                     "cards": cards,
                     "request_id": request.state.request_id,
+                    "conversation_id": conversation,
                     "memory_status": "write_failed",
                 }
             return {
@@ -373,66 +378,67 @@ def build_shop_router(ctx: WebRuntime) -> APIRouter:
             ) from None
         finally:
             try:
-                created_at = datetime.now(timezone.utc).isoformat()
-                steps_summary = summarize_steps(collector.traced_runs)
-                rag_summary = summarize_rag(collector.events)
-                tool_exec_summary = event_fields(
-                    collector.events, "tool_execution_diagnostic", TOOL_EXECUTION_FIELDS
-                )
-                state_summary = (
-                    {
-                        k: result.get(k)
-                        for k in (
-                            "active_support_topic",
-                            "support_phase",
-                            "support_error_code",
-                            "return_stage",
-                            "return_error_code",
-                            "support_question_count",
-                            "return_request_count",
-                            "return_fact_diagnostics",
-                            "return_application_revision",
-                            "return_reason_update_pending",
-                            "return_information_pending",
-                        )
-                    }
-                    if result is not None
-                    else None
-                )
-                decision = summarize_quality_decision(
-                    request.state.request_id,
-                    created_at,
-                    steps_summary,
-                    rag_summary,
-                    tool_exec_summary,
-                    state_summary,
-                    time.perf_counter() - chat_started,
-                )
-                if decision is not None:
-                    with ctx.decisions_lock:
-                        ctx.recent_decisions.appendleft(decision)
-                ctx.write_record(
-                    "agent",
-                    {
-                        "request_id": request.state.request_id,
-                        "created_at": created_at,
-                        "session_id": session.log_id,
-                        "steps": steps_summary,
-                        "rag_diagnostics": rag_summary,
-                        "memory_diagnostics": event_fields(
-                            collector.events, "memory_diagnostic", MEMORY_DIAGNOSTIC_FIELDS
-                        ),
-                        "model_output_diagnostics": event_fields(
-                            collector.events, "model_output_diagnostic", MODEL_OUTPUT_FIELDS
-                        ),
-                        "order_source_diagnostics": event_fields(
-                            collector.events, "order_source_diagnostic", ORDER_SOURCE_FIELDS
-                        ),
-                        "tool_execution_diagnostics": tool_exec_summary,
-                        "state": state_summary,
-                        "error": getattr(request.state, "error", None),
-                    },
-                )
+                if agent_invoked:
+                    created_at = datetime.now(timezone.utc).isoformat()
+                    steps_summary = summarize_steps(collector.traced_runs)
+                    rag_summary = summarize_rag(collector.events)
+                    tool_exec_summary = event_fields(
+                        collector.events, "tool_execution_diagnostic", TOOL_EXECUTION_FIELDS
+                    )
+                    state_summary = (
+                        {
+                            k: result.get(k)
+                            for k in (
+                                "active_support_topic",
+                                "support_phase",
+                                "support_error_code",
+                                "return_stage",
+                                "return_error_code",
+                                "support_question_count",
+                                "return_request_count",
+                                "return_fact_diagnostics",
+                                "return_application_revision",
+                                "return_reason_update_pending",
+                                "return_information_pending",
+                            )
+                        }
+                        if result is not None
+                        else None
+                    )
+                    decision = summarize_quality_decision(
+                        request.state.request_id,
+                        created_at,
+                        steps_summary,
+                        rag_summary,
+                        tool_exec_summary,
+                        state_summary,
+                        time.perf_counter() - chat_started,
+                    )
+                    if decision is not None:
+                        with ctx.decisions_lock:
+                            ctx.recent_decisions.appendleft(decision)
+                    ctx.write_record(
+                        "agent",
+                        {
+                            "request_id": request.state.request_id,
+                            "created_at": created_at,
+                            "session_id": session.log_id,
+                            "steps": steps_summary,
+                            "rag_diagnostics": rag_summary,
+                            "memory_diagnostics": event_fields(
+                                collector.events, "memory_diagnostic", MEMORY_DIAGNOSTIC_FIELDS
+                            ),
+                            "model_output_diagnostics": event_fields(
+                                collector.events, "model_output_diagnostic", MODEL_OUTPUT_FIELDS
+                            ),
+                            "order_source_diagnostics": event_fields(
+                                collector.events, "order_source_diagnostic", ORDER_SOURCE_FIELDS
+                            ),
+                            "tool_execution_diagnostics": tool_exec_summary,
+                            "state": state_summary,
+                            "error": getattr(request.state, "error", None),
+                        },
+                    )
             except Exception:
                 print("Agent日志摘要生成失败；请求结果不受影响。")
             finally:
@@ -474,10 +480,14 @@ def build_shop_router(ctx: WebRuntime) -> APIRouter:
         return ctx.view(session, key, before)
 
     @router.post("/api/conversations/{key}/select")
-    def select_conversation(key: str, session: BrowserSession = Depends(current_session)):
-        if not session.lock.acquire(blocking=False):
-            raise ChatConflict("消息仍在处理中，暂不能切换会话")
+    def select_conversation(
+        key: str, request: Request, session: BrowserSession = Depends(current_session)
+    ):
+        acquire_or_conflict(session.lock, "消息仍在处理中，暂不能切换会话")
         try:
+            with ctx.shop.registry_lock:
+                if ctx.shop.sessions.get(request.cookies.get(COOKIE_NAME, "")) is not session:
+                    raise HTTPException(401, "未登录或会话已过期")
             snapshot = ctx.view(session, key)
             session.conversation_id = key
             session.thread_id = ctx.agent_threads.get(key, uuid4().hex)

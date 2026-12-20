@@ -35,6 +35,7 @@ let authenticated = false;
 let conversation = null;
 let writable = false;
 let historyOffset = 0;
+let historySeq = 0;
 let storedMessages = [];
 let waitTimer = null;
 let pendingChat = null;
@@ -252,7 +253,7 @@ function renderStores() {
     const visit = el("button", "", "进店");
     visit.type = "button";
     visit.prepend(icon("store"));
-    visit.addEventListener("click", () => setFilter({brand: store.brand, category: "", query: ""}));
+    visit.addEventListener("click", () => { $("#search-input").value = ""; setFilter({brand: store.brand, category: "", query: ""}); });
     const contact = el("button", "store-contact", "联系客服");
     contact.type = "button";
     contact.prepend(icon("chat"));
@@ -261,18 +262,16 @@ function renderStores() {
     card.append(top, cats, actions);
     return card;
   });
+  document.querySelectorAll(".store-more").forEach(node => node.remove());
+  $("#store-grid").replaceChildren(...cards);
   if (list.length > 12) {
     const more = el("button", "btn ghost", showAllStores ? "收起店铺" : `查看全部 ${list.length} 家店铺`);
     more.type = "button";
     more.addEventListener("click", () => { showAllStores = !showAllStores; renderStores(); });
     const holder = el("div", "store-more");
     holder.append(more);
-    $("#store-grid").replaceChildren(...cards);
     $("#store-grid").after(holder);
-    document.querySelectorAll(".store-more").forEach(node => { if (node !== holder) node.remove(); });
-    return;
   }
-  $("#store-grid").replaceChildren(...cards);
 }
 
 async function loadCatalog() {
@@ -383,7 +382,8 @@ function showNotice(text, reconnect = false) {
 
 function setDrawer(open) {
   document.body.classList.toggle("chat-open", open);
-  document.body.classList.toggle("lock", open);
+  const modalOpen = !$("#product-modal").hidden || !$("#login-panel").hidden;
+  document.body.classList.toggle("lock", open || modalOpen);
   $("#drawer-backdrop").hidden = !open;
   $("#chat-drawer").setAttribute("aria-hidden", String(!open));
   if (!open) setHistoryPanel(false);
@@ -442,15 +442,21 @@ async function openChat({brand = PLATFORM, product = null, keep = false} = {}) {
     return;
   }
   setBusy(true);
+  let connected = true;
   try {
     await request("/api/reset", {});
     activeStore = brand;
     contextProduct = product;
-    await connect({newStore: brand});
+    connected = await connect({newStore: brand});
   } catch (error) {
-    showNotice(error.message, true);
+    if (error.status === 401) {
+      connected = await connect();
+      if (connected) showNotice(error.message);
+    } else {
+      showNotice(error.message, true);
+    }
   } finally {
-    setBusy(!authenticated);
+    if (connected) setBusy(!authenticated);
   }
 }
 
@@ -539,16 +545,23 @@ async function connect({newStore} = {}) {
     renderAuth(session);
     messages.replaceChildren();
     if (!authenticated) {
+      historySeq += 1;
       conversation = null;
       writable = false;
       storedMessages = [];
+      activeStore = PLATFORM;
+      contextProduct = null;
       historyList.replaceChildren();
       $("#history-more").hidden = true;
       $("#messages-more").hidden = true;
       $("#service-banner").hidden = true;
       $("#conversation-status").hidden = true;
+      $("#conversation-label").textContent = "智能客服在线";
+      input.placeholder = "说说你的问题，或者告诉我订单号…";
+      setHistoryPanel(false);
+      renderStoreHeader();
       welcome.hidden = false;
-      return;
+      return true;
     }
     // 先关联新会话，再渲染历史列表。空字符串表示平台客服。
     if (newStore !== undefined && !session.messages.length) {
@@ -557,9 +570,11 @@ async function connect({newStore} = {}) {
     renderConversation(session);
     await loadHistory(true);
     setBusy(false);
+    return true;
   } catch (error) {
     showNotice(error.message || "连接失败，请确认本地服务仍在运行。", true);
     toast(error.message || "连接失败，请确认本地服务仍在运行。");
+    return false;
   }
 }
 
@@ -603,11 +618,17 @@ function markActiveHistory() {
 }
 
 async function loadHistory(reset = false) {
+  const seq = ++historySeq;
   if (reset) {
     historyOffset = 0;
     historyList.replaceChildren();
   }
   const data = await request(`/api/conversations?offset=${historyOffset}&limit=20`);
+  if (seq !== historySeq) return;
+  if (reset) {
+    historyOffset = 0;
+    historyList.replaceChildren();
+  }
   data.items.forEach(item => {
     const brand = storeOf(item.id);
     const button = el("button", "history-item");
@@ -623,14 +644,23 @@ async function loadHistory(reset = false) {
     button.addEventListener("click", async () => {
       if (busy) return;
       setBusy(true);
+      let connected = true;
       try {
         const snapshot = await request(`/api/conversations/${item.id}/select`, {});
         activeStore = storeOf(item.id);
         contextProduct = null;
         renderConversation(snapshot);
         setHistoryPanel(false);
-      } catch (error) { showNotice(error.message); }
-      finally { setBusy(false); }
+      } catch (error) {
+        if (error.status === 401) {
+          connected = await connect();
+          if (connected) showNotice(error.message);
+        } else {
+          showNotice(error.message);
+        }
+      } finally {
+        if (connected) setBusy(!authenticated);
+      }
     });
     historyList.append(button);
   });
@@ -680,7 +710,7 @@ $("#load-more").addEventListener("click", () => { visibleCount += PAGE_SIZE; ren
 $("#store-banner-contact").addEventListener("click", () => openChat({brand: filter.brand}));
 $("#store-banner-leave").addEventListener("click", () => setFilter({brand: ""}));
 $("#detail-contact").addEventListener("click", () => detailProduct && openChat({brand: detailProduct.brand, product: detailProduct}));
-$("#detail-visit").addEventListener("click", () => { if (!detailProduct) return; closeModal("#product-modal"); setFilter({brand: detailProduct.brand, category: "", query: ""}); });
+$("#detail-visit").addEventListener("click", () => { if (!detailProduct) return; closeModal("#product-modal"); $("#search-input").value = ""; setFilter({brand: detailProduct.brand, category: "", query: ""}); });
 $("#detail-store").addEventListener("click", () => $("#detail-visit").click());
 document.querySelectorAll(".modal [data-close]").forEach(node => {
   node.addEventListener("click", () => {
@@ -728,27 +758,43 @@ $("#login-form").addEventListener("submit", async event => {
 });
 $("#forget-memory").addEventListener("click", async () => {
   $("#user-dropdown").hidden = true;
+  $("#user-chip").setAttribute("aria-expanded", "false");
   if (busy || !window.confirm("永久删除本账号的售后问题、事件和记住的订单，并退出本账号的所有登录。聊天记录、业务台账和已审核经验仍保留。确定清除？")) return;
+  setBusy(true);
+  let connected = true;
   try {
     const result = await request("/api/memory/forget", {confirm: "forget_my_memory"});
     window.alert(result.recomputed ? "长期记忆已清除，请重新登录。" : "长期记忆已清除，经验统计待管理员重新分析。");
     window.location.reload();
-  } catch (error) { toast(error.message); }
+  } catch (error) {
+    if (error.status === 401) connected = await connect();
+    toast(error.message);
+  } finally {
+    if (connected) setBusy(!authenticated);
+  }
 });
 $("#logout").addEventListener("click", async () => {
   $("#user-dropdown").hidden = true;
+  $("#user-chip").setAttribute("aria-expanded", "false");
   if (busy || !window.confirm("退出登录？当前聊天不会在下次登录时自动恢复。")) return;
+  setBusy(true);
+  let connected = true;
   try {
     await request("/api/logout", {});
     authenticated = false;
     activeStore = PLATFORM;
     contextProduct = null;
     setDrawer(false);
-    await connect();
-    toast("已退出登录");
-  } catch (error) { toast(error.message); }
+    connected = await connect();
+    if (connected) toast("已退出登录");
+  } catch (error) {
+    if (error.status === 401) connected = await connect();
+    toast(error.message);
+  } finally {
+    if (connected) setBusy(!authenticated);
+  }
 });
-$("#my-orders").addEventListener("click", () => { $("#user-dropdown").hidden = true; openChat({brand: PLATFORM}); });
+$("#my-orders").addEventListener("click", () => { $("#user-dropdown").hidden = true; $("#user-chip").setAttribute("aria-expanded", "false"); openChat({brand: PLATFORM}); });
 $("#hero-service").addEventListener("click", () => openChat({brand: PLATFORM}));
 
 // ---------- 事件绑定：客服 ----------
@@ -759,18 +805,35 @@ $("#history-toggle").addEventListener("click", async () => {
   const open = $("#history-panel").hidden;
   setHistoryPanel(open);
   if (open && authenticated && !busy) {
-    try { await loadHistory(true); } catch (error) { showNotice(error.message); }
+    try { await loadHistory(true); } catch (error) {
+      if (error.status === 401) {
+        const connected = await connect();
+        if (connected) showNotice(error.message);
+      } else {
+        showNotice(error.message);
+      }
+    }
   }
 });
 $("#history-more").addEventListener("click", async () => {
   if (busy) return;
   setBusy(true);
-  try { await loadHistory(); } catch (error) { showNotice(error.message); }
-  finally { setBusy(false); }
+  let connected = true;
+  try { await loadHistory(); } catch (error) {
+    if (error.status === 401) {
+      connected = await connect();
+      if (connected) showNotice(error.message);
+    } else {
+      showNotice(error.message);
+    }
+  } finally {
+    if (connected) setBusy(!authenticated);
+  }
 });
 $("#messages-more").addEventListener("click", async () => {
   if (busy || !conversation || !storedMessages.length) return;
   setBusy(true);
+  let connected = true;
   try {
     const data = await request(`/api/conversations/${conversation.id}?before=${storedMessages[0].seq}`);
     const ids = new Set(storedMessages.map(m => m.id));
@@ -778,33 +841,67 @@ $("#messages-more").addEventListener("click", async () => {
     renderMessages();
     scrollArea.scrollTop = 0;
     $("#messages-more").hidden = data.messages.length < 100;
-  } catch (error) { showNotice(error.message); }
-  finally { setBusy(false); }
+  } catch (error) {
+    if (error.status === 401) {
+      connected = await connect();
+      if (connected) showNotice(error.message);
+    } else {
+      showNotice(error.message);
+    }
+  } finally {
+    if (connected) setBusy(!authenticated);
+  }
 });
 $("#end-service").addEventListener("click", async () => {
   if (busy || !conversation || !window.confirm("结束本次模拟人工服务？历史仍可查看，未完成退货不会被取消。")) return;
   setBusy(true);
+  let connected = true;
   try {
     renderConversation(await request(`/api/conversations/${conversation.id}/close`, {}));
-    await loadHistory(true);
-  } catch (error) { showNotice(error.message); }
-  finally { setBusy(false); }
+    try {
+      await loadHistory(true);
+    } catch (historyError) {
+      if (historyError.status === 401) {
+        connected = await connect();
+        if (connected) showNotice(historyError.message);
+      } else {
+        toast(historyError.message);
+      }
+    }
+  } catch (error) {
+    if (error.status === 401) {
+      connected = await connect();
+      if (connected) showNotice(error.message);
+    } else {
+      showNotice(error.message);
+    }
+  } finally {
+    if (connected) setBusy(!authenticated);
+  }
 });
 newChat.addEventListener("click", async () => {
   if (busy || !csrf || !authenticated) return;
   if (storedMessages.length && !window.confirm(`在${storeName(activeStore)}开启新咨询？历史记录及未结束人工服务仍会保留。`)) return;
   setBusy(true);
+  let connected = true;
   try {
     await request("/api/reset", {});
-    await connect({newStore: activeStore});
-    input.value = "";
-    input.dispatchEvent(new Event("input"));
-    setHistoryPanel(false);
+    connected = await connect({newStore: activeStore});
+    if (connected) {
+      input.value = "";
+      input.dispatchEvent(new Event("input"));
+      setHistoryPanel(false);
+    }
   } catch (error) {
-    showNotice(error.message, true);
+    if (error.status === 401) {
+      connected = await connect();
+      if (connected) showNotice(error.message);
+    } else {
+      showNotice(error.message, true);
+    }
   } finally {
-    setBusy(!authenticated);
-    input.focus();
+    if (connected) setBusy(!authenticated);
+    if (connected && authenticated) input.focus();
   }
 });
 $("#context-send").addEventListener("click", () => {
@@ -820,25 +917,40 @@ $("#chat-form").addEventListener("submit", async event => {
   setBusy(true);
   showNotice("");
   if (!storedMessages.length) bindStore(conversation.id, activeStore);
-  addMessage("user", text, {time: Date.now() / 1000});
+  const row = addMessage("user", text, {time: Date.now() / 1000});
   input.value = "";
   input.dispatchEvent(new Event("input"));
   const pending = addMessage(conversation && conversation.channel === "human" ? "simulated_agent" : "assistant", "", {loading: true});
   startWaitTimer(pending);
+  let connected = true;
   try {
     const result = await request("/api/chat", {message: text, message_id: crypto.randomUUID(), conversation_id: conversation.id});
     stopWaitTimer();
     pending.remove();
-    await connect();
-    if (result.memory_status === "write_failed") showNotice("本次回复已完成，但部分历史记录暂未保存。请勿重复提交已执行的操作。");
+    connected = await connect();
+    if (connected && result.memory_status === "write_failed") showNotice("本次回复已完成，但部分历史记录暂未保存。请勿重复提交已执行的操作。");
   } catch (error) {
     stopWaitTimer();
-    if (error.status === 401) await connect();
     pending.remove();
+    if (error.status === 401) {
+      connected = await connect();
+      if (connected) showNotice(error.message);
+      return;
+    }
+    if (error.status === 409 || error.status === 422 || error.status === 503) {
+      row.remove();
+      if (!storedMessages.length) welcome.hidden = false;
+      if (!input.value) {
+        input.value = text;
+        input.dispatchEvent(new Event("input"));
+      }
+      showNotice(error.message);
+      return;
+    }
     showNotice(`${error.message} 如连接中断，处理可能仍在继续；请先查询进度，不要重复提交确认。`, true);
   } finally {
-    setBusy(!authenticated);
-    if (authenticated) input.focus();
+    if (connected) setBusy(!authenticated);
+    if (connected && authenticated) input.focus();
   }
 });
 input.addEventListener("input", () => {
