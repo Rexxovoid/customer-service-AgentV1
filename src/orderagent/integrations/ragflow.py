@@ -202,7 +202,10 @@ class RuleSelection(BaseModel):
     decision: (
         Literal["applicable", "missing_information", "not_applicable", "conflict", "unreliable"]
         | None
-    ) = None
+    ) = Field(
+        default=None,
+        description="必须与handling一致：给出排查/退货入口填applicable；缺条件需追问时填missing_information且handling=clarify；其余不可用/冲突/不可靠选human",
+    )
     # 方案 A：复用同次选规结构化输出承接语义判断（+0 次 LLM 调用；全部可选以兼容既有夹具）。
     last_advice_feedback: LastAdviceFeedback | None = Field(
         default=None,

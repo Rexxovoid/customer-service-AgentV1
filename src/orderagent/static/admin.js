@@ -203,8 +203,17 @@ async function request(path, body) {
 }
 
 function setExportModalOpen(open) {
-  $("#export-modal").hidden = !open;
-  document.body.style.overflow = open ? "hidden" : "";
+  const modal = $("#export-modal");
+  const wasOpen = !modal.hidden;
+  modal.hidden = !open;
+  const overflow = open ? "hidden" : "";
+  document.documentElement.style.overflow = overflow;
+  document.body.style.overflow = overflow;
+  if (open) {
+    $("#export-copy")?.focus();
+  } else if (wasOpen && !$("#console").hidden) {
+    $("#evo-export")?.focus();
+  }
 }
 
 function updateProposalFilterCounts() {
@@ -353,6 +362,9 @@ function renderProposals() {
     (p.metrics.samples || []).forEach(sample => evBox.append(el("span", "", "回放样本：" + sample)));
     if (p.required_context?.length) evBox.append(el("span", "", "必要条件：" + p.required_context.map(g => g.join(" / ")).join("；")));
     if (p.incompatible_context?.length) evBox.append(el("span", "", "排除环境：" + p.incompatible_context.join("、")));
+    const missingInfoNode = Array.isArray(p.missing_information) && p.missing_information.length > 0
+      ? el("p", "sandbox-hint", `补问条件：${p.missing_information.join("；")}`)
+      : null;
     const editor = el("div", "proposal-editor");
     const mkField = (labelText, tag, value, full = false) => {
       const lbl = el("label", full ? "full" : "");
@@ -533,7 +545,9 @@ function renderProposals() {
       btns.append(rej);
     }
     actions.append(info, btns);
-    card.append(head, title, evBox, editor, report, holdoutBox, actions);
+    card.append(head, title, evBox);
+    if (missingInfoNode) card.append(missingInfoNode);
+    card.append(editor, report, holdoutBox, actions);
     return card;
   }));
 }
@@ -635,7 +649,7 @@ function renderDecisions() {
   const list = overview?.recent_decisions || [];
   if (!list.length) {
     const tr = el("tr");
-    const td = el("td", "", "本进程尚无质量咨询记录。在商城发起一次质量排查提问后，点击「刷新数据」即可查看来源与跳过原因。");
+    const td = el("td", "", "本进程尚无售后决策记录（包含质量排查与退货规则检索摘要）。");
     td.colSpan = 6;
     tr.append(td);
     tbody.replaceChildren(tr);
@@ -839,14 +853,32 @@ $("#evo-export").addEventListener("click", async event => {
   btn.disabled = true;
   try {
     const res = await request("/api/admin/evolution/export-ragflow", {});
-    $("#export-meta").textContent = `已导出 ${res.count} 条已发布经验 → ${res.markdown_path}`;
-    $("#export-preview").textContent = res.preview;
+    const preview = res.preview || "";
+    const truncatedHint = preview.length >= 4000 ? "（仅预览前 4000 字，完整内容见导出文件）" : "";
+    $("#export-meta").textContent = `已导出 ${res.count} 条已发布经验 → ${res.markdown_path}${truncatedHint}`;
+    $("#export-preview").textContent = preview;
     setExportModalOpen(true);
   } catch (error) {
     toast(error.message || "导出失败");
     if (error.status === 401 || error.status === 403) await connect();
   } finally {
     btn.disabled = false;
+  }
+});
+
+$("#export-copy").addEventListener("click", async () => {
+  const previewEl = $("#export-preview");
+  const text = previewEl?.textContent || previewEl?.value || "";
+  if (!text) {
+    toast("暂无可复制的预览内容");
+    return;
+  }
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
+    await navigator.clipboard.writeText(text);
+    toast("已复制预览内容");
+  } catch {
+    toast("复制失败，请手动选中预览内容复制");
   }
 });
 

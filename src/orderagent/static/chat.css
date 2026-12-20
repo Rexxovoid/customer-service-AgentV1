@@ -20,7 +20,7 @@
 * { box-sizing: border-box; }
 html { scroll-behavior: smooth; }
 body { margin: 0; font-family: var(--font); color: var(--ink); background: var(--bg); font-size: 15px; line-height: 1.6; -webkit-font-smoothing: antialiased; }
-body.lock { overflow: hidden; }
+html.lock, body.lock { overflow: hidden; }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: not-allowed; opacity: .55; }
@@ -141,7 +141,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .product-ask .ic { width: 15px; height: 15px; }
 .grid-foot { display: grid; place-items: center; margin-top: 24px; }
 .grid-foot .btn.ghost { color: var(--ink); border-color: var(--line); background: var(--surface); }
-.empty { color: var(--muted); }
+.empty { color: var(--muted); display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 10px; }
 .skeleton { border-radius: var(--radius); background: linear-gradient(90deg, #ecebe6 25%, #f6f5f1 50%, #ecebe6 75%); background-size: 200% 100%; animation: shimmer 1.4s infinite; height: 330px; }
 @keyframes shimmer { to { background-position: -200% 0; } }
 

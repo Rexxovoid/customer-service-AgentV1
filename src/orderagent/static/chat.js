@@ -39,6 +39,10 @@ let historySeq = 0;
 let storedMessages = [];
 let waitTimer = null;
 let pendingChat = null;
+let lastFocusBeforeModal = null;
+let lastFocusBeforeDrawer = null;
+let drawerFocusTimer = null;
+const modalFocusStack = new Map();
 let activeStore = PLATFORM;
 let contextProduct = null;
 let catalog = [];
@@ -275,6 +279,9 @@ function renderStores() {
 }
 
 async function loadCatalog() {
+  const empty = $("#grid-empty");
+  empty.hidden = true;
+  empty.textContent = "没有找到匹配的商品，换个关键词试试，或者直接问问客服。";
   grid.replaceChildren(...Array.from({length: 8}, () => el("div", "skeleton")));
   try {
     const data = await request("/api/catalog");
@@ -300,20 +307,49 @@ async function loadCatalog() {
     renderStores();
   } catch (error) {
     grid.replaceChildren();
-    $("#catalog-meta").textContent = error.message || "商品目录加载失败。";
+    $("#load-more").hidden = true;
+    const message = error.message || "商品目录加载失败。";
+    $("#catalog-meta").textContent = message;
+    empty.textContent = message;
+    const retry = el("button", "btn ghost", "重新加载商品");
+    retry.type = "button";
+    retry.addEventListener("click", () => loadCatalog());
+    empty.append(retry);
+    empty.hidden = false;
   }
+}
+
+function isFocusableVisible(node) {
+  return Boolean(
+    node &&
+    node.isConnected &&
+    !node.disabled &&
+    !node.closest("[hidden]") &&
+    node.getClientRects().length > 0 &&
+    window.getComputedStyle(node).visibility !== "hidden"
+  );
 }
 
 function openModal(id) {
+  if ($(id).hidden && document.activeElement instanceof HTMLElement) {
+    lastFocusBeforeModal = document.activeElement;
+    modalFocusStack.set(id, document.activeElement);
+  }
   $(id).hidden = false;
-  document.body.classList.add("lock");
+  document.documentElement.classList.toggle("lock", true);
+  document.body.classList.toggle("lock", true);
 }
 
 function closeModal(id) {
+  const wasOpen = !$(id).hidden;
   $(id).hidden = true;
-  if ($("#product-modal").hidden && $("#login-panel").hidden && !document.body.classList.contains("chat-open")) {
-    document.body.classList.remove("lock");
-  }
+  const locked = !$("#product-modal").hidden || !$("#login-panel").hidden || document.body.classList.contains("chat-open");
+  document.documentElement.classList.toggle("lock", locked);
+  document.body.classList.toggle("lock", locked);
+  const target = modalFocusStack.get(id) || lastFocusBeforeModal;
+  modalFocusStack.delete(id);
+  if (wasOpen && target === lastFocusBeforeModal) lastFocusBeforeModal = null;
+  if (wasOpen && isFocusableVisible(target)) target.focus();
 }
 
 let detailProduct = null;
@@ -339,6 +375,8 @@ function openProduct(product) {
   if (!specs.children.length) specs.append(el("p", "detail-model", "暂无已归类参数，可以直接问客服。"));
   $("#detail-desc").textContent = product.description || "";
   openModal("#product-modal");
+  const detailClose = $("#product-modal .modal-close");
+  if (detailClose) detailClose.focus();
 }
 
 // ---------- 登录状态 ----------
@@ -382,13 +420,31 @@ function showNotice(text, reconnect = false) {
 }
 
 function setDrawer(open) {
+  window.clearTimeout(drawerFocusTimer);
+  drawerFocusTimer = null;
+  const wasOpen = document.body.classList.contains("chat-open");
+  if (open && !wasOpen && document.activeElement instanceof HTMLElement) {
+    lastFocusBeforeDrawer = document.activeElement;
+  }
   document.body.classList.toggle("chat-open", open);
-  const modalOpen = !$("#product-modal").hidden || !$("#login-panel").hidden;
-  document.body.classList.toggle("lock", open || modalOpen);
+  const locked = open || !$("#product-modal").hidden || !$("#login-panel").hidden;
+  document.documentElement.classList.toggle("lock", locked);
+  document.body.classList.toggle("lock", locked);
   $("#drawer-backdrop").hidden = !open;
   $("#chat-drawer").setAttribute("aria-hidden", String(!open));
-  if (!open) setHistoryPanel(false);
-  if (open && !input.disabled) window.setTimeout(() => input.focus(), 320);
+  if (!open) {
+    setHistoryPanel(false);
+    if (wasOpen && isFocusableVisible(lastFocusBeforeDrawer)) lastFocusBeforeDrawer.focus();
+    if (wasOpen) lastFocusBeforeDrawer = null;
+  }
+  if (open) {
+    drawerFocusTimer = window.setTimeout(() => {
+      drawerFocusTimer = null;
+      if (!document.body.classList.contains("chat-open")) return;
+      const target = !input.disabled ? input : $("#chat-close");
+      if (target) target.focus();
+    }, 320);
+  }
 }
 
 function setHistoryPanel(open) {
@@ -577,8 +633,10 @@ async function connect({newStore} = {}) {
     setBusy(false);
     return true;
   } catch (error) {
-    showNotice(error.message || "连接失败，请确认本地服务仍在运行。", true);
-    toast(error.message || "连接失败，请确认本地服务仍在运行。");
+    const message = error.message || "连接失败，请确认本地服务仍在运行。";
+    showNotice(message, true);
+    const drawerOpen = document.body.classList.contains("chat-open");
+    toast(drawerOpen ? message : "暂时无法连接客服服务，打开客服窗口可重新连接。");
     return false;
   }
 }
@@ -656,7 +714,7 @@ async function loadHistory(reset = false) {
     meta.append(el("span", `status-badge status-${item.status}`, statuses[item.status] || item.status), el("time", "", formatTime(item.updated_at)));
     button.append(logo, text, meta);
     button.addEventListener("click", async () => {
-      if (busy) return;
+      if (busy) { toast("当前有操作正在处理中，请稍候。"); return; }
       setBusy(true);
       let connected = true;
       try {
@@ -775,7 +833,8 @@ $("#login-form").addEventListener("submit", async event => {
 $("#forget-memory").addEventListener("click", async () => {
   $("#user-dropdown").hidden = true;
   $("#user-chip").setAttribute("aria-expanded", "false");
-  if (busy || !window.confirm("永久删除本账号的售后问题、事件和记住的订单，并退出本账号的所有登录。聊天记录、业务台账和已审核经验仍保留。确定清除？")) return;
+  if (busy) { toast("当前有操作正在处理中，请稍候。"); return; }
+  if (!window.confirm("永久删除本账号的售后问题、事件和记住的订单，并退出本账号的所有登录。聊天记录、业务台账和已审核经验仍保留。确定清除？")) return;
   setBusy(true);
   let connected = true;
   try {
@@ -796,7 +855,8 @@ $("#forget-memory").addEventListener("click", async () => {
 $("#logout").addEventListener("click", async () => {
   $("#user-dropdown").hidden = true;
   $("#user-chip").setAttribute("aria-expanded", "false");
-  if (busy || !window.confirm("退出登录？当前聊天不会在下次登录时自动恢复。")) return;
+  if (busy) { toast("当前有操作正在处理中，请稍候。"); return; }
+  if (!window.confirm("退出登录？当前聊天不会在下次登录时自动恢复。")) return;
   setBusy(true);
   let connected = true;
   try {
