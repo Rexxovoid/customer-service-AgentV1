@@ -7,6 +7,10 @@ from orderagent.schemas.support_schema import SupportKnowledge, SupportQuery
 from orderagent.support_symptoms import (
     SAFETY_RISK_TERMS,
     adapt_experience_reply,
+    extract_ordered_troubleshooting_actions,
+    extract_tried_actions,
+    extract_troubleshooting_actions,
+    extract_user_tried_clauses,
     has_safety_risk_term,
     symptom_label,
 )
@@ -14,6 +18,8 @@ from orderagent.support_symptoms import (
 __all__ = [
     "SAFETY_RISK_TERMS",
     "JsonSupportRepository",
+    "extract_ordered_troubleshooting_actions",
+    "extract_tried_actions",
     "extract_troubleshooting_actions",
     "extract_user_tried_clauses",
     "has_safety_risk_term",
@@ -21,55 +27,6 @@ __all__ = [
     "normalize_evidence_text",
     "normalize_issue",
 ]
-
-_ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("channel_balance", re.compile(r"声道平衡|左右平衡|声道设置|平衡是否居中|声道调到|左右声道")),
-    ("output_device", re.compile(r"输出设备|默认播放设备|默认音频设备|播放设备选")),
-    (
-        "battery_power",
-        re.compile(
-            r"(?:确认|检查|查看).{0,4}电量|剩余电量|电量(?:是否|充足|够不够|不足)|"
-            r"有没有电|是否有电|充满电|充电盒有电|确认供电|更换电池|电池电量"
-        ),
-    ),
-    (
-        "repair_bluetooth",
-        re.compile(
-            r"重新配对|重连蓝牙|移除旧配对|取消.{0,4}配对|清除.{0,4}配对|删除.{0,4}配对|"
-            r"删掉.{0,4}(?:蓝牙|配对)|忽略此设备|忘记此设备|配对记录.{0,4}重连|"
-            r"重新连接蓝牙|蓝牙.{0,4}重连"
-        ),
-    ),
-    (
-        "switch_device",
-        re.compile(
-            r"换(?:一?台|另?一台|个|其他|别的)?(?:设备|手机|电脑)|"
-            r"(?:另一台|其他|别的)(?:设备|手机|电脑)(?:上|对比)?测试"
-        ),
-    ),
-    (
-        "replug_usb",
-        re.compile(r"拔下.*插|重新插|重插|插紧|直连电脑|不要经过扩展坞|usb集线器"),
-    ),
-    (
-        "switch_usb_port",
-        re.compile(
-            r"换(?:了)?(?:一?个|其他|别的|另?一个)?"
-            r"(?:电脑自带的)?(?:usb)?(?:接口|端口|口)"
-        ),
-    ),
-    ("clean_sensor", re.compile(r"底部光孔|清理.*遮挡|传感器.*异物|外部浮尘")),
-    ("backlight_brightness", re.compile(r"调亮背光|调节亮度|背光亮度|调高亮度|fn\+")),
-    ("mute_input_mic", re.compile(r"开静音|输入设备|录音权限")),
-    ("switch_app", re.compile(r"换个播放软件|换个软件|换个网页|空白页面|空白记事本")),
-    ("anc_mode", re.compile(r"降噪还是通透|通透模式|降噪模式|耳塞是否贴合")),
-    ("charge_cable", re.compile(r"原装充电线|原装线|换.*充电线|常规充电口")),
-)
-_TRIED_CLAUSE_SPLIT_RE = re.compile(r"[，,。！？!?;；\n]+")
-_TRIED_MARKER_RE = re.compile(
-    r"已经|试过|试了|检查过|查过|调过|看过了|配对过|重连过|换过|插过|拔插过|重置过|确认过"
-)
-_UNTRIED_PREFIX_RE = re.compile(r"还没|尚未|没试过|没检查|未检查|没有检查|没有试|没试")
 
 
 def normalize_issue(text: str) -> str:
@@ -80,30 +37,6 @@ def normalize_issue(text: str) -> str:
 def normalize_evidence_text(text: str) -> str:
     """归一化知识与排查正文（去空白与常见标点），用于重复证据与重复排查识别。"""
     return re.sub(r"[\s，。！？、；：,.!?;:·\-—（）()\[\]【】]+", "", (text or "").casefold())
-
-
-def extract_troubleshooting_actions(text: str) -> frozenset[str]:
-    """提取文本中明确提到的具体排查操作标签，用于同操作去重，不推断未知步骤。"""
-    low = (text or "").casefold()
-    if not low:
-        return frozenset()
-    return frozenset(name for name, pattern in _ACTION_PATTERNS if pattern.search(low))
-
-
-def extract_user_tried_clauses(statements: Collection[str]) -> tuple[str, ...]:
-    """仅提取用户明确表示已执行过的排查分句，忽略未尝试或否定表达。"""
-    tried: list[str] = []
-    for text in statements:
-        for clause in _TRIED_CLAUSE_SPLIT_RE.split(text or ""):
-            piece = clause.strip()
-            if not piece:
-                continue
-            low = piece.casefold()
-            if _UNTRIED_PREFIX_RE.search(low) or not _TRIED_MARKER_RE.search(low):
-                continue
-            if extract_troubleshooting_actions(low):
-                tried.append(piece)
-    return tuple(dict.fromkeys(tried))
 
 
 def is_solution_attempted(
@@ -136,8 +69,7 @@ def is_solution_attempted(
     attempted_actions: set[str] = set()
     for item in attempted_solutions:
         attempted_actions.update(extract_troubleshooting_actions(item))
-    for clause in extract_user_tried_clauses(user_statements):
-        attempted_actions.update(extract_troubleshooting_actions(clause))
+    attempted_actions.update(extract_tried_actions(user_statements))
     return candidate_actions <= attempted_actions
 
 
