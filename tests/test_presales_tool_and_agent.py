@@ -453,6 +453,12 @@ def test_presales_duplicate_call_and_same_turn_replay_are_blocked(tmp_path):
     "query",
     [
         "我想买个降噪耳机",
+        "买个降噪耳机",
+        "入一把背光机械键盘",
+        "帮我找一款支持主动降噪的头戴耳机",
+        "想看下你们店里的降噪耳机",
+        "想看续航久一点的蓝牙耳机",
+        "看看背光机械键盘",
         "想买一款带麦克风的游戏耳机",
         "预算50美元买个续航长的鼠标",
         "想买一把RGB背光机械键盘",
@@ -492,8 +498,11 @@ def test_presales_colloquial_queries_never_hijacked_by_quality_fast_route(tmp_pa
     [
         ("我的耳机左耳没有声音", "headphones"),
         ("键盘背光不亮了", "keyboards"),
+        ("我的耳机降噪不好使了，帮我看看", "headphones"),
+        ("新买的鼠标刚用两天滚轮失灵了", "mice"),
         ("刚买的耳机降噪没效果", "headphones"),
         ("我花了300块钱买的鼠标滚轮乱跳", "mice"),
+        ("键盘输入一个字老是连击", "keyboards"),
     ],
 )
 def test_actual_device_faults_still_route_to_quality_support_not_presales(
@@ -543,32 +552,40 @@ def test_safety_fault_and_followup_presales_turn_stay_strictly_isolated(tmp_path
     assert s_risk["support_phase"] == "transferred"
     assert s_risk["messages"][-1].text.startswith(SAFETY_HANDOFF_PREFIX)
 
-    # 2) 先走一轮质量咨询，再在同会话里口语问“我想买个新的蓝牙耳机”，不得误判为环境补充
-    g_seq, model_seq, memory_seq = _graph_for(
-        tmp_path / "seq",
+    # 2) 先走一轮质量咨询，再在同会话里插问多种售前口语表达，均不得误判为环境补充
+    for idx, followup in enumerate(
         [
-            tool_call(
-                "recommend_products",
-                {"category": "耳机", "connection": "蓝牙", "query_text": "我想买个新的蓝牙耳机"},
-                "rec-new-hp",
-            ),
-            AIMessage(content="如果您打算另买一副蓝牙耳机，以下是2016年历史目录里的参考款式。"),
-        ],
-        deterministic_quality_routing=True,
-    )
-    ctx = ToolContext(user_id="DEMO-U-004", conversation_id="c-seq")
-    s1 = _invoke(g_seq, "我的耳机左耳没有声音", thread="t-seq", context=ctx)
-    assert s1["support_phase"] == "advised"
-    assert s1["support_question_count"] == 1
+            "我想买个新的蓝牙耳机",
+            "买个蓝牙耳机",
+            "帮我找一款蓝牙耳机",
+            "推荐一款蓝牙耳机",
+        ]
+    ):
+        g_seq, model_seq, memory_seq = _graph_for(
+            tmp_path / f"seq_{idx}",
+            [
+                tool_call(
+                    "recommend_products",
+                    {"category": "耳机", "connection": "蓝牙", "query_text": followup},
+                    f"rec-new-hp-{idx}",
+                ),
+                AIMessage(content="如果您打算另买一副蓝牙耳机，以下是2016年历史目录里的参考款式。"),
+            ],
+            deterministic_quality_routing=True,
+        )
+        ctx = ToolContext(user_id="DEMO-U-004", conversation_id=f"c-seq-{idx}")
+        s1 = _invoke(g_seq, "我的耳机左耳没有声音", thread=f"t-seq-{idx}", context=ctx)
+        assert s1["support_phase"] == "advised"
+        assert s1["support_question_count"] == 1
 
-    s2 = _invoke(g_seq, "我想买个新的蓝牙耳机", thread="t-seq", context=ctx)
-    assert len(model_seq._requests) == 2
-    assert s2["support_question_count"] == 1
-    assert not s2.get("support_handoff")
-    last_tool = [m for m in s2["messages"] if isinstance(m, ToolMessage)][-1]
-    assert last_tool.name == "recommend_products"
-    assert last_tool.artifact["data"]["action"] == "recommend"
-    assert len(memory_seq.list("DEMO-U-004")) == 1
+        s2 = _invoke(g_seq, followup, thread=f"t-seq-{idx}", context=ctx)
+        assert len(model_seq._requests) == 2, f"售前追问被售后快路由劫持：{followup}"
+        assert s2["support_question_count"] == 1
+        assert not s2.get("support_handoff")
+        last_tool = [m for m in s2["messages"] if isinstance(m, ToolMessage)][-1]
+        assert last_tool.name == "recommend_products"
+        assert last_tool.artifact["data"]["action"] == "recommend"
+        assert len(memory_seq.list("DEMO-U-004")) == 1
 
 
 # =============================================================================
