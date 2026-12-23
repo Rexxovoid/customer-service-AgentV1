@@ -89,6 +89,7 @@ tmp/
 Thumbs.db
 desktop.ini
 
-# ---------- 项目约定：本地文档与协作说明不上传 ----------
-/docs/
+# ---------- 项目约定：本地文档与协作说明不上传（仅显式放行公开使用指南） ----------
+/docs/*
+!/docs/PRESALES_SHOPPING_GUIDE.md
 AGENTS.md
