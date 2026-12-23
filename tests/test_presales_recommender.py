@@ -1,0 +1,545 @@
+"""售前多约束防幻觉选品引擎单元测试（口语化中文业务场景与表驱动防回归校验）。"""
+
+from __future__ import annotations
+
+import pytest
+from pydantic import ValidationError
+
+from orderagent.repositories.product_recommender import (
+    ProductRecommender,
+    decide_presales_action,
+    parse_presales_constraints,
+)
+from orderagent.repositories.product_repository import JsonProductRepository
+from orderagent.schemas.product_schema import (
+    CNY_TO_USD_REFERENCE_RATE,
+    PresalesRecommendQuery,
+    StoredProduct,
+)
+from orderagent.settings import Settings
+
+
+@pytest.fixture(scope="module")
+def repository() -> JsonProductRepository:
+    return JsonProductRepository(Settings().products_path)
+
+
+@pytest.fixture(scope="module")
+def recommender(repository: JsonProductRepository) -> ProductRecommender:
+    return ProductRecommender.from_repository(repository)
+
+
+def _assert_quotes_are_verbatim(
+    recommender: ProductRecommender, product_id: str, quotes: list[str]
+):
+    """断言每条 evidence_quote 均严格为该商品目录原文的逐字子串，杜绝捏造证据。"""
+    indexed = recommender.get_indexed(product_id)
+    assert indexed is not None
+    product = indexed.product
+    ev_flat = {
+        snippet.strip()
+        for grp in product.evidence_groups.values()
+        for snippet in grp.evidence
+    }
+    sc_set = set(product.source_categories)
+    assert quotes, f"{product_id} 应至少包含一条原文证据"
+    for quote in quotes:
+        assert (
+            quote in product.description
+            or quote in ev_flat
+            or quote in product.name
+            or quote in sc_set
+        ), f"{product_id} 出现非原文证据片段: {quote!r}"
+
+
+# =============================================================================
+# 1. Schema 校验与 StoredProduct 向后兼容
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"category": "鼠标", "user_id": "attacker"},
+        {"category": 123},
+        {"use_cases": "办公"},
+        {"use_cases": [123]},
+        {"compare_models": ["A", "B", "C", "D", "E"]},
+        {"limit": 0},
+        {"limit": 6},
+        {"limit": True},
+        {"max_budget_usd": 0},
+        {"max_budget_usd": -10},
+        {"max_budget_usd": True},
+        {"min_budget_usd": 100, "max_budget_usd": 50},
+        {"min_budget_cny": 500, "max_budget_cny": 300},
+        {"min_budget_usd": 100, "max_budget_cny": 300},
+    ],
+)
+def test_presales_query_validation_rejects_invalid_and_extra_fields(payload):
+    with pytest.raises(ValidationError):
+        PresalesRecommendQuery.model_validate(payload)
+
+
+def test_stored_product_keeps_historical_price_internally_without_breaking_dump(repository):
+    found = repository.search("MS-P-0002")
+    assert len(found) == 1
+    product = found[0]
+    assert isinstance(product, StoredProduct)
+    assert product.historical_price is not None
+    assert product.historical_price.amount == pytest.approx(14.99)
+    assert product.historical_price.currency == "USD"
+    assert product.historical_price.is_current is False
+    assert "Wireless & Bluetooth Mice" in product.source_categories
+
+    dumped = product.model_dump(mode="json")
+    assert "historical_price" not in dumped
+    assert "source_categories" not in dumped
+
+    copied = product.model_copy(deep=True)
+    assert copied.historical_price is not None
+    assert copied.historical_price.amount == pytest.approx(14.99)
+
+
+def test_recommender_constructors_load_identical_379_products(repository, recommender):
+    from_json = ProductRecommender.from_json(Settings().products_path)
+    assert recommender.product_count == 379
+    assert from_json.product_count == 379
+    assert len(repository._products) == 379
+
+
+# =============================================================================
+# 2. 全目录确定性索引与防误判/防幻觉硬约束
+# =============================================================================
+
+
+def test_all_379_indexed_trait_quotes_are_strictly_verbatim(recommender):
+    for item in recommender._indexed:
+        product = item.product
+        ev_flat = {
+            snippet.strip()
+            for grp in product.evidence_groups.values()
+            for snippet in grp.evidence
+        }
+        sc_set = set(product.source_categories)
+        for trait, quotes in item.trait_evidence.items():
+            for quote in quotes:
+                assert (
+                    quote in product.description
+                    or quote in ev_flat
+                    or quote in product.name
+                    or quote in sc_set
+                ), f"{product.id} ({trait}) 出现非原文子串: {quote!r}"
+
+
+def test_anti_false_positive_catalog_traps(recommender):
+    # Logitech M185：2.4GHz 无线鼠标，不误标为蓝牙（组合类目）或有线（wireless USB）
+    m185 = recommender.get_indexed("MS-P-0002")
+    assert m185 is not None
+    assert "wireless" in m185.connection_types
+    assert "bluetooth" not in m185.connection_types
+    assert "wired" not in m185.connection_types
+    assert "dpi" not in m185.spec_traits
+    assert "silent" not in m185.spec_traits
+
+    # AZIO PRISM：虽被源类目错分在 Wireless & Bluetooth Keyboards，但原文为纯 USB 有线键盘
+    kb42 = recommender.get_indexed("KB-P-0042")
+    assert kb42 is not None
+    assert "wired" in kb42.connection_types
+    assert "wireless" not in kb42.connection_types
+    assert "bluetooth" not in kb42.connection_types
+
+    # Verbatim Keyboard：虽被源类目错分在 Wired & USB Keyboards，但原文明确写明 Wireless - Bluetooth
+    kb8 = recommender.get_indexed("KB-P-0008")
+    assert kb8 is not None
+    assert "bluetooth" in kb8.connection_types
+    assert "wireless" in kb8.connection_types
+    assert "wired" not in kb8.connection_types
+
+    # Razer Ouroboros：双模有线/无线且 8200 DPI；"4G laser sensor" 不得误判为克重
+    ouroboros = recommender.get_indexed("MS-P-0004")
+    assert ouroboros is not None
+    assert {"wired", "wireless"} <= ouroboros.connection_types
+    assert ouroboros.dpi_max == 8200
+    assert "high_dpi" in ouroboros.spec_traits
+    assert "lightweight_spec" not in ouroboros.spec_traits
+
+    # Logitech G930：仅麦克风降噪（noise-canceling microphone），不能误标为降噪耳机
+    g930 = recommender.get_indexed("HP-P-0008")
+    assert g930 is not None
+    assert "microphone" in g930.features
+    assert "active_noise_cancelling" not in g930.features
+    assert "noise_cancelling" not in g930.features
+
+    # Bose QC20：真正的主动降噪耳机，且保留完整 HTML 实体子串
+    qc20 = recommender.get_indexed("HP-P-0059")
+    assert qc20 is not None
+    assert "active_noise_cancelling" in qc20.features
+    assert qc20.trait_evidence["active_noise_cancelling"][0] in qc20.product.description
+
+    # SleepPhones Quiet Lavender：颜色名里的 "Quiet" 绝不能误判为静音
+    sleepphones = recommender.get_indexed("HP-P-0173")
+    assert sleepphones is not None
+    assert "silent" not in sleepphones.spec_traits
+
+    # Corsair Strafe RGB MX Silent：真正有原文静音轴体证据
+    strafe = recommender.get_indexed("KB-P-0010")
+    assert strafe is not None
+    assert "mechanical" in strafe.features
+    assert "silent" in strafe.spec_traits
+
+    # Stanton Over-Ear：不能从父级类目 "Over-Ear & On-Ear Headphones" 误判为 on_ear
+    stanton = recommender.get_indexed("HP-P-0001")
+    assert stanton is not None
+    assert "over_ear" in stanton.features
+    assert "on_ear" not in stanton.features
+
+    # PSB M4U 2："tri-mode operation" 为音频模式，不能误判为三模无线连接
+    psb = recommender.get_indexed("HP-P-0022")
+    assert psb is not None
+    assert "tri_mode" not in psb.spec_traits
+
+
+@pytest.mark.parametrize(
+    "brand_input,expected_key",
+    [
+        ("罗技", "logitech"),
+        ("Logitech", "logitech"),
+        ("雷蛇", "razer"),
+        ("海盗船", "corsair"),
+        ("CORSAIR", "corsair"),
+        ("索尼", "sony"),
+        ("博士", "bose"),
+        ("Bose®", "bose"),
+        ("Beats", "beats by dr dre"),
+        ("森海塞尔", "sennheiser"),
+        ("铁三角", "audio technica"),
+        ("赛睿", "steelseries"),
+        ("微软", "microsoft"),
+        ("苹果", "apple"),
+        ("惠普", "hp"),
+        ("戴尔", "dell"),
+    ],
+)
+def test_brand_alias_normalization(brand_input, expected_key):
+    parsed = parse_presales_constraints(PresalesRecommendQuery(brand=brand_input))
+    assert parsed.brand_key == expected_key
+
+
+# =============================================================================
+# 3. 纯函数决策层 decide_presales_action 单元测试
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "query,strict_count,compare_count,expected_action",
+    [
+        (PresalesRecommendQuery(query_text="帮我推荐个东西吧"), None, None, "clarify"),
+        (
+            PresalesRecommendQuery(category="鼠标", query_text="有什么鼠标推荐吗"),
+            None,
+            None,
+            "clarify",
+        ),
+        (PresalesRecommendQuery(query_text="预算300块以内有什么好用的"), None, None, "clarify"),
+        (PresalesRecommendQuery(compare_models=["MS-P-0002"]), None, None, "clarify"),
+        (PresalesRecommendQuery(compare_models=["MS-P-0002", "MS-P-0067"]), None, 2, "compare"),
+        (
+            PresalesRecommendQuery(compare_models=["MS-P-0002", "不存在型号"]),
+            None,
+            1,
+            "no_match_relaxed",
+        ),
+        (
+            PresalesRecommendQuery(query_text="推荐一台2000块以内的显示器"),
+            None,
+            None,
+            "no_match_relaxed",
+        ),
+        (PresalesRecommendQuery(brand="罗技"), 10, None, "recommend"),
+        (
+            PresalesRecommendQuery(category="鼠标", brand="罗技", connection="无线"),
+            5,
+            None,
+            "recommend",
+        ),
+        (
+            PresalesRecommendQuery(category="键盘", brand="戴尔", max_budget_cny=50),
+            0,
+            None,
+            "no_match_relaxed",
+        ),
+    ],
+)
+def test_decide_presales_action_pure_routing(query, strict_count, compare_count, expected_action):
+    decision = decide_presales_action(
+        query,
+        strict_match_count=strict_count,
+        resolved_compare_count=compare_count,
+    )
+    assert decision.action == expected_action
+
+
+# =============================================================================
+# 4. 口语化澄清（clarify）场景：不倾倒无关商品
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "query,expected_slot",
+    [
+        (PresalesRecommendQuery(query_text="最近想买点外设，有啥好推荐的吗"), "category"),
+        (PresalesRecommendQuery(category="鼠标", query_text="有什么鼠标推荐吗"), "use_case"),
+        (PresalesRecommendQuery(query_text="想入一把键盘，帮我看看"), "use_case"),
+        (PresalesRecommendQuery(query_text="有没有耳机推荐呀"), "connection"),
+        (PresalesRecommendQuery(query_text="预算三四百块，不知道买啥好"), "category"),
+    ],
+)
+def test_clarify_asks_one_colloquial_question_with_empty_candidates(
+    recommender, query, expected_slot
+):
+    result = recommender.recommend(query)
+    assert result.action == "clarify"
+    assert result.candidates == []
+    assert result.clarifying_question is not None
+    assert len(result.clarifying_question) <= 80
+    assert expected_slot in result.clarifying_slots
+
+
+# =============================================================================
+# 5. 多约束推荐（recommend）与防幻觉原文证据绑定
+# =============================================================================
+
+
+def test_recommend_colloquial_logitech_office_mouse_with_unverified_silent_and_battery(recommender):
+    query = PresalesRecommendQuery(
+        query_text="平时上班办公用，想买个罗技无线鼠标，最好静音、续航久一点，300块以内"
+    )
+    result = recommender.recommend(query)
+    assert result.action == "recommend"
+    assert 1 <= len(result.candidates) <= 3
+    assert result.total_strict_matches >= len(result.candidates)
+    assert result.budget_conversion_note is not None
+    assert str(CNY_TO_USD_REFERENCE_RATE) in result.budget_conversion_note
+
+    max_usd = round(300 / CNY_TO_USD_REFERENCE_RATE, 2)
+    for item in result.candidates:
+        assert item.category == "mice"
+        assert item.brand == "Logitech"
+        assert item.historical_price_usd is not None
+        assert item.historical_price_usd <= max_usd
+        assert "2016年历史参考价，非当前售价" in item.historical_price_display
+        assert "当前售价" in item.unknown_specs_notice and "库存" in item.unknown_specs_notice
+        assert item.known_specs_summary
+        assert any("静音" in note for note in item.unverified_requirements)
+        _assert_quotes_are_verbatim(recommender, item.product_id, item.evidence_quotes)
+
+
+def test_recommend_high_dpi_gaming_mouse_cites_real_dpi_evidence(recommender):
+    query = PresalesRecommendQuery(
+        query_text="平时打FPS游戏，想买个高DPI的游戏鼠标，预算50到100美元"
+    )
+    result = recommender.recommend(query)
+    assert result.action == "recommend"
+    assert len(result.candidates) == 3
+    for item in result.candidates:
+        assert item.category == "mice"
+        assert item.historical_price_usd is not None
+        assert 50.0 <= item.historical_price_usd <= 100.0
+        assert any("DPI" in reason for reason in item.matched_reasons)
+        assert not item.unverified_requirements
+        _assert_quotes_are_verbatim(recommender, item.product_id, item.evidence_quotes)
+
+
+def test_recommend_active_noise_cancelling_headphones_excludes_mic_only_headsets(recommender):
+    query = PresalesRecommendQuery(query_text="经常坐飞机出差，想买个主动降噪的耳机")
+    result = recommender.recommend(query)
+    assert result.action == "recommend"
+    assert len(result.candidates) >= 1
+    returned_ids = {item.product_id for item in result.candidates}
+    assert "HP-P-0008" not in returned_ids  # Logitech G930 仅有降噪麦克风，绝不能混入
+    for item in result.candidates:
+        assert item.category == "headphones"
+        assert any("主动降噪" in reason for reason in item.matched_reasons)
+        _assert_quotes_are_verbatim(recommender, item.product_id, item.evidence_quotes)
+
+
+def test_recommend_silent_mechanical_keyboard_ranks_real_mx_silent_first(recommender):
+    query = PresalesRecommendQuery(query_text="晚上在宿舍码字怕吵，有没有静音一点的机械键盘")
+    result = recommender.recommend(query)
+    assert result.action == "recommend"
+    assert result.candidates[0].product_id == "KB-P-0010"
+    assert result.candidates[0].unverified_requirements == []
+    assert any("Silent" in q or "noise-reduced" in q for q in result.candidates[0].evidence_quotes)
+    # 其余无静音原文记录的机械键盘必须显式标注静音未记载
+    for other in result.candidates[1:]:
+        assert any("静音" in u for u in other.unverified_requirements)
+
+
+def test_recommend_bluetooth_headphones_with_structured_cny_budget(recommender):
+    query = PresalesRecommendQuery(
+        category="耳机",
+        connection="蓝牙",
+        max_budget_cny=400,
+        limit=5,
+    )
+    result = recommender.recommend(query)
+    assert result.action == "recommend"
+    assert 1 <= len(result.candidates) <= 5
+    assert result.budget_conversion_note is not None
+    max_usd = round(400 / CNY_TO_USD_REFERENCE_RATE, 2)
+    for item in result.candidates:
+        assert item.category == "headphones"
+        assert item.historical_price_usd is not None
+        assert item.historical_price_usd <= max_usd
+        assert any("蓝牙" in reason for reason in item.matched_reasons)
+        _assert_quotes_are_verbatim(recommender, item.product_id, item.evidence_quotes)
+
+
+def test_colloquial_win10_laptop_accessory_query_does_not_misfire_model_or_category(recommender):
+    query = PresalesRecommendQuery(query_text="我用的是Win10笔记本，平时办公想配个无线鼠标")
+    result = recommender.recommend(query)
+    assert result.action == "recommend"
+    assert len(result.candidates) == 3
+    assert all(item.category == "mice" for item in result.candidates)
+
+
+def test_arbitrary_unrecorded_use_cases_are_flagged_as_unverified(recommender):
+    query = PresalesRecommendQuery(
+        category="键盘",
+        use_cases=["机械", "热插拔", "无线充电", "自带小屏幕"],
+        limit=2,
+    )
+    result = recommender.recommend(query)
+    assert result.action == "recommend"
+    assert len(result.candidates) == 2
+    for item in result.candidates:
+        assert any("热插拔" in u for u in item.unverified_requirements)
+        assert any("无线充电" in u for u in item.unverified_requirements)
+        assert any("自带小屏幕" in u for u in item.unverified_requirements)
+
+
+def test_recommendation_ranking_is_deterministic(recommender):
+    query = PresalesRecommendQuery(
+        category="鼠标", brand="罗技", connection="无线", max_budget_usd=80, limit=5
+    )
+    first = recommender.recommend(query).model_dump(mode="json")
+    second = recommender.recommend(query).model_dump(mode="json")
+    assert first == second
+
+
+# =============================================================================
+# 6. 横向对比（compare）：按型号严格隔离，绝不跨型号混合参数
+# =============================================================================
+
+
+def test_compare_three_logitech_mice_keeps_specs_strictly_isolated(recommender):
+    query = PresalesRecommendQuery(compare_models=["MS-P-0002", "罗技 M535", "G502"])
+    result = recommender.recommend(query)
+    assert result.action == "compare"
+    assert result.unresolved_compare_models == []
+    ids = [c.product_id for c in result.candidates]
+    assert ids == ["MS-P-0002", "MS-P-0067", "MS-P-0076"]
+
+    rows_by_dim = {row.dimension: row.values for row in result.comparison_rows}
+    for required_dim in (
+        "品牌",
+        "品类",
+        "2016年历史参考价",
+        "连接方式（原文证据）",
+        "核心特性（原文证据）",
+        "未记载/未知字段",
+    ):
+        assert required_dim in rows_by_dim
+        assert set(rows_by_dim[required_dim].keys()) == set(ids)
+
+    # 严格验证三款参数互不串台
+    assert "wireless USB connectivity" in rows_by_dim["连接方式（原文证据）"]["MS-P-0002"]
+    assert "Bluetooth" not in rows_by_dim["连接方式（原文证据）"]["MS-P-0002"]
+    assert "Bluetooth" in rows_by_dim["连接方式（原文证据）"]["MS-P-0067"]
+    assert "20 ips" not in rows_by_dim["已知参数摘要"]["MS-P-0067"]
+    assert "RGB" not in rows_by_dim["核心特性（原文证据）"]["MS-P-0002"]
+    assert "RGB" in rows_by_dim["核心特性（原文证据）"]["MS-P-0076"]
+    assert "DPI switching" in rows_by_dim["已知参数摘要"]["MS-P-0076"]
+    assert "DPI" not in rows_by_dim["已知参数摘要"]["MS-P-0002"]
+    assert "2016年历史参考价" in rows_by_dim["2016年历史参考价"]["MS-P-0002"]
+
+
+def test_compare_inferred_from_colloquial_chinese_query_text(recommender):
+    query = PresalesRecommendQuery(query_text="帮我对比一下罗技M185和罗技M535，平时办公哪个合适")
+    result = recommender.recommend(query)
+    assert result.action == "compare"
+    assert [c.product_id for c in result.candidates] == ["MS-P-0002", "MS-P-0067"]
+    assert len(result.comparison_rows) >= 6
+
+
+def test_compare_with_missing_model_never_fabricates_specs(recommender):
+    query = PresalesRecommendQuery(compare_models=["MS-P-0002", "不存在的超级鼠标X999"])
+    result = recommender.recommend(query)
+    assert result.action == "no_match_relaxed"
+    assert result.unresolved_compare_models == ["不存在的超级鼠标X999"]
+    assert any("不存在的超级鼠标X999" in u for u in result.unmet_constraints)
+    assert [c.product_id for c in result.candidates] == ["MS-P-0002"]
+
+
+def test_compare_three_with_one_missing_still_compares_two_valid_honestly(recommender):
+    query = PresalesRecommendQuery(compare_models=["MS-P-0002", "MS-P-0067", "幽灵型号999"])
+    result = recommender.recommend(query)
+    assert result.action == "compare"
+    assert [c.product_id for c in result.candidates] == ["MS-P-0002", "MS-P-0067"]
+    assert result.unresolved_compare_models == ["幽灵型号999"]
+
+
+# =============================================================================
+# 7. 无严格匹配透明放宽（no_match_relaxed）
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "query,expected_category,expected_unmet_keyword",
+    [
+        (
+            PresalesRecommendQuery(query_text="想买戴尔无线机械键盘，50块以内"),
+            "keyboards",
+            "Dell",
+        ),
+        (
+            PresalesRecommendQuery(query_text="给我来个10块钱以内的雷蛇无线游戏鼠标"),
+            "mice",
+            "低于同类最低",
+        ),
+        (
+            PresalesRecommendQuery(query_text="晚上宿舍用不想吵室友，有什么静音鼠标推荐吗"),
+            "mice",
+            "静音",
+        ),
+        (
+            PresalesRecommendQuery(category="键盘", brand="苹果", use_cases=["机械"]),
+            "keyboards",
+            "Apple",
+        ),
+    ],
+)
+def test_no_match_relaxed_reports_unmet_constraints_and_transparent_gaps(
+    recommender, query, expected_category, expected_unmet_keyword
+):
+    result = recommender.recommend(query)
+    assert result.action == "no_match_relaxed"
+    assert result.total_strict_matches == 0
+    assert result.unmet_constraints
+    assert any(expected_unmet_keyword in u for u in result.unmet_constraints)
+    assert 1 <= len(result.candidates) <= 3
+    for item in result.candidates:
+        assert item.category == expected_category
+        assert item.relaxed_gaps
+        assert "2016年历史参考价，非当前售价" in item.historical_price_display
+        _assert_quotes_are_verbatim(recommender, item.product_id, item.evidence_quotes)
+
+
+def test_unsupported_category_returns_no_match_relaxed_with_empty_candidates(recommender):
+    query = PresalesRecommendQuery(query_text="有没有2000块以内的4K显示器推荐呀")
+    result = recommender.recommend(query)
+    assert result.action == "no_match_relaxed"
+    assert result.candidates == []
+    assert any("显示器" in u for u in result.unmet_constraints)
+    assert any("耳机、鼠标、键盘" in u for u in result.unmet_constraints)
