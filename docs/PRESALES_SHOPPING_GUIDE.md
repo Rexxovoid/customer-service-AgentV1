@@ -17,11 +17,14 @@ flowchart LR
     B1B["feat/presales-catalog-engine<br/>6d59010 独立审查修复5项 + 9回归 (75单测)"]
     B2A["feat/presales-agent-integration<br/>74d6a01 工具/中间件/提示词/卡片 + 24单测"]
     B2B["feat/presales-agent-integration<br/>47b3618 审查收紧售前守卫 + 9回归 (33单测)"]
+    M1["codex/structure-v1<br/>b357650 + 9dd0de7 (--no-ff 合入代码分支)<br/>ruff 0错 / 1068 passed / FastAPI 冒烟通过"]
     B3["docs/presales-shopping-guide<br/>指南文档与 .gitignore 显式放行"]
-    MERGED["codex/structure-v1<br/>最终 --no-ff 集成与全量验收"]
+    MERGED["codex/structure-v1<br/>合入文档分支并推送远端"]
 
-    BASE --> B1A --> B1B --> B2A --> B2B --> MERGED
+    BASE --> B1A --> B1B --> M1
+    B1B --> B2A --> B2B --> M1
     BASE --> B3 --> MERGED
+    M1 --> MERGED
 ```
 
 ### 1.1 分支与功能交付清单
@@ -34,7 +37,7 @@ flowchart LR
 | `feat/presales-agent-integration` | `74d6a01` | `src/orderagent/tools/presales_tool.py`、`src/orderagent/tools/__init__.py` | `PresalesRecommendTool` 封装官方 `@tool("recommend_products", args_schema=PresalesRecommendQuery, response_format="content_and_artifact")`，公开只读、无需订单号或身份参数 | 代码强制 + 工具说明 |
 | `feat/presales-agent-integration` | `74d6a01` | `src/orderagent/agents/agent_factory.py` | 复用同一只读 `JsonProductRepository` 实例构造 `ProductQueryTool` 与 `PresalesRecommendTool`，在官方 `create_deep_agent` 中注册为第 9 个业务/记忆工具 | 代码强制 |
 | `feat/presales-agent-integration` | `74d6a01` → `47b3618` | `src/orderagent/middleware/tool_policy.py` | 在 `argument_schemas` 注册 `recommend_products`；将其排除出 `before_model` 售后直出收口；在 `_deterministic_quality_response` 阶段 1 新增 `_is_presales_shopping_intent(text) and not has_safety_risk_term(text)` 保守守卫（覆盖“买个/入一把/帮我找一款/想看/看看/推荐”等购前口语并排除过去式如“刚买/新买/买了”与复合词如“输入一个”），防止首轮及售后追问期间的购前问句被售后快路由劫持，同时保障真实故障与安全风险不降级 | 代码强制 |
-| `feat/presales-agent-integration` | `74d6a01` | `src/orderagent/tools/tool_execution_policy.py` | 保持 `recommend_products` 在 `STATEFUL`/`BUSINESS` 之外；放行其与 `recommend_products`/`query_products`/独立 `query_order`/`recall_issue_memory` 并行；同批含订单内容指代时以 `TOOL_DEPENDENCY_REQUIRED` 要求先查单；与状态变更工具混批以 `TOOL_PARALLEL_CONFLICT` 拒绝 | 代码强制 |
+| `feat/presales-agent-integration` | `74d6a01` | `src/orderagent/tools/tool_execution_policy.py` | 保持 `recommend_products` 在 `STATEFUL`/`BUSINESS` 之外；放行其与 `recommend_products`/`query_products`/独立 `query_order`/`recall_issue_memory` 并行；同批含订单内容指代时以 `TOOL_DEPENDENCY_REQUIRED` 要求先查单；与 `record_issue_memory`（或含记忆工具的状态变更批次）混批返回 `TOOL_DEPENDENCY_REQUIRED`，与 `query_quality_support`/`handle_return`/`handoff_to_human`/`end_support_session`（不含记忆工具）混批返回 `TOOL_PARALLEL_CONFLICT` | 代码强制 |
 | `feat/presales-agent-integration` | `74d6a01` | `src/orderagent/prompts/order_prompt.yaml` | 在 `order_system_prompt` 增加 `【售前导购】` 规则，约束路由边界、四动作应答策略、未记载参数坦诚披露、2016 历史参考价声明及与售后的严格隔离 | 提示词约束 |
 | `feat/presales-agent-integration` | `74d6a01` | `src/orderagent/web_routes/shop.py` | 扩展 `turn_cards`：将 `recommend_products` 非空 `candidates` 映射为与 `query_products` 完全一致的 `"type": "products"` 卡片白名单（`MAX_PRODUCT_CARDS = 2`），前端零破坏性改动 | 代码强制 |
 | `feat/presales-agent-integration` | `74d6a01` → `47b3618` | `tests/test_presales_tool_and_agent.py`、`tests/test_order_agent.py` | 新增 33 项端到端口语化集成单测（含针对独立审查收紧售前守卫的 9 项首轮/追问/真故障回归）；按约定同步更新 `tests/test_order_agent.py` 中 3 处精确绑定工具集断言（加入 `"recommend_products"`，其余既有断言零改动） | 自动测试 |
@@ -158,7 +161,7 @@ flowchart TD
 | **商品参数查询 (`query_products`)** | 共享同一个只读 `JsonProductRepository` 实例；共享 `turn_cards` 的 `"type": "products"` 卡片结构、去重键与每轮上限 `MAX_PRODUCT_CARDS = 2`，商城前端无需任何改动 | 单一已知型号查详情/参数继续走 `query_products`；多约束选品、模糊澄清、2–4 款对比与透明放宽走 `recommend_products`；两工具可同批并行 |
 | **订单查询 (`query_order`)** | 用户同时问独立订单和独立选品时允许同批并行 | `recommend_products` 公开只读，**无需订单号与登录态即可执行**；若本轮出现“订单里的/中的/内的/其中/里面/买的/买过的”等订单内容指代且与 `query_order` 同批，代码以 `TOOL_DEPENDENCY_REQUIRED` 拒绝并要求先单独查单；售前绝不修改 `AfterSalesRepository` |
 | **质量排查 (`query_quality_support`) 与安全快路由** | 共用官方 `create_deep_agent` 与 `BusinessToolPolicyMiddleware` | 1. 售前工具永不推进 `support_question_count`、不写 `active_support_topic`、不触发 `handoff_to_human`；<br>2. `before_model` 确定性直出收口显式跳过 `recommend_products`；<br>3. Stage 1 快路由增加 `_is_presales_shopping_intent(text) and not has_safety_risk_term(text)`：如“想买降噪耳机”“200块以内长续航鼠标”回退主模型走导购，而“耳机没声音”“充电特别烫/鼓包/焦味”**始终保持原有质量/安全快路由** |
-| **退货引导 (`handle_return`) 与人工交接 (`handoff_to_human`)** | 同属主 Agent 注册工具，独立路由 | `recommend_products` 与任何状态变更工具（`query_quality_support`/`handle_return`/`handoff_to_human`/`end_support_session`/`record_issue_memory`）混批调用时，统一触发 `TOOL_PARALLEL_CONFLICT` 拒绝，禁止同一批混用读/写副作用 |
+| **退货引导 (`handle_return`) 与人工交接 (`handoff_to_human`)** | 同属主 Agent 注册工具，独立路由 | `recommend_products` 与 `query_quality_support`/`handle_return`/`handoff_to_human`/`end_support_session`（不含记忆工具）混批调用时触发 `TOOL_PARALLEL_CONFLICT` 拒绝；若同批包含 `record_issue_memory`（或含记忆工具的状态变更批次），则触发 `TOOL_DEPENDENCY_REQUIRED` 拒绝，禁止同一批混用读/写副作用 |
 | **问题记忆 (`recall/record_issue_memory`) 与经验演化 (`EvolutionEngine`)** | 允许与只读 `recall_issue_memory` 并行（例如核对历史设备后再给选品建议） | `recommend_products` 不调用、不写入 `IssueRepository`（`chat.sqlite3` 问题事件表），不产生售后问题记录，也不进入 `EvolutionEngine` 的症状聚类或草案演化管线 |
 
 ### 4.2 与 `llmGateWay`（独立大模型网关）的边界与联动
@@ -192,6 +195,7 @@ flowchart TD
 | `feat/presales-agent-integration` (`74d6a01` 初版) | `uv run ruff check src tests`<br>`uv run pytest -q tests/test_presales_tool_and_agent.py`<br>`uv run pytest -q` | 0 错误<br>**24 passed**<br>**1059 passed, 18 warnings** | 960 既有 + 75 推荐引擎 + 24 工具/中间件/卡片集成，0 失败；耗时 212.59s；仅按审批更新 `tests/test_order_agent.py` 3 处精确绑定工具集断言 |
 | `feat/presales-agent-integration` (`47b3618` 审查修复版) | `uv run ruff check src tests`<br>`uv run pytest -q tests/test_presales_tool_and_agent.py`<br>`uv run pytest -q`（7 个关联路由/策略/工具测试模块定向回归） | 0 错误<br>**33 passed**<br>**90 passed** | 针对独立审查发现收紧 `_PRESALES_SHOPPING_RE`（补齐“买个/入一把/找一款/想看/看看/推荐”并排斥过去式与复合词），新增 9 项首轮/售后追问/真故障回归测试（共 33 项） |
 | `docs/presales-shopping-guide`（本分支） | `git check-ignore -v docs/...`<br>敏感词/密钥/IP 正则扫描 | 仅放行 `docs/PRESALES_SHOPPING_GUIDE.md`<br>0 密钥 / 0 真实 IP / 0 PII | 验证 `docs/rules.md`、日期日志与 `docs/archive/*` 仍保持 Git 忽略 |
+| **`codex/structure-v1` 合入代码分支后全量验收**（`--no-ff` 合入 `b357650` [`6d59010`] 与 `9dd0de7` [`47b3618`]） | `uv run ruff check src tests`<br>`uv run pytest -q`<br>隔离临时 SQLite 库 FastAPI 实景冒烟（零写入 `./runtime/`） | **0 错误**（`All checks passed!`）<br>**1068 passed, 18 warnings**（216.96s）<br>**冒烟全部 200 OK 且卡片校验通过** | 960 既有 + 75 推荐引擎 + 33 集成测试 0 失败；`GET /api/health` (`status="ok", storage="ok", catalog_loaded=true`)、`GET /api/catalog` (379 条)、`POST /api/chat`（`clarify` 0 卡；`recommend` 1 张 `products` 卡片 `["MS-P-0061", "MS-P-0058", "MS-P-0078"]` 附 2016 历史价声明；`compare` 1 张 `products` 卡片 `["MS-P-0002", "MS-P-0067"]`） |
 
 ### 5.2 新增测试覆盖范围明细（共 108 项口语化中文测试）
 
@@ -211,9 +215,9 @@ flowchart TD
   - 售前口语问句（含降噪/麦克风/续航/RGB 及“买个/入一把/找一款/想看/看看/推荐”等首轮与活动售后追问场景）不被售后快路由劫持，而真实故障（含“刚买的/新买的/帮我看看/输入一个字连击”）与发热/焦味安全风险保持原质量/安全快路由；
   - `order_system_prompt` 售前边界词条检查、`turn_cards` 白名单映射与 `/api/chat` 卡片返回及 SQLite 历史持久化。
 
-### 5.3 尚未执行（待最终合并与实景阶段）
+### 5.3 尚未执行（待最终收口与外部扩展阶段）
 
-- 合并三个分支至 `codex/structure-v1` 后的最终全量 `ruff` + `pytest` 回归与隔离临时库 FastAPI 实景冒烟（`/api/health` + 售前导购 `turn_cards`）：由独立验收角色在最终合入阶段执行；
+- 本分支 `docs/presales-shopping-guide` 合入 `codex/structure-v1` 及推送全部相关分支至远端仓库：待独立验收角色完成终审后执行；
 - 真实线上 LLM（DeepSeek / `llmGateWay`）大规模端到端对话评测与 `agentStress` HTTP 压力测试不在本阶段受控回归范围内。
 
 ---
@@ -261,20 +265,20 @@ uv run orderagent-web
 #### 示例 2：多约束选品 + 坦诚披露未记载规格（`action = "recommend"`）
 
 > **用户**：平时在办公室用，想买个 300 块钱以内的罗技无线鼠标，最好静音一点、续航长点。
-> **工具内部行为**：按固定参考汇率 `7.2` 将 `300 CNY` 近似换算为 `41.67 USD`，严格匹配罗技无线鼠标并按原文证据与历史价贴合度排序，命中 `MS-P-0002`（Logitech M185，14.99 USD）与 `MS-P-0067`（Logitech M535，39.99 USD）等真实记录；同时将目录未记载的「静音/低噪音」「长续航/续航时长」写入 `unverified_requirements`，`turn_cards` 自动渲染商品卡片。
-> **客服回复示例**：按 2016 年历史目录筛选，以下两款罗技无线鼠标较符合办公与预算要求：
-> 1. **Logitech M535（`MS-P-0067`，型号 `910-004432`）**：2016 年历史参考价 39.99 USD（约合人民币 288 元），支持蓝牙无线连接，便携办公友好；
-> 2. **Logitech M185（`MS-P-0002`，型号 `910-004426`）**：2016 年历史参考价 14.99 USD（约合人民币 108 元），无线光学鼠标，附带紧凑便携接收器。
+> **工具内部行为**：按固定参考汇率 `7.2` 将 `300 CNY` 近似换算为 `41.67 USD`，严格匹配罗技无线鼠标并按原文证据与历史价贴合度排序，命中 `MS-P-0067`（Logitech M535，39.99 USD）与 `MS-P-0002`（Logitech M185，14.99 USD）等真实记录；同时将目录未记载的「静音/低噪音」「长续航/续航时长」写入 `unverified_requirements`，`turn_cards` 自动渲染商品卡片。
+> **客服回复示例**：按 2016 年历史目录筛选，以下两款罗技无线鼠标在预算与连接方式上有原文依据：
+> 1. **Logitech M535（`MS-P-0067`，型号 `910-004432`）**：2016 年历史参考价 39.99 USD（约合人民币 288 元），原文记载支持蓝牙连接（`Bluetooth connectivity`）、光学传感（`Optical technology`）、导航键（`navigation button`）与倾斜滚轮（`tilt wheel`）；
+> 2. **Logitech M185（`MS-P-0002`，型号 `910-004426`）**：2016 年历史参考价 14.99 USD（约合人民币 108 元），原文记载无线 USB 连接（`wireless USB connectivity`）、左右手对称设计（`ambidextrous design`）、开关按键（`on/off switch`）、智能休眠模式（`smart sleep mode`）及光学传感（`Optical technology`、`20 ips speed`）。
 > **需要提前说明**：这两款的历史资料中**均未记载按键是否静音以及具体续航时长**，无法向您确认静音与长续航表现；以上均为 2016 年历史参考价（人民币按参考汇率 7.2 近似换算，非实时汇率），当前实际售价和库存均未知。
 
 #### 示例 3：多型号严格隔离横向对比（`action = "compare"`）
 
-> **用户**：帮我对比一下 MS-P-0002 和 MS-P-0067，看看哪个更适合带出门办公？
+> **用户**：帮我对比一下 MS-P-0002 和 MS-P-0067，看看两款连接方式和特点有什么区别？
 > **工具内部行为**：`recommend_products(compare_models=["MS-P-0002", "MS-P-0067"])` → `action="compare"`，按 `product_id` 独立生成 8 维度 `comparison_rows`，绝不混参。
 > **客服回复示例**：这两款罗技鼠标按 2016 年历史目录原文对比如下：
-> - **Logitech M185（`MS-P-0002` / `910-004426`）**：历史参考价 14.99 USD；连接方式为无线接收器；未记载 DPI、回报率及续航；
-> - **Logitech M535（`MS-P-0067` / `910-004432`）**：历史参考价 39.99 USD；连接方式为蓝牙无线（无需额外占用接收器口）；未记载 DPI、回报率及续航。
-> 如果您经常搭配带蓝牙的笔记本外出、不想插接收器，可优先关注带蓝牙证据的 M535；若看重更低历史参考价且接受接收器，可关注 M185。两款当前售价、库存及未记载参数均未知。
+> - **Logitech M185（`MS-P-0002` / `910-004426`）**：历史参考价 14.99 USD；原文记载无线 USB 连接（`wireless USB connectivity`）、光学传感（`Optical technology; 20 ips speed`）、电源开关（`on/off switch`）、智能休眠模式（`smart sleep mode`）、滚轮与左右手对称设计（`ambidextrous design`）；未记载 DPI、回报率及具体续航时长；
+> - **Logitech M535（`MS-P-0067` / `910-004432`）**：历史参考价 39.99 USD；原文记载蓝牙连接（`Bluetooth connectivity`）、光学传感（`Optical technology`）、导航键（`navigation button`）与倾斜滚轮（`tilt wheel`）；未记载 DPI、回报率及具体续航时长。
+> 如果您偏好蓝牙连接与倾斜滚轮/导航键，可重点看 M535；若看重更低的历史参考价、无线 USB 连接与左右手对称设计，可重点看 M185。两款当前售价、库存及未记载参数均未知。
 
 #### 示例 4：严格无匹配时的透明放宽（`action = "no_match_relaxed"`）
 
@@ -284,5 +288,5 @@ uv run orderagent-web
 
 #### 示例 5：售前与售后安全风险严格防串台
 
-> **用户**：我买的耳机充电特别烫还闻到焦味了，是不是该换一个新的？
-> **系统内部行为**：虽然句子包含“换一个新的”，但 `has_safety_risk_term(text)` 检出物理/用电安全风险词（“充电特别烫”“焦味”），中间件 Stage 1 售前守卫**不放行**、绝不走售前推荐，直接按既有安全风险规则转人工并在回复开头固定附带「停止充电使用、不要拆机」安全提醒，保障用户人身与设备安全。
+> **用户**：我买的耳机充电特别烫还闻到焦味了，想换一个新的。
+> **系统内部行为**：句子包含购前意向词“想换一个新的”（`_is_presales_shopping_intent(text)` 为 `True`），但 `has_safety_risk_term(text)` 同时检出物理/用电安全风险词（“充电特别烫”“焦味”），因此 `not has_safety_risk_term(text)` 门禁不放行售前退回路径，系统直接按既有安全风险规则转人工并在回复开头固定附带「停止充电使用、不要拆机」安全提醒，保障用户人身与设备安全。
