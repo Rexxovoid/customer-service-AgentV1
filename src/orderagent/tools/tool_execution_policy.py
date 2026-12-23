@@ -404,7 +404,12 @@ def evaluate_batch(state, context, thread_id, schemas):
     if len(calls) > 1:
         current = state["messages"][start].text.casefold() if start >= 0 else ""
         names = {c["name"] for c in calls}
-        if not names <= {"query_order", "query_products", "recall_issue_memory"}:
+        if not names <= {
+            "query_order",
+            "query_products",
+            "recommend_products",
+            "recall_issue_memory",
+        }:
             return reject("TOOL_PARALLEL_CONFLICT", "工具读写性质未声明，请顺序调用。")
         if "query_order" in names and any(
             c["name"] == "recall_issue_memory" and not c["args"].get("issue_id") for c in calls
@@ -415,24 +420,30 @@ def evaluate_batch(state, context, thread_id, schemas):
                 "先读取历史列表，再根据实际结果决定是否需要查单。",
                 ["recall_issue_memory"],
             )
-        if "query_order" in names and "query_products" in names:
+        if "query_order" in names and ("query_products" in names or "recommend_products" in names):
             dependent = bool(
                 re.search(r"订单.{0,30}(?:里的|中的|内的)|其中|里面|买的|买过的", current)
             )
             for call in calls:
-                if call["name"] != "query_products":
-                    continue
-                query = call["args"]["query"]
-                literal = re.sub(r"\s+", "", query.casefold()) in re.sub(r"\s+", "", current)
-                if (
-                    dependent
-                    or not literal
-                    or query in {"耳机", "鼠标", "键盘", "headphones", "mice", "keyboards"}
-                ):
+                if call["name"] == "query_products":
+                    query = call["args"]["query"]
+                    literal = re.sub(r"\s+", "", query.casefold()) in re.sub(r"\s+", "", current)
+                    if (
+                        dependent
+                        or not literal
+                        or query in {"耳机", "鼠标", "键盘", "headphones", "mice", "keyboards"}
+                    ):
+                        decision["requirements"] = [{"tool": "query_order", "since": last.id}]
+                        return reject(
+                            "TOOL_DEPENDENCY_REQUIRED",
+                            "商品目标可能依赖本批订单结果，请先单独查订单。",
+                            ["query_order"],
+                        )
+                elif call["name"] == "recommend_products" and dependent:
                     decision["requirements"] = [{"tool": "query_order", "since": last.id}]
                     return reject(
                         "TOOL_DEPENDENCY_REQUIRED",
-                        "商品目标可能依赖本批订单结果，请先单独查订单。",
+                        "商品推荐可能依赖本批订单结果，请先单独查订单。",
                         ["query_order"],
                     )
     decision["target_key"] = target

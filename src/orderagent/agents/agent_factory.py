@@ -18,11 +18,16 @@ from orderagent.repositories import JsonOrderRepository, JsonProductRepository
 from orderagent.repositories.after_sales_repository import AfterSalesRepository
 from orderagent.repositories.issue_repository import IssueRepository
 from orderagent.repositories.json_records import DataLoadError
+from orderagent.repositories.product_recommender import ProductRecommender
 from orderagent.repositories.support_repository import JsonSupportRepository
 from orderagent.schemas.order_schema import ToolContext
 from orderagent.schemas.return_schema import ReturnAgentState
 from orderagent.settings import Settings
-from orderagent.tools import ProductQueryTool, create_order_query_tool
+from orderagent.tools import (
+    PresalesRecommendTool,
+    ProductQueryTool,
+    create_order_query_tool,
+)
 from orderagent.tools.issue_tools import create_issue_tools
 from orderagent.tools.return_tools import create_return_tool
 from orderagent.tools.support_tools import create_support_tools
@@ -49,7 +54,9 @@ def create_order_agent(
         retention_days=settings.memory_retention_days,
     )
     query_tool = create_order_query_tool(order_repository, issue_repository)
-    product_tool = ProductQueryTool(JsonProductRepository(settings.products_path))
+    product_repository = JsonProductRepository(settings.products_path)
+    product_tool = ProductQueryTool(product_repository)
+    presales_tool = PresalesRecommendTool(ProductRecommender.from_repository(product_repository))
     gateway = (
         handoff_gateway
         if handoff_gateway is not None
@@ -104,6 +111,7 @@ def create_order_agent(
         tools=[
             query_tool,
             product_tool.as_langchain_tool(),
+            presales_tool.as_langchain_tool(),
             *support_tools,
             return_tool,
             *create_issue_tools(issue_repository),

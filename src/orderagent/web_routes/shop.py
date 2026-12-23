@@ -145,6 +145,39 @@ def turn_cards(messages, message_id: str) -> list[dict]:
                     "products": products,
                 }
             )
+        elif message.name == "recommend_products" and isinstance(data.get("candidates"), list):
+            products = [
+                {
+                    "id": p.get("product_id"),
+                    "name": p.get("name"),
+                    "brand": p.get("brand"),
+                    "model": p.get("model"),
+                    "category_name": p.get("category_name"),
+                }
+                for p in data["candidates"][:5]
+                if isinstance(p, dict) and p.get("product_id")
+            ]
+            if not products:
+                continue
+            key = ("products", tuple(p["id"] for p in products))
+            if key in seen or sum(c["type"] == "products" for c in cards) >= MAX_PRODUCT_CARDS:
+                continue
+            total_matches = data.get("total_strict_matches")
+            cards.append(
+                {
+                    "type": "products",
+                    "needs_clarification": False,
+                    "total_matches": (
+                        total_matches
+                        if isinstance(total_matches, int)
+                        and not isinstance(total_matches, bool)
+                        and total_matches > 0
+                        else len(products)
+                    ),
+                    "notice": data.get("price_and_stock_notice"),
+                    "products": products,
+                }
+            )
         else:
             continue
         seen.add(key)

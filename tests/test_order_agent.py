@@ -25,6 +25,7 @@ def test_actual_deep_agent_graph_executes_order_tool(build_agent, context, confi
         == {
             "query_order",
             "query_products",
+            "recommend_products",
             "query_quality_support",
             "handoff_to_human",
             "handle_return",
@@ -84,6 +85,7 @@ def test_unoffered_framework_and_unknown_tools_cannot_execute(
         == {
             "query_order",
             "query_products",
+            "recommend_products",
             "query_quality_support",
             "handoff_to_human",
             "handle_return",
@@ -268,6 +270,7 @@ def test_product_tool_runs_in_official_graph_without_order_identity(build_agent,
     assert set(model._bound_tools[0]) == {
         "query_order",
         "query_products",
+        "recommend_products",
         "query_quality_support",
         "handoff_to_human",
         "handle_return",

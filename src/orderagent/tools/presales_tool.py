@@ -1,0 +1,80 @@
+from langchain.tools import tool
+from langchain_core.tools import BaseTool
+
+from orderagent.repositories.product_recommender import ProductRecommender
+from orderagent.repositories.product_repository import JsonProductRepository
+from orderagent.schemas.order_schema import ToolResult
+from orderagent.schemas.product_schema import PresalesRecommendQuery
+
+
+class PresalesRecommendTool:
+    """组织售前多约束选品、澄清与对比结果，并提供官方LangChain工具入口。"""
+
+    name = "recommend_products"
+    description = (
+        "当用户寻求购物建议、按场景/预算/连接方式/品牌挑选耳机/鼠标/键盘，"
+        "或要求对2至4款型号做横向对比时调用，公开只读，无需订单号。"
+        "按需提取category、brand、connection、use_cases、min/max_budget_usd或min/max_budget_cny、"
+        "query_text、compare_models、limit(1-5)；禁止传user_id或其他额外字段。"
+        "严格遵循返回action：clarify时先按clarifying_question单轮澄清再筛选；"
+        "recommend时仅依据matched_reasons、evidence_quotes和known_specs_summary推荐；"
+        "compare时按product_id隔离展示comparison_rows，禁止跨型号拼接参数；"
+        "no_match_relaxed时先说明unmet_constraints，再说明放宽候选的relaxed_gaps。"
+        "unverified_requirements与未记载参数(如DPI/静音/续航/回报率)必须如实说明未知，"
+        "空证据分组不代表不支持；所列价格均为2016年历史参考价，当前售价和库存未知。"
+        "查单个已知型号详情用query_products；查已购订单用query_order；"
+        "实际设备故障排查必须用query_quality_support，退货用handle_return，本工具不处理售后。"
+    )
+
+    def __init__(self, recommender: ProductRecommender | JsonProductRepository):
+        """注入只读推荐引擎或复用既有商品仓储，避免重复读取本地商品目录。"""
+        if isinstance(recommender, JsonProductRepository):
+            self.recommender = ProductRecommender.from_repository(recommender)
+        else:
+            self.recommender = recommender
+
+    def execute(self, arguments: PresalesRecommendQuery) -> ToolResult:
+        """执行确定性售前选品、澄清、对比或透明放宽兜底，并返回统一ToolResult。"""
+        recommendation = self.recommender.recommend(arguments)
+        return ToolResult(ok=True, data=recommendation.model_dump(mode="json"))
+
+    def as_langchain_tool(self) -> BaseTool:
+        """用官方@tool装饰器声明严格参数结构与artifact输出，生成可注册工具。"""
+
+        @tool(
+            self.name,
+            description=self.description,
+            args_schema=PresalesRecommendQuery,
+            response_format="content_and_artifact",
+        )
+        def recommend_products(
+            category: str | None = None,
+            brand: str | None = None,
+            connection: str | None = None,
+            use_cases: list[str] | None = None,
+            min_budget_usd: float | None = None,
+            max_budget_usd: float | None = None,
+            min_budget_cny: float | None = None,
+            max_budget_cny: float | None = None,
+            query_text: str | None = None,
+            compare_models: list[str] | None = None,
+            limit: int = 3,
+        ) -> tuple[str, dict]:
+            """将售前导购结果同时转换为模型可读JSON和结构化artifact。"""
+            query = PresalesRecommendQuery(
+                category=category,
+                brand=brand,
+                connection=connection,
+                use_cases=use_cases or [],
+                min_budget_usd=min_budget_usd,
+                max_budget_usd=max_budget_usd,
+                min_budget_cny=min_budget_cny,
+                max_budget_cny=max_budget_cny,
+                query_text=query_text,
+                compare_models=compare_models or [],
+                limit=limit,
+            )
+            result = self.execute(query)
+            return result.model_dump_json(), result.model_dump(mode="json")
+
+        return recommend_products
