@@ -1,3 +1,4 @@
+import re
 import time
 from dataclasses import replace
 from threading import Lock
@@ -12,7 +13,7 @@ from pydantic import BaseModel, ConfigDict
 from orderagent.diagnostics import emit_diagnostic
 from orderagent.repositories.issue_repository import issue_facts
 from orderagent.schemas.order_schema import OrderQuery, ToolContext, ToolResult
-from orderagent.schemas.product_schema import ProductQuery
+from orderagent.schemas.product_schema import PresalesRecommendQuery, ProductQuery
 from orderagent.schemas.return_schema import ReturnAgentState, ReturnQuery
 from orderagent.schemas.support_schema import HandoffQuery, SupportQuery
 from orderagent.support_symptoms import (
@@ -21,6 +22,7 @@ from orderagent.support_symptoms import (
     EXPLICIT_HANDOFF_SHORT_PHRASES,
     UNRESOLVED_QUALITY_SHORT_PHRASES,
     extract_explicit_environment,
+    has_safety_risk_term,
     match_clarification_answer,
     match_environment_supplement,
     match_explicit_handoff_request,
@@ -56,6 +58,31 @@ class EndSessionQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+# 明确售前导购/选品意图守卫：避免含特性词的购前问句被售后快路由误拦截，同时放行真实故障。
+_PRESALES_SHOPPING_RE = re.compile(
+    r"想买|要买|打算买|准备买|求买|推荐|(?:想|要|打算|准备|求)入手|"
+    r"(?:想|要|打算|准备)换一?[个款把副只]|"
+    r"(?<!上次)(?<!之前)(?<!昨天)(?<!前天)(?<![刚新已曾])买(?![了的过回])一?[个款把副只]|"
+    r"(?:^|[，,。！？!?;；\s]|想|要|打算|准备|求)入(?![了的过回])一?[个款把副只]|"
+    r"(?:帮我|给我|帮忙)?找一?[个款把副只]|"
+    r"(?:想|要|打算|准备)看(?:看|一下|下)?|"
+    r"^看看(?!我|这|那).{0,12}(?:耳机|耳麦|耳塞|鼠标|键盘)|"
+    r"帮我挑|帮我选|给我选|挑一?[个款把副只]|选一?[款把副只]|挑选|选购|导购|种草|安利|求推|性价比|预算|"
+    r"(?:块|元)钱?(?:以内|以下|左右|上下|之内|出头|封顶|档)|"
+    r"(?:美元|美金|刀|usd)\s*(?:以内|以下|左右|上下|之内|出头|封顶)|"
+    r"买哪[个款把副只]|哪款.{0,6}(?:好|合适|适合|值得)|"
+    r"(?:有没有|求).{0,10}(?:适合|好用|推荐|值得|性价比|"
+    r"(?:带|支持|有)?(?:降噪|麦克风|麦|背光|rgb|静音|无线|蓝牙|机械|防水|长续航))",
+    re.I,
+)
+
+
+def _is_presales_shopping_intent(text: str) -> bool:
+    """保守识别购前选品意图，让含特性词的售前咨询回退主模型走 recommend_products。"""
+    src = (text or "").strip()
+    return bool(src and _PRESALES_SHOPPING_RE.search(src))
+
+
 class BusinessToolPolicyMiddleware(AgentMiddleware):
     """复用官方生命周期做工具边界校验与确定性结果展示，不登记质量咨询。"""
 
@@ -65,6 +92,7 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
         "record_issue_memory": IssueMemoryQuery,
         "query_order": OrderQuery,
         "query_products": ProductQuery,
+        "recommend_products": PresalesRecommendQuery,
         "query_quality_support": SupportQuery,
         "handoff_to_human": HandoffQuery,
         "handle_return": ReturnQuery,
@@ -111,7 +139,7 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
         execution = refresh_dependencies(
             state, runtime.context, get_config().get("configurable", {}).get("thread_id", "")
         )
-        if isinstance(last, ToolMessage) and last.artifact:
+        if isinstance(last, ToolMessage) and last.artifact and last.name != "recommend_products":
             data = last.artifact.get("data") or {}
             if data.get("action") in {
                 "return_result",
@@ -794,6 +822,8 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
             if not last.id:
                 return None
             text = last.text.strip()
+            if _is_presales_shopping_intent(text) and not has_safety_risk_term(text):
+                return None
             has_prior_human = any(isinstance(m, HumanMessage) for m in messages[:-1])
             if not has_prior_human:
                 return self._deterministic_first_turn(
