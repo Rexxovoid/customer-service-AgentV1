@@ -199,6 +199,22 @@ def test_anti_false_positive_catalog_traps(recommender):
     assert psb is not None
     assert "tri_mode" not in psb.spec_traits
 
+    # Silver Label BSH560：被动降噪仅进 noise_cancelling，绝不误标主动降噪
+    bsh560 = recommender.get_indexed("HP-P-0086")
+    assert bsh560 is not None
+    assert "noise_cancelling" in bsh560.features
+    assert "active_noise_cancelling" not in bsh560.features
+
+    # 仅写 rechargeable 而未标具体时长时，不得误判为已核验续航时长；明确写小时数才命中 battery_life
+    for rechargeable_only_id in ("HP-P-0012", "HP-P-0038", "MS-P-0042"):
+        item = recommender.get_indexed(rechargeable_only_id)
+        assert item is not None
+        assert "battery_life" not in item.spec_traits
+    for with_duration_id in ("MS-P-0004", "MS-P-0080"):
+        item = recommender.get_indexed(with_duration_id)
+        assert item is not None
+        assert "battery_life" in item.spec_traits
+
 
 @pytest.mark.parametrize(
     "brand_input,expected_key",
@@ -543,3 +559,89 @@ def test_unsupported_category_returns_no_match_relaxed_with_empty_candidates(rec
     assert result.candidates == []
     assert any("显示器" in u for u in result.unmet_constraints)
     assert any("耳机、鼠标、键盘" in u for u in result.unmet_constraints)
+
+
+# =============================================================================
+# 8. 独立审查回归测试（覆盖被动降噪、续航边界、品牌级对比防误触发、口语预算与中文相邻型号识别）
+# =============================================================================
+
+
+def test_passive_nc_excluded_from_active_nc_recommendations(recommender):
+    result = recommender.recommend(
+        PresalesRecommendQuery(query_text="坐地铁想买主动降噪耳机", limit=5)
+    )
+    assert result.action == "recommend"
+    returned_ids = {item.product_id for item in result.candidates}
+    assert "HP-P-0086" not in returned_ids
+    for item in result.candidates:
+        assert "active_noise_cancelling" in recommender.get_indexed(item.product_id).features
+
+
+def test_rechargeable_only_items_flag_battery_life_as_unverified(recommender):
+    result = recommender.recommend(
+        PresalesRecommendQuery(
+            category="鼠标",
+            brand="罗技",
+            connection="蓝牙",
+            use_cases=["便携", "长续航"],
+            limit=5,
+        )
+    )
+    assert result.action == "recommend"
+    t630 = next((c for c in result.candidates if c.product_id == "MS-P-0042"), None)
+    assert t630 is not None
+    assert any("续航" in u for u in t630.unverified_requirements)
+    assert "续航" in t630.unknown_specs_notice
+
+
+def test_brand_only_comparison_never_picks_arbitrary_models(recommender):
+    text_res = recommender.recommend(PresalesRecommendQuery(query_text="罗技鼠标和雷蛇鼠标哪个好"))
+    assert text_res.action != "compare"
+
+    explicit_res = recommender.recommend(PresalesRecommendQuery(compare_models=["罗技", "雷蛇"]))
+    assert explicit_res.action == "no_match_relaxed"
+    assert explicit_res.unresolved_compare_models == ["罗技", "雷蛇"]
+
+
+@pytest.mark.parametrize(
+    "query_text,expected_min,expected_max",
+    [
+        ("预算50到100美元的游戏鼠标", 50.0, 100.0),
+        ("不超过2款，50美元以内的鼠标", None, 50.0),
+        ("至少20美元不超过50美元的鼠标", 20.0, 50.0),
+        ("至少100块不超过300块的无线鼠标", round(100 / 7.2, 2), round(300 / 7.2, 2)),
+        ("不超过2把，300块以内的机械键盘", None, round(300 / 7.2, 2)),
+    ],
+)
+def test_colloquial_chinese_budget_parsing_edges(
+    recommender, query_text, expected_min, expected_max
+):
+    parsed = parse_presales_constraints(PresalesRecommendQuery(query_text=query_text))
+    assert parsed.min_budget_usd == expected_min
+    assert parsed.max_budget_usd == expected_max
+    result = recommender.recommend(PresalesRecommendQuery(query_text=query_text))
+    assert result.action in {"recommend", "no_match_relaxed"}
+
+
+def test_model_hint_adjacent_to_chinese_chars_and_unmatched_model_gap(recommender):
+    by_id = recommender.recommend(PresalesRecommendQuery(query_text="想了解下MS-P-0002这款鼠标"))
+    assert by_id.action == "recommend"
+    assert [c.product_id for c in by_id.candidates] == ["MS-P-0002"]
+
+    by_model = recommender.recommend(PresalesRecommendQuery(query_text="帮我看看罗技M185无线鼠标"))
+    assert by_model.action == "recommend"
+    assert [c.product_id for c in by_model.candidates] == ["MS-P-0002"]
+
+    non_model = parse_presales_constraints(
+        PresalesRecommendQuery(query_text="平时用Office365办公，预算CNY300无线鼠标")
+    )
+    assert non_model.model_hint is None
+
+    missing_model = recommender.recommend(
+        PresalesRecommendQuery(query_text="想买罗技MX9999无线鼠标")
+    )
+    assert missing_model.action == "no_match_relaxed"
+    assert any("MX9999" in u for u in missing_model.unmet_constraints)
+    assert missing_model.candidates
+    for item in missing_model.candidates:
+        assert any("MX9999" in g for g in item.relaxed_gaps)

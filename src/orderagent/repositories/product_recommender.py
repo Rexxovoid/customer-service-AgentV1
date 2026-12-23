@@ -404,6 +404,7 @@ _RE_MIC_ONLY_NC = re.compile(
     r"noise[\s-]diffusing[^;,.]*micro?phone",
     re.I,
 )
+_RE_PASSIVE_NC = re.compile(r"\bpassive\b", re.I)
 _RE_ACTIVE_NC = re.compile(
     r"(?:active|adaptive|acoustic|digital)[\s-]+noise[\s-]+cancel(?:l)?(?:ing|ation)|"
     r"\(\s*anc\s*\)|"
@@ -509,8 +510,12 @@ _SPEC_PATTERNS: dict[str, re.Pattern[str]] = {
         re.I,
     ),
     "battery_life": re.compile(
-        r"battery\s+life|\d+\s*(?:hours?|hrs?|months?|years?)\s+(?:of\s+)?(?:battery|play|talk|"
-        r"listening|standby|use)|playtime|talk\s+time|rechargeable\s+battery|usb[\s-]rechargeable",
+        r"battery\s+life|"
+        r"\b\d+(?:\.\d+)?\s*(?:hours?|hrs?|months?|years?)\s+(?:of\s+)?"
+        r"(?:battery|play(?:back|time)?|talk|listening|standby|continuous\s+use|use)\b|"
+        r"(?:play(?:back|time)?|talk\s+time|standby\s+time)\s*(?:of\s+)?(?:up\s+to\s+)?\d+|"
+        r"\bup\s+to\s+\d+(?:\.\d+)?\s*(?:hours?|hrs?|months?|years?)\b"
+        r"(?:\s+(?:of\s+)?(?:battery|play(?:back|time)?|talk|listening|standby|use))?",
         re.I,
     ),
     "low_latency": re.compile(r"1\s*ms\s+response|low[\s-]latency|\baptx\b", re.I),
@@ -525,24 +530,29 @@ _SPEC_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 _RE_DPI_VALUE = re.compile(r"\b(\d[\d,]*)\s*(?:dpi|cpi)\b", re.I)
 
-# 口语化预算正则
+# 口语化预算正则（兼容中英文相邻字符，不依赖 \b 在中文字符间的失效行为）
+_USD_UNIT = r"(?:美元|美金|刀|usd(?![a-z]))"
 _RE_USD_RANGE = re.compile(
-    r"(?:\$|usd\s*)?(\d+(?:\.\d+)?)\s*(?:-|~|到|至|to)\s*(?:\$|usd\s*)?(\d+(?:\.\d+)?)\s*(?:美元|美金|刀|usd)\b|"
+    rf"(?:\$|usd\s*)?(\d+(?:\.\d+)?)\s*(?:-|~|到|至|to)\s*"
+    rf"(?:\$|usd\s*)?(\d+(?:\.\d+)?)\s*{_USD_UNIT}|"
     r"\$\s*(\d+(?:\.\d+)?)\s*(?:-|~|到|至|to)\s*\$?\s*(\d+(?:\.\d+)?)",
     re.I,
 )
 _RE_USD_MAX = re.compile(
-    r"(?:不超过|最多|低于|小于|under|below|max(?:imum)?|<=)\s*(?:\$|usd\s*)?(\d+(?:\.\d+)?)\s*(?:美元|美金|刀|usd)?(?=\b|[^\d])|"
-    r"(?:\$\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:美元|美金|刀|usd))\s*(?:以内|以下|封顶|左右以内|预算)?",
+    rf"(?:不超过|最多|低于|小于|under|below|max(?:imum)?|<=)\s*"
+    rf"(?:\$\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*{_USD_UNIT})|"
+    rf"(?:\$\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*{_USD_UNIT})"
+    r"\s*(?:以内|以下|封顶|左右以内|预算)?",
     re.I,
 )
 _RE_USD_MIN = re.compile(
-    r"(?:至少|高于|大于|超过|over|above|>=)\s*(?:\$\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:美元|美金|刀|usd))|"
-    r"(?:\$\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:美元|美金|刀|usd))\s*(?:以上|起)",
+    rf"(?:至少|高于|大于|超过|over|above|>=)\s*"
+    rf"(?:\$\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*{_USD_UNIT})|"
+    rf"(?:\$\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*{_USD_UNIT})\s*(?:以上|起)",
     re.I,
 )
 _RE_USD_APPROX = re.compile(
-    r"(?:\$\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:美元|美金|刀|usd))\s*(?:左右|上下)",
+    rf"(?:\$\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*{_USD_UNIT})\s*(?:左右|上下)",
     re.I,
 )
 
@@ -563,7 +573,8 @@ _RE_CNY_MIN = re.compile(
     re.I,
 )
 _RE_CNY_MAX = re.compile(
-    r"(?:不超过|最多|低于|小于|<=)\s*(\d+(?:\.\d+)?)\s*(?:块钱|块|元|人民币|rmb|cny)?(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz|键|小时|年|款|个|只|台))|"
+    r"(?:不超过|最多|低于|小于|<=)\s*(\d+(?:\.\d+)?)\s*(?:块钱|块|元|人民币|rmb|cny)?"
+    r"(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz|键|小时|年|款|个|只|台|把|副|对))|"
     r"(\d+(?:\.\d+)?)\s*(?:块钱|块|元|人民币|rmb|cny)\s*(?:以内|以下|封顶|左右以内)?|"
     r"预算\s*(\d+(?:\.\d+)?)\s*(?:以内|以下|封顶)?(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz))|"
     r"(\d+(?:\.\d+)?)\s*(?:以内|以下)(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz|克|g|ms|小时))",
@@ -792,12 +803,12 @@ def _index_product(product: StoredProduct) -> IndexedProduct:
     # 4. 场景与特性特征抽取
     features: set[str] = set()
 
-    # 4a. 降噪/隔音（优先原文/描述，严格排除仅限麦克风降噪的干扰项）
+    # 4a. 降噪/隔音（优先原文/描述，严格排除仅限麦克风降噪与被动降噪误标为主动降噪）
     nc_primary = False
     for raw, unescaped in primary_sources:
         if _RE_MIC_ONLY_NC.search(unescaped):
             continue
-        if _RE_ACTIVE_NC.search(unescaped):
+        if not _RE_PASSIVE_NC.search(unescaped) and _RE_ACTIVE_NC.search(unescaped):
             features.add("active_noise_cancelling")
             features.add("noise_cancelling")
             record_evidence("active_noise_cancelling", raw)
@@ -811,7 +822,7 @@ def _index_product(product: StoredProduct) -> IndexedProduct:
         for raw, unescaped in name_sources:
             if _RE_MIC_ONLY_NC.search(unescaped):
                 continue
-            if _RE_ACTIVE_NC.search(unescaped):
+            if not _RE_PASSIVE_NC.search(unescaped) and _RE_ACTIVE_NC.search(unescaped):
                 features.add("active_noise_cancelling")
                 features.add("noise_cancelling")
                 record_evidence("active_noise_cancelling", raw)
@@ -957,17 +968,22 @@ def _parse_budget_from_text(
         )
         return lo, hi, False, note
 
+    usd_min: float | None = None
+    usd_max: float | None = None
+    usd_remaining = query_text
     m_min_usd = _RE_USD_MIN.search(query_text)
     if m_min_usd:
-        val = float(next(x for x in m_min_usd.groups() if x is not None))
-        return round(val, 2), None, False, None
+        usd_min = round(float(next(x for x in m_min_usd.groups() if x is not None)), 2)
+        usd_remaining = query_text[: m_min_usd.start()] + " " + query_text[m_min_usd.end() :]
 
-    m_max_usd = _RE_USD_MAX.search(query_text)
+    m_max_usd = _RE_USD_MAX.search(usd_remaining)
     if m_max_usd:
-        raw_match = m_max_usd.group(0)
-        if re.search(r"\$|美元|美金|刀|usd", raw_match, re.I):
-            val = float(next(x for x in m_max_usd.groups() if x is not None))
-            return None, round(val, 2), False, None
+        usd_max = round(float(next(x for x in m_max_usd.groups() if x is not None)), 2)
+
+    if usd_min is not None or usd_max is not None:
+        if usd_min is not None and usd_max is not None and usd_min > usd_max:
+            usd_min, usd_max = usd_max, usd_min
+        return usd_min, usd_max, False, None
 
     # 2. 识别人民币口语预算并按固定参考汇率换算
     cny_note = BUDGET_CONVERSION_NOTE_TEMPLATE.format(rate=CNY_TO_USD_REFERENCE_RATE)
@@ -997,15 +1013,24 @@ def _parse_budget_from_text(
             "（2016年历史参考价）。",
         )
 
-    m = _RE_CNY_MIN.search(query_text)
-    if m:
-        val_cny = float(next(x for x in m.groups() if x is not None))
-        return round(val_cny / CNY_TO_USD_REFERENCE_RATE, 2), None, True, cny_note
+    cny_min: float | None = None
+    cny_max: float | None = None
+    cny_remaining = query_text
+    m_min_cny = _RE_CNY_MIN.search(query_text)
+    if m_min_cny:
+        val_cny = float(next(x for x in m_min_cny.groups() if x is not None))
+        cny_min = round(val_cny / CNY_TO_USD_REFERENCE_RATE, 2)
+        cny_remaining = query_text[: m_min_cny.start()] + " " + query_text[m_min_cny.end() :]
 
-    m = _RE_CNY_MAX.search(query_text)
-    if m:
-        val_cny = float(next(x for x in m.groups() if x is not None))
-        return None, round(val_cny / CNY_TO_USD_REFERENCE_RATE, 2), True, cny_note
+    m_max_cny = _RE_CNY_MAX.search(cny_remaining)
+    if m_max_cny:
+        val_cny = float(next(x for x in m_max_cny.groups() if x is not None))
+        cny_max = round(val_cny / CNY_TO_USD_REFERENCE_RATE, 2)
+
+    if cny_min is not None or cny_max is not None:
+        if cny_min is not None and cny_max is not None and cny_min > cny_max:
+            cny_min, cny_max = cny_max, cny_min
+        return cny_min, cny_max, True, cny_note
 
     return None, None, False, None
 
@@ -1091,22 +1116,27 @@ def parse_presales_constraints(
     if min_usd is None and max_usd is None and query.query_text:
         min_usd, max_usd, used_cny, budget_note = _parse_budget_from_text(query.query_text)
 
-    # 型号提示：在 query_text 中检测具体商品ID或典型型号码（排除常见系统/接口/防护等级词）
+    # 型号提示：在 query_text 中检测具体商品ID或典型型号码（兼容相邻中文字符，排除系统/货币/接口词）
     model_hint: str | None = None
     if query.query_text and not query.compare_models:
-        id_match = re.search(r"\b(?:HP|MS|KB)-P-\d{4}\b", query.query_text, re.I)
+        id_match = re.search(
+            r"(?<![a-z0-9])(?:HP|MS|KB)-P-\d{4}(?![a-z0-9])",
+            query.query_text,
+            re.I,
+        )
         if id_match:
             model_hint = id_match.group(0).upper()
         else:
             for code_match in re.finditer(
-                r"\b[a-z]{1,6}[-]?\d{2,4}[a-z0-9]{0,3}\b",
+                r"(?<![a-z0-9])[a-z]{1,6}[-]?\d{2,4}[a-z0-9]{0,3}(?![a-z0-9])",
                 query.query_text,
                 re.I,
             ):
                 token = code_match.group(0)
                 if re.fullmatch(
                     r"(?:win\d+|ios\d+|ipx?\d+|usb\d+|ps\d+|bt\d+|mp\d+|"
-                    r"iphone\d+|ipad\d+|mac\d+|hdr\d+|uhd\d+|fhd\d+)",
+                    r"iphone\d+|ipad\d+|mac\d+|hdr\d+|uhd\d+|fhd\d+|"
+                    r"usd\d+|cny\d+|rmb\d+|office\d+|xbox\d+)",
                     token,
                     re.I,
                 ):
@@ -1459,6 +1489,9 @@ class ProductRecommender:
         candidates: list[tuple[int, int, str, IndexedProduct]] = []
         for item in self._indexed:
             if cat_filter and item.product.category not in cat_filter:
+                continue
+            # 拒绝仅含品牌词而无具体型号/ID/SKU/商品特征词的目标（如"罗技鼠标"或"雷蛇"）
+            if search_tokens <= set(item.brand_key.split()):
                 continue
             if search_tokens <= item.searchable_tokens:
                 model_tokens = set(normalize(item.product.model).split())
@@ -1846,6 +1879,12 @@ class ProductRecommender:
         for raw_req in constraints.raw_unmatched_use_cases:
             if _match_raw_requirement(item, raw_req) is None:
                 gaps.append(f"历史资料未记载「{raw_req}」特性，已作为近似候选提供参考")
+        if constraints.model_hint:
+            hint_tokens = set(normalize(constraints.model_hint).split())
+            if hint_tokens and not (hint_tokens <= item.searchable_tokens):
+                gaps.append(
+                    f"放宽了型号条件：目录中未找到型号「{constraints.model_hint}」，已提供同类近似参考"
+                )
         if not gaps:
             gaps.append("组合条件已做近似放宽")
         return gaps
