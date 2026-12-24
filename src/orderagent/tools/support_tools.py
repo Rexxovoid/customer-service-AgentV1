@@ -808,7 +808,7 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
             )
         if (
             code == "RAG_NO_APPLICABLE_RULE"
-            and ctx.rag_decision == "not_applicable"
+            and ctx.rag_decision in {"not_applicable", "missing_information"}
             and not ctx.safety_risk
             and not has_prior_advice
             and not already_clarified_no_rule
@@ -853,7 +853,10 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
                     ),
                 )
         reason = RAG_ERROR_MESSAGES.get(code, "知识服务异常，无法核实适用规则")
-        if code == "RAG_NO_APPLICABLE_RULE" and ctx.rag_decision == "not_applicable":
+        if code == "RAG_NO_APPLICABLE_RULE" and ctx.rag_decision in {
+            "not_applicable",
+            "missing_information",
+        }:
             if already_clarified_no_rule:
                 known_text = " ".join([query.issue, ctx.effective_env, ctx.latest_user])
                 has_model = "型号" in " ".join(ctx.asked_questions) or has_known_model(known_text)

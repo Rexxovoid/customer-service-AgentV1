@@ -63,6 +63,40 @@ _CALENDAR_DATE_RE = re.compile(
     r"(?<!\d)(?P<y1>\d{4})\s*年\s*(?P<m1>\d{1,2})\s*月\s*(?P<d1>\d{1,2})\s*[日号]?|"
     r"(?<!\d)(?P<y2>\d{4})[-/.](?P<m2>\d{1,2})[-/.](?P<d2>\d{1,2})(?!\d)"
 )
+_MONTH_DAY_DATE_RE = re.compile(
+    r"(?<!\d)(?P<m>\d{1,2})\s*月\s*(?P<d>\d{1,2})\s*[日号]"
+)
+_CLAUSE_BREAK_RE = re.compile(r"[，,。！？!?;；\r\n]+")
+_MISSING_PLACEHOLDER_RE = re.compile(
+    r"^(?:未提供|未说明|未提及|未告知|未填写|未给出|未注明|未知|不清楚|不详|"
+    r"没有提供|没有说明|没有提及|无|空|none|null|n/a|unknown|missing|"
+    r"(?:用户)?(?:暂)?(?:未|没有)(?:提供|说明|提及|告知|填写|给出)[^0-9]{0,12})$",
+    re.I,
+)
+_DATE_ROLE_CUES: dict[str, re.Pattern[str]] = {
+    "purchase_date": re.compile(r"购买|下单|买于|买的|买了"),
+    "receipt_date": re.compile(r"签收|收到|收货|到货"),
+    "notice_date": re.compile(r"提出|申请|通知|联系|要求退"),
+}
+_NEGATED_DATE_ROLE_PREFIX_RE = re.compile(
+    r"(?:还未|还没|还没有|尚未|并未|暂未|未曾|没有|没|未|不)(?:完全|正式)?$"
+)
+_FORWARD_DATE_LINK_RE = re.compile(r"(?:于|在|为|是|[:：])\s*$")
+_FACT_FIELD_LABELS: dict[str, str] = {
+    "reason": "退货原因",
+    "symptom": "故障表现",
+    "purchase_date": "购买时间",
+    "receipt_date": "签收时间",
+    "notice_date": "提出退货的时间",
+    "condition": "商品状态",
+    "exception": "适用例外",
+    "product_model": "商品型号",
+    "activation": "激活情况",
+    "wear": "使用磨损情况",
+    "exception_acknowledgement": "购买时的例外确认",
+    "store_promise": "店铺承诺",
+    "other": "补充信息",
+}
 _VAGUE_DATE_RE = re.compile(
     r"前几天|前些天|前阵子|几天前|好几天|最近|不久前|大概|大约|左右|差不多|"
     r"好像|似乎|可能|应该|记不清|不太记得|忘了|不确定|上周|上个月|半个月|几周|一阵子|之前|以前|早些时候"
@@ -78,7 +112,7 @@ _CONCRETE_RELATIVE_DAY_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
 _JUST_RECEIVED_RE = re.compile(r"刚签收|刚收到")
 _FACT_DOMAIN_CUES: dict[str, re.Pattern[str]] = {
     "condition": re.compile(
-        r"配件|包装|外观|完好|齐全|损坏|破损|划痕|污渍|磨损|维修|拆封|拆开|原装|完整|全新|功能|赠品|缺少|缺失"
+        r"配件|包装|外观|完好|齐全|损坏|破损|划痕|污渍|磨损|维修|修过|拆封|拆开|原装|完整|全新|功能|赠品|缺少|缺失"
     ),
     "wear": re.compile(r"磨损|划痕|磕碰|刮花|使用痕迹|痕迹|污渍|外观|完好|全新|成色|破损|损坏"),
     "activation": re.compile(r"激活|绑定|注册|开机|配对|通电|使用过|未用|没用"),
@@ -92,17 +126,17 @@ _POLARITY_STEM_CHECKS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
     # (negative_pattern, affirmative_pattern)
     (
         re.compile(r"(?:未|没|没有|未曾|无)(?:进行|任何|经过)?激活"),
-        re.compile(r"(?:已|已经)(?:进行|完成)?激活|激活(?:了|过)"),
+        re.compile(r"(?:已|已经)(?:进行|完成)?激活|(?<!未)(?<!没)(?<!没有)激活(?:了|过)"),
     ),
     (
         re.compile(
-            r"(?:无|未|没|没有)(?:外观|表面|明显|轻微|严重|任何){0,3}"
+            r"(?:无|未|没|没有)(?:外观|表面|使用|明显|轻微|严重|任何){0,3}"
             r"(?:磨损|划痕|磕碰|刮花|破损|损坏|痕迹)|完好(?:无损)?"
         ),
         re.compile(
-            r"(?:有|存在|出现|已|已经)(?:外观|表面|明显|轻微|严重|较多|一定){0,3}"
+            r"(?<!没)(?:有|存在|出现|已|已经)(?:外观|表面|使用|明显|轻微|严重|较多|一定){0,3}"
             r"(?:磨损|划痕|磕碰|刮花|破损|损坏|痕迹)|"
-            r"(?<!无)(?<!未)(?<!没)(?<!没有)(?:轻微|明显|严重)(?:外观|表面)?"
+            r"(?<!无)(?<!未)(?<!没)(?<!没有)(?:轻微|明显|严重)(?:外观|表面|使用)?"
             r"(?:磨损|划痕|磕碰|刮花|破损|损坏)|"
             r"(?:磨损|划痕|磕碰|刮花|破损|损坏)(?:明显|严重)"
         ),
@@ -110,27 +144,41 @@ _POLARITY_STEM_CHECKS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
     (
         re.compile(r"(?:不是|非|未|没|没有)(?:私人|个性化|专属|消费者)?(?:定制|定作)"),
         re.compile(
-            r"(?:属于|是)(?:私人|个性化|专属|消费者)?(?:定制|定作)|"
+            r"(?<!不)(?:属于|是)(?:私人|个性化|专属|消费者)?(?:定制|定作)|"
             r"(?<!不是)(?<!非)(?<!未)(?<!没)(?<!没有)(?:私人|个性化)?(?:定制|定作)(?:款|刻字|商品|版)|"
-            r"刻字定制"
+            r"(?<!不是)(?<!非)(?<!未)(?<!没)(?<!没有)刻字定制"
         ),
     ),
     (
         re.compile(r"(?:未|没|没有|无)(?:进行|经过|任何)?维修|没修过"),
-        re.compile(r"(?:已|已经)(?:进行|经过)?维修|维修过|修过"),
+        re.compile(
+            r"(?:已|已经)(?:进行|经过)?维修|(?<!未)(?<!没)(?<!没有)维修过|(?<!没)修过"
+        ),
     ),
     (
         re.compile(r"(?:未|没|没有)(?:勾选|签字|明确)?确认"),
         re.compile(
-            r"(?:已|已经)(?:勾选|签字|明确)?确认|确认(?:过|了)|"
+            r"(?:已|已经)(?:勾选|签字|明确)?确认|"
+            r"(?<!未)(?<!没)(?<!没有)确认(?:过|了)|"
             r"(?<!未)(?<!没)(?<!没有)(?<!不)确认(?:不适用|例外)"
         ),
     ),
     (
         re.compile(r"配件(?:齐全|完整|都在|无缺|完好)"),
-        re.compile(r"(?:缺|缺少|缺失|少了|丢了|遗失).{0,4}配件|配件(?:缺失|不全|缺少|少了|不齐)"),
+        re.compile(
+            r"(?<!无)(?<!不)(?:缺|缺少|缺失|少了|丢了|遗失).{0,4}配件|"
+            r"配件(?:缺失|不全|缺少|少了|不齐)"
+        ),
     ),
 )
+# 字段到其允许匹配的极性词干索引映射（store_promise 自由文本不放宽逐字引用）。
+_FIELD_POLARITY_STEM_INDICES: dict[str, tuple[int, ...]] = {
+    "activation": (0,),
+    "wear": (1,),
+    "exception": (2,),
+    "condition": (1, 3, 5),
+    "exception_acknowledgement": (4,),
+}
 
 
 def _find_quote_in_text(quote: str, text: str) -> str | None:
@@ -212,6 +260,208 @@ def _extract_concrete_relative_days(text: str) -> list[tuple[int, str]]:
     return hits
 
 
+def _extract_month_days(text: str) -> list[tuple[int, int]]:
+    """提取无年份的显式月日（如 10月20日），用于拦截并回退模型臆测年份。"""
+    found: list[tuple[int, int]] = []
+    for match in _MONTH_DAY_DATE_RE.finditer(text or ""):
+        m, d = int(match.group("m")), int(match.group("d"))
+        if 1 <= m <= 12 and 1 <= d <= 31 and (m, d) not in found:
+            found.append((m, d))
+    return found
+
+
+def _locate_descriptive_clause(field: str, quote: str, value: str, text: str) -> str | None:
+    """当描述性字段的 quote 有轻微同义措辞偏差（如原文“无磨损”模型写成“无外观磨损”）时，
+    按分句匹配同域且同极性的用户逐字原句；严格拦截无关文本、跨句拼凑、极性反转与冲突分句。
+    """
+    q = (quote or "").strip()
+    v = (value or "").strip()
+    src = text or ""
+    if not q or not src or any(ch in _SENTENCE_BREAK_CHARS for ch in q):
+        return None
+    stem_indices = _FIELD_POLARITY_STEM_INDICES.get(field)
+    cue = _FACT_DOMAIN_CUES.get(field)
+    if not stem_indices or cue is None or not cue.search(q):
+        return None
+    q_sides: dict[int, str] = {}
+    for idx in stem_indices:
+        neg_re, aff_re = _POLARITY_STEM_CHECKS[idx]
+        q_neg = bool(neg_re.search(q)) or (bool(v) and bool(neg_re.search(v)))
+        q_aff = bool(aff_re.search(q)) or (bool(v) and bool(aff_re.search(v)))
+        if q_neg and q_aff:
+            return None
+        if q_neg:
+            q_sides[idx] = "neg"
+        elif q_aff:
+            q_sides[idx] = "aff"
+    if not q_sides:
+        return None
+    matched_clauses: list[str] = []
+    for raw_clause in _CLAUSE_BREAK_RE.split(src):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+        # 先跨全部分句执行极性矛盾检查（防“配件齐全，但修过一次”等跨分句否定遗漏）。
+        if _polarity_contradicts(q, clause) or (v and _polarity_contradicts(v, clause)):
+            return None
+        if not cue.search(clause):
+            continue
+        clause_same_side = False
+        for idx, expected_side in q_sides.items():
+            neg_re, aff_re = _POLARITY_STEM_CHECKS[idx]
+            c_neg = bool(neg_re.search(clause))
+            c_aff = bool(aff_re.search(clause))
+            if c_neg and c_aff:
+                return None
+            if (expected_side == "neg" and c_neg) or (expected_side == "aff" and c_aff):
+                clause_same_side = True
+        if clause_same_side:
+            matched_clauses.append(clause)
+    if len(matched_clauses) == 1:
+        return matched_clauses[0]
+    if len(matched_clauses) > 1:
+        # 全部候选分句已逐一通过极性一致性与无冲突校验，优先取与 quote 共享域关键词的片段。
+        q_tokens = {m.group(0) for m in cue.finditer(q)}
+        for clause in matched_clauses:
+            if any(tok in clause for tok in q_tokens):
+                return clause
+        return matched_clauses[0]
+    return None
+
+
+def _scan_clause_date_tokens(clause: str) -> list[tuple[int, int, str, object]]:
+    """按原文顺序提取分句内全部非重叠公历日期与单日相对日期位置。"""
+    tokens: list[tuple[int, int, str, object]] = []
+    occupied: list[tuple[int, int]] = []
+    for match in _CALENDAR_DATE_RE.finditer(clause):
+        y_s = match.group("y1") or match.group("y2")
+        m_s = match.group("m1") or match.group("m2")
+        d_s = match.group("d1") or match.group("d2")
+        try:
+            parsed = date(int(y_s), int(m_s), int(d_s))
+        except ValueError:
+            continue
+        span = match.span()
+        occupied.append(span)
+        tokens.append((span[0], span[1], "cal", parsed))
+    if not _VAGUE_DATE_RE.search(clause):
+        for pattern, base_offset in _CONCRETE_RELATIVE_DAY_PATTERNS:
+            for match in pattern.finditer(clause):
+                span = match.span()
+                if any(not (span[1] <= a or span[0] >= b) for a, b in occupied):
+                    continue
+                if base_offset == -100:
+                    offset = -int(match.group(1))
+                elif base_offset == -200:
+                    offset = 100 + int(match.group(1))
+                else:
+                    offset = base_offset
+                occupied.append(span)
+                tokens.append((span[0], span[1], "rel", offset))
+        if not any(kind == "rel" for _, _, kind, _ in tokens):
+            just_match = _JUST_RECEIVED_RE.search(clause)
+            if just_match is not None:
+                span = just_match.span()
+                if not any(not (span[1] <= a or span[0] >= b) for a, b in occupied):
+                    occupied.append(span)
+                    tokens.append((span[0], span[1], "rel", 0))
+    tokens.sort(key=lambda item: item[0])
+    return tokens
+
+
+def _scan_role_cues(segment: str) -> list[tuple[int, int, str, bool]]:
+    """提取片段内全部日期角色词及其是否被否定修饰（如“还没签收”“未签收”“没收到”）。"""
+    found: list[tuple[int, int, str, bool]] = []
+    for role_name, role_re in _DATE_ROLE_CUES.items():
+        for match in role_re.finditer(segment):
+            prefix = segment[: match.start()].rstrip()
+            negated = bool(_NEGATED_DATE_ROLE_PREFIX_RE.search(prefix))
+            found.append((match.start(), match.end(), role_name, negated))
+    found.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    return found
+
+
+def _locate_date_clause(field: str, quote: str, value: str, text: str) -> str | None:
+    """当日期 quote 仅因公历格式差异（2026-10-20↔2026年10月20日）或单日相对同义词（昨日↔昨天）
+    未逐字命中时，按单 token 紧邻非否定角色锚定用户真实片段；严禁跨日期、跨角色或放行未签收。
+    """
+    q = (quote or "").strip()
+    src = text or ""
+    if (
+        field not in _DATE_FIELDS
+        or not q
+        or not src
+        or any(ch in _SENTENCE_BREAK_CHARS for ch in q)
+        or _VAGUE_DATE_RE.search(q)
+    ):
+        return None
+    role_re = _DATE_ROLE_CUES.get(field)
+    if role_re is None:
+        return None
+    q_dates = _extract_explicit_calendar_dates(q)
+    q_rel = _extract_concrete_relative_days(q)
+    if len(q_dates) == 1:
+        target_kind: str = "cal"
+        target_val: object = q_dates[0]
+    elif len(q_rel) == 1 and not q_dates and role_re.search(q):
+        target_kind = "rel"
+        target_val = q_rel[0][0]
+    else:
+        return None
+    # 若 quote 自身的角色词已被否定（如“还没签收”），不放宽匹配。
+    q_roles = _scan_role_cues(q)
+    if any(r == field and neg for _, _, r, neg in q_roles):
+        return None
+    hits: list[str] = []
+    for raw_clause in _CLAUSE_BREAK_RE.split(src):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+        tokens = _scan_clause_date_tokens(clause)
+        if not tokens:
+            continue
+        for idx, (tok_start, tok_end, kind, val) in enumerate(tokens):
+            if kind != target_kind or val != target_val:
+                continue
+            prev_end = tokens[idx - 1][1] if idx > 0 else 0
+            next_start = tokens[idx + 1][0] if idx + 1 < len(tokens) else len(clause)
+            right_seg = clause[tok_end : min(next_start, tok_end + 8)]
+            right_roles = _scan_role_cues(right_seg)
+            if right_roles:
+                r_start, r_end, r_name, r_neg = right_roles[0]
+                if r_name == field and not r_neg:
+                    hits.append(clause[tok_start : tok_end + r_end])
+                continue
+            # 右侧无任何角色词时，仅在无前驱日期或存在明确前向连接词（于/为/是/：）时检查左侧角色。
+            left_seg = clause[prev_end:tok_start]
+            if prev_end > 0 and not _FORWARD_DATE_LINK_RE.search(left_seg):
+                continue
+            left_window_start = max(0, len(left_seg) - 8)
+            left_window = left_seg[left_window_start:]
+            left_roles = _scan_role_cues(left_window)
+            if left_roles:
+                l_start, _, l_name, l_neg = left_roles[-1]
+                if l_name == field and not l_neg:
+                    abs_start = prev_end + left_window_start + l_start
+                    hits.append(clause[abs_start:tok_end])
+    if len(hits) == 1:
+        return hits[0]
+    return None
+
+
+def _is_skippable_missing_fact(fact: ReportedFact) -> bool:
+    """识别模型对用户未提及字段误传的占位 status=missing 项，避免假报 UNSUPPORTED_USER_FACT。"""
+    if fact.status != "missing":
+        return False
+    q = (fact.quote or "").strip()
+    v = (fact.value or "").strip()
+    if any(ch.isdigit() for ch in q) or any(ch.isdigit() for ch in v):
+        return False
+    q_ok = not q or bool(_MISSING_PLACEHOLDER_RE.match(q))
+    v_ok = not v or bool(_MISSING_PLACEHOLDER_RE.match(v))
+    return q_ok and v_ok
+
+
 def _ground_date_fact(
     raw_value: str, canonical_quote: str, input_status: str
 ) -> tuple[bool, str, str, str | None]:
@@ -248,11 +498,20 @@ def _ground_date_fact(
 
     # 2) 用户原文无公历日期，但模型输出了公历日期：
     #    - 若原文为明确单日相对日期（如“昨日签收”），绝不采信模型推算ISO，回退保存用户原文；
+    #    - 若原文为明确月日（如“10月20日签收”）且月日一致，绝不采信模型臆测年份，回退保存用户原文；
     #    - 否则（如“购买不到七天”捏造签收日期）严格拒绝 UNSUPPORTED_USER_FACT。
     if value_dates and not quote_dates:
         if quote_rel and not quote_vague:
             norm_status = "conflict" if input_status == "conflict" else "explicit"
             return True, canonical_quote, norm_status, "reverted_inferred_date_to_quote"
+        quote_md = _extract_month_days(canonical_quote)
+        if (
+            len(value_dates) == 1
+            and not quote_vague
+            and (value_dates[0].month, value_dates[0].day) in quote_md
+        ):
+            norm_status = "conflict" if input_status == "conflict" else "explicit"
+            return True, canonical_quote, norm_status, "reverted_inferred_year_to_quote"
         return False, raw_value, input_status, "unsupported_value"
 
     # 3) 明确单日相对日期（如昨日签收/昨天签收/今天提出/前天）：不推算ISO，但状态确定为explicit。
@@ -527,7 +786,7 @@ def create_return_tool(
         target_product_id选择订单内目标商品，多商品先确认；不把多个型号、日期拼入reason。
         turn_kind：request明确申请/重申，provide_information补信息，confirm确认，progress查进度，policy_question问规则。
         仅request令is_return_request=true；其余false，不计次数。仅明确新独立问题才new_issue=true，不确定先问。
-        reported_facts含field/value/status/逐字quote，status为explicit/missing/ambiguous/conflict；value来自用户原文。
+        reported_facts含field/value/status/逐字quote，status为explicit/missing/ambiguous/conflict；value来自用户原文；用户未提及的字段直接省略，不传status=missing或空quote。
         型号用product_model，激活activation，磨损wear，购买时例外确认exception_acknowledgement，店铺承诺store_promise；商品ID只用target_product_id，不放other。
         同单同问题仅重申退货时不必重传事实；历史症状须引用含该症状的真实历史原文，不能用退货意图充当症状证据。
         relation描述陈述关系：supplement补充/新增可共存症状，correction纠正，new_problem新独立问题，uncertain关系不明。
@@ -694,6 +953,7 @@ def create_return_tool(
         for fact in args.reported_facts:
             source = None
             canonical_quote = None
+            quote_grounding_change = None
             for msg in reversed(user_messages):
                 matched_quote = _find_quote_in_text(fact.quote, msg.text)
                 if matched_quote is not None:
@@ -701,6 +961,11 @@ def create_return_tool(
                     canonical_quote = matched_quote
                     break
             if source is None or canonical_quote is None:
+                if _is_skippable_missing_fact(fact):
+                    fact_diagnostics.append(
+                        {"field": fact.field, "change": "skipped_missing_fact"}
+                    )
+                    continue
                 # 若模型在先调用 query_order 后误把本人可信订单中的已知商品型号塞入 reported_facts，
                 # 跳过该冗余项（不伪造用户陈述，也不因可信订单型号误报 UNSUPPORTED_USER_FACT）。
                 if (
@@ -711,9 +976,35 @@ def create_return_tool(
                         {"field": "product_model", "change": "skipped_trusted_order_model"}
                     )
                     continue
+                if fact.field in _FIELD_POLARITY_STEM_INDICES and fact.status in {
+                    "explicit",
+                    "ambiguous",
+                }:
+                    for msg in reversed(user_messages):
+                        located = _locate_descriptive_clause(
+                            fact.field, fact.quote, fact.value, msg.text
+                        )
+                        if located is not None:
+                            source = msg
+                            canonical_quote = located
+                            quote_grounding_change = "grounded_quote_to_clause"
+                            break
+                elif fact.field in _DATE_FIELDS and fact.status in {"explicit", "ambiguous"}:
+                    for msg in reversed(user_messages):
+                        located = _locate_date_clause(
+                            fact.field, fact.quote, fact.value, msg.text
+                        )
+                        if located is not None:
+                            source = msg
+                            canonical_quote = located
+                            quote_grounding_change = "grounded_date_quote_to_clause"
+                            break
+            if source is None or canonical_quote is None:
                 invalid_fact = True
                 fact_diagnostics.append({"field": fact.field, "change": "unsupported_quote"})
                 continue
+            if quote_grounding_change is not None:
+                fact_diagnostics.append({"field": fact.field, "change": quote_grounding_change})
             effective_field = fact.field
             if (
                 effective_field == "condition"
@@ -1239,10 +1530,20 @@ def create_return_tool(
         if action not in {"new", "reuse"}:
             return not_actionable()
         if invalid_fact:
+            invalid_fields = list(
+                dict.fromkeys(
+                    _FACT_FIELD_LABELS.get(d.get("field", ""), "相关条件")
+                    for d in fact_diagnostics
+                    if d.get("change")
+                    in {"unsupported_quote", "unsupported_value", "unsupported_reason_update"}
+                )
+            )
+            detail = f"（涉及：{'、'.join(invalid_fields)}）" if invalid_fields else ""
             return finish(
-                "部分信息缺少可核对的用户原文，请重新说明相关条件。",
+                f"部分信息缺少可核对的用户原文{detail}，请重新说明相关条件。",
                 "collecting",
                 code="UNSUPPORTED_USER_FACT",
+                **({"missing_fields": invalid_fields} if invalid_fields else {}),
             )
         if pending_reason or pending_information:
             return finish(
@@ -1283,20 +1584,7 @@ def create_return_tool(
             key for key, fact in facts.items() if fact["status"] in {"ambiguous", "conflict"}
         ]
         if uncertain:
-            labels = {
-                "symptom": "故障表现",
-                "purchase_date": "购买时间",
-                "receipt_date": "签收时间",
-                "notice_date": "提出退货的时间",
-                "condition": "商品状态",
-                "exception": "适用例外",
-                "product_model": "商品型号",
-                "activation": "激活情况",
-                "wear": "使用磨损情况",
-                "exception_acknowledgement": "购买时的例外确认",
-                "store_promise": "店铺承诺",
-                "other": "尚未分类的补充信息",
-            }
+            labels = {**_FACT_FIELD_LABELS, "other": "尚未分类的补充信息"}
             questions = []
             for key in uncertain:
                 fact = facts[key]
