@@ -325,6 +325,19 @@ def _polarity_contradicts(value: str, quote: str) -> bool:
     return False
 
 
+def _merge_same_message_text(first: str, second: str, *, limit: int) -> str:
+    """合并同一条用户消息内互补条件短语，去重并保留原有次序。"""
+    a = (first or "").strip()
+    b = (second or "").strip()
+    if not a:
+        return b[:limit]
+    if not b or b in a:
+        return a[:limit]
+    if a in b:
+        return b[:limit]
+    return f"{a}；{b}"[:limit]
+
+
 def _ground_descriptive_fact(field: str, raw_value: str, canonical_quote: str) -> str | None:
     """在 quote 已通过逐字核验的前提下，容忍模型对条件类字段的同义简写，统一落盘用户真实原文。
 
@@ -701,9 +714,16 @@ def create_return_tool(
                 invalid_fact = True
                 fact_diagnostics.append({"field": fact.field, "change": "unsupported_quote"})
                 continue
-            previous_fact = facts.get(fact.field)
+            effective_field = fact.field
             if (
-                fact.field == "symptom"
+                effective_field == "condition"
+                and _FACT_DOMAIN_CUES["exception"].search(canonical_quote)
+                and not _FACT_DOMAIN_CUES["condition"].search(canonical_quote)
+            ):
+                effective_field = "exception"
+            previous_fact = facts.get(effective_field)
+            if (
+                effective_field == "symptom"
                 and fact.status == "explicit"
                 and previous_fact
                 and previous_fact.get("status") == "explicit"
@@ -720,28 +740,30 @@ def create_return_tool(
                 continue
             raw_value = fact.value
             normalized_status = fact.status
-            search_description = fact.normalized_description if fact.field == "symptom" else ""
-            if fact.field == "symptom" and fact.value and not _find_quote_in_text(
+            search_description = fact.normalized_description if effective_field == "symptom" else ""
+            if effective_field == "symptom" and fact.value and not _find_quote_in_text(
                 fact.value, canonical_quote
             ):
                 # 兼容旧症状参数：原文仍用quote，概括只作为检索提示，不用于条件绑定。
                 raw_value = canonical_quote
                 search_description = search_description or fact.value
-            elif fact.field in _DATE_FIELDS:
+            elif effective_field in _DATE_FIELDS:
                 ok_date, raw_value, normalized_status, date_diag = _ground_date_fact(
                     raw_value, canonical_quote, fact.status
                 )
                 if date_diag:
-                    fact_diagnostics.append({"field": fact.field, "change": date_diag})
+                    fact_diagnostics.append({"field": effective_field, "change": date_diag})
                 if not ok_date:
                     invalid_fact = True
                     continue
             elif fact.status == "explicit":
                 if not raw_value:
                     invalid_fact = True
-                    fact_diagnostics.append({"field": fact.field, "change": "unsupported_value"})
+                    fact_diagnostics.append(
+                        {"field": effective_field, "change": "unsupported_value"}
+                    )
                     continue
-                if fact.field == "product_model":
+                if effective_field == "product_model":
                     matched_model = _find_quote_in_text(raw_value, canonical_quote)
                     if matched_model is None:
                         if raw_value.strip().casefold() in owned_model_tokens:
@@ -754,21 +776,23 @@ def create_return_tool(
                             continue
                         invalid_fact = True
                         fact_diagnostics.append(
-                            {"field": fact.field, "change": "unsupported_value"}
+                            {"field": effective_field, "change": "unsupported_value"}
                         )
                         continue
                     raw_value = matched_model
-                elif fact.field in _FACT_DOMAIN_CUES:
-                    grounded = _ground_descriptive_fact(fact.field, raw_value, canonical_quote)
+                elif effective_field in _FACT_DOMAIN_CUES:
+                    grounded = _ground_descriptive_fact(
+                        effective_field, raw_value, canonical_quote
+                    )
                     if grounded is None:
                         invalid_fact = True
                         fact_diagnostics.append(
-                            {"field": fact.field, "change": "unsupported_value"}
+                            {"field": effective_field, "change": "unsupported_value"}
                         )
                         continue
                     if grounded != raw_value:
                         fact_diagnostics.append(
-                            {"field": fact.field, "change": "grounded_to_quote"}
+                            {"field": effective_field, "change": "grounded_to_quote"}
                         )
                     raw_value = grounded
                 else:
@@ -776,19 +800,19 @@ def create_return_tool(
                     if matched_val is None:
                         invalid_fact = True
                         fact_diagnostics.append(
-                            {"field": fact.field, "change": "unsupported_value"}
+                            {"field": effective_field, "change": "unsupported_value"}
                         )
                         continue
                     raw_value = matched_val
             # 症状可共存；仅显式纠正选择旧陈述，不以新旧字符串不同判症状冲突。
             fact_key = (
                 "other:" + sha256(raw_value.encode("utf-8")).hexdigest()[:24]
-                if fact.field == "other"
-                else fact.field
+                if effective_field == "other"
+                else effective_field
             )
-            same_field = [(k, v) for k, v in facts.items() if v.get("field") == fact.field]
+            same_field = [(k, v) for k, v in facts.items() if v.get("field") == effective_field]
             effective_relation = fact.relation
-            if fact.field == "symptom":
+            if effective_field == "symptom":
                 matches = [(k, v) for k, v in same_field if v.get("value") == raw_value]
                 if (
                     effective_relation == "uncertain"
@@ -843,10 +867,10 @@ def create_return_tool(
                                 ]
                                 effective_relation = "supplement"
                             else:
-                                pending_information[fact.field] = {
+                                pending_information[effective_field] = {
                                     "reason": "correction_target_uncertain"
                                 }
-                                new_pending_fields.add(fact.field)
+                                new_pending_fields.add(effective_field)
                                 fact_diagnostics.append(
                                     {"field": "symptom", "change": "correction_target_uncertain"}
                                 )
@@ -857,15 +881,15 @@ def create_return_tool(
                     fact_key = "symptom:" + sha256(raw_value.encode("utf-8")).hexdigest()[:24]
             previous_fact = facts.get(fact_key)
             if effective_relation == "uncertain":
-                pending_information[fact.field] = {"reason": "information_relation_uncertain"}
-                new_pending_fields.add(fact.field)
+                pending_information[effective_field] = {"reason": "information_relation_uncertain"}
+                new_pending_fields.add(effective_field)
                 fact_diagnostics.append(
-                    {"field": fact.field, "change": "information_relation_uncertain"}
+                    {"field": effective_field, "change": "information_relation_uncertain"}
                 )
                 continue
             correction = effective_relation == "correction" and source is latest
             if source is latest:
-                pending_information.pop(fact.field, None)
+                pending_information.pop(effective_field, None)
             if (
                 previous_fact
                 and previous_fact.get("status") in {"ambiguous", "conflict"}
@@ -874,16 +898,38 @@ def create_return_tool(
             ):
                 fact_diagnostics.append(
                     {
-                        "field": fact.field,
+                        "field": effective_field,
                         "status": previous_fact["status"],
                         "change": "awaiting_current_user_clarification",
                     }
                 )
                 continue
+            same_message_complementary = (
+                effective_field in _FACT_DOMAIN_CUES
+                and previous_fact is not None
+                and source.id is not None
+                and previous_fact.get("message_id") == source.id
+                and previous_fact.get("status") == "explicit"
+                and normalized_status == "explicit"
+                and not correction
+                and not _polarity_contradicts(previous_fact["value"], raw_value)
+                and not _polarity_contradicts(raw_value, previous_fact["value"])
+            )
+            if same_message_complementary:
+                stored_value = _merge_same_message_text(
+                    previous_fact["value"], raw_value, limit=300
+                )
+                stored_quote = _merge_same_message_text(
+                    previous_fact.get("quote", ""), canonical_quote, limit=500
+                )
+            else:
+                stored_value = raw_value
+                stored_quote = canonical_quote
             facts[fact_key] = {
                 **fact.model_dump(),
-                "quote": canonical_quote,
-                "value": raw_value,
+                "field": effective_field,
+                "quote": stored_quote,
+                "value": stored_value,
                 "status": normalized_status,
                 "relation": effective_relation,
                 "normalized_description": search_description,
@@ -892,20 +938,21 @@ def create_return_tool(
                 "verified": False,
             }
             if (
-                fact.field not in {"other", "symptom"}
+                effective_field not in {"other", "symptom"}
                 and previous_fact
                 and previous_fact["status"] == "explicit"
                 and normalized_status == "explicit"
+                and not same_message_complementary
                 and previous_fact["value"] != raw_value
                 and not (
-                    fact.field in _DATE_FIELDS
+                    effective_field in _DATE_FIELDS
                     and _date_values_equivalent(previous_fact["value"], raw_value)
                 )
                 and not correction
             ):
                 # 非同文不等于语义矛盾：保留两个陈述，默认待澄清；不同明确公历日期可确定不一致。
                 facts[fact_key]["status"] = "ambiguous"
-                if fact.field in _DATE_FIELDS:
+                if effective_field in _DATE_FIELDS:
                     b_dates = _extract_explicit_calendar_dates(previous_fact["value"])
                     a_dates = _extract_explicit_calendar_dates(raw_value)
                     if len(b_dates) == 1 and len(a_dates) == 1 and b_dates[0] != a_dates[0]:
@@ -915,7 +962,7 @@ def create_return_tool(
                 history_event = {
                     "kind": "fact",
                     "order_id": current_order,
-                    "field": fact.field,
+                    "field": effective_field,
                     "relation": effective_relation,
                     "before": previous_fact,
                     "after": dict(facts[fact_key]),
@@ -927,12 +974,14 @@ def create_return_tool(
                     information_history.append(history_event)
             fact_diagnostics.append(
                 {
-                    "field": fact.field,
+                    "field": effective_field,
                     "input_status": fact.status,
                     "status": facts[fact_key]["status"],
                     "previous_status": previous_fact.get("status") if previous_fact else None,
                     "change": "statement_corrected"
                     if correction
+                    else "merged_same_message"
+                    if same_message_complementary
                     else "same_field_value_changed"
                     if "previous_value" in facts[fact_key]
                     else "repeated"

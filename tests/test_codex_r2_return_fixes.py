@@ -896,6 +896,172 @@ def test_p1_3_date_change_keyboard_return_proceeds_to_confirmation_not_handoff(t
     assert t3["return_reason"] == "空格键不响应"
 
 
+def test_p1_3_same_message_multiple_condition_facts_merge_and_route_custom_to_exception(tmp_path):
+    """实机烟测回归（#60）：同句拆出多条 condition（配件齐全无磨损/未维修/非定制）不误判冲突。"""
+    t1_text = (
+        f"订单{KB_ORDER}商品KB-P-0004，我明确申请退货，原因是手感不喜欢。"
+        "2026年10月20日签收，2026年10月21日提出，配件齐全无磨损，未激活未维修，"
+        "非定制且购买时没有确认例外。请先核对不要执行。"
+    )
+    t2_text = (
+        "还是这笔键盘订单，这次退货原因从手感不喜欢改成空格键不响应，"
+        "先重新核对规则，再让我确认。"
+    )
+    graph, _ = _build_graph(
+        tmp_path,
+        responses=[
+            tool_call(
+                "handle_return",
+                {
+                    "order_id": KB_ORDER,
+                    "target_product_id": "KB-P-0004",
+                    "reason": "手感不喜欢",
+                    "turn_kind": "request",
+                    "reported_facts": [
+                        {
+                            "field": "receipt_date",
+                            "value": "2026-10-20",
+                            "status": "explicit",
+                            "quote": "2026年10月20日签收",
+                        },
+                        {
+                            "field": "notice_date",
+                            "value": "2026-10-21",
+                            "status": "explicit",
+                            "quote": "2026年10月21日提出",
+                        },
+                        {
+                            "field": "condition",
+                            "value": "配件齐全无磨损",
+                            "status": "explicit",
+                            "quote": "配件齐全无磨损",
+                        },
+                        {
+                            "field": "condition",
+                            "value": "未维修",
+                            "status": "explicit",
+                            "quote": "未维修",
+                        },
+                        # 模型把“非定制”误标到 condition -> 自动转入 exception，不覆盖 condition
+                        {
+                            "field": "condition",
+                            "value": "非定制",
+                            "status": "explicit",
+                            "quote": "非定制",
+                        },
+                    ],
+                },
+            ),
+            tool_call(
+                "handle_return",
+                {
+                    "order_id": KB_ORDER,
+                    "target_product_id": "KB-P-0004",
+                    "reason": "空格键不响应",
+                    "turn_kind": "provide_information",
+                    "is_return_request": False,
+                    "reason_update": "replace",
+                    "reason_quote": "这次退货原因从手感不喜欢改成空格键不响应",
+                },
+            ),
+        ],
+    )
+    t1 = _say(graph, t1_text)
+    assert t1["return_stage"] == "awaiting_confirmation"
+    assert t1["return_reported_facts"]["condition"]["status"] == "explicit"
+    assert "配件齐全无磨损" in t1["return_reported_facts"]["condition"]["value"]
+    assert "未维修" in t1["return_reported_facts"]["condition"]["value"]
+    assert t1["return_reported_facts"]["exception"]["value"] == "非定制"
+    assert t1["return_reported_facts"]["exception"]["status"] == "explicit"
+
+    t2 = _say(graph, t2_text)
+    assert t2["return_stage"] == "awaiting_confirmation"
+    assert t2["return_reason"] == "空格键不响应"
+
+
+def test_p1_3_same_message_polarity_contradiction_and_cross_turn_change_still_clarify(tmp_path):
+    """边界不变式：同句极性自相矛盾与跨轮未说明纠正的条件变化仍必须保留待澄清。"""
+    # 1) 同句极性矛盾（配件齐全 vs 配件缺失）-> 仍判 ambiguous 要求澄清
+    graph_contra, _ = _build_graph(
+        tmp_path,
+        db_name="r2_contra.sqlite3",
+        responses=[
+            tool_call(
+                "handle_return",
+                {
+                    "order_id": KB_ORDER,
+                    "reason": "手感不喜欢",
+                    "turn_kind": "request",
+                    "reported_facts": [
+                        {
+                            "field": "condition",
+                            "value": "配件齐全",
+                            "status": "explicit",
+                            "quote": "配件齐全",
+                        },
+                        {
+                            "field": "condition",
+                            "value": "配件缺失",
+                            "status": "explicit",
+                            "quote": "配件缺失",
+                        },
+                    ],
+                },
+            )
+        ],
+    )
+    c1 = _say(graph_contra, f"订单{KB_ORDER}键盘配件齐全，但又好像配件缺失，想退货。")
+    assert c1["return_stage"] == "collecting"
+    assert c1["return_reported_facts"]["condition"]["status"] == "ambiguous"
+    assert "两次描述不同" in c1["messages"][-1].text
+
+    # 2) 跨轮不同陈述（未标 correction）-> 仍判 ambiguous 要求澄清
+    graph_cross, _ = _build_graph(
+        tmp_path,
+        db_name="r2_cross.sqlite3",
+        responses=[
+            tool_call(
+                "handle_return",
+                {
+                    "order_id": KB_ORDER,
+                    "reason": "手感不喜欢",
+                    "turn_kind": "request",
+                    "reported_facts": [
+                        {
+                            "field": "condition",
+                            "value": "配件齐全无磨损",
+                            "status": "explicit",
+                            "quote": "配件齐全无磨损",
+                        }
+                    ],
+                },
+            ),
+            tool_call(
+                "handle_return",
+                {
+                    "order_id": KB_ORDER,
+                    "reason": "手感不喜欢",
+                    "turn_kind": "provide_information",
+                    "is_return_request": False,
+                    "reported_facts": [
+                        {
+                            "field": "condition",
+                            "value": "外壳有明显划痕",
+                            "status": "explicit",
+                            "quote": "外壳有明显划痕",
+                        }
+                    ],
+                },
+            ),
+        ],
+    )
+    _say(graph_cross, f"订单{KB_ORDER}键盘配件齐全无磨损，我想退货。")
+    c2 = _say(graph_cross, "外壳有明显划痕")
+    assert c2["return_stage"] == "collecting"
+    assert c2["return_reported_facts"]["condition"]["status"] == "ambiguous"
+    assert "两次描述不同" in c2["messages"][-1].text
+
+
 # =====================================================================
 # P1-4: 相同退货日期表达 100% 确定性一致处理
 # =====================================================================
