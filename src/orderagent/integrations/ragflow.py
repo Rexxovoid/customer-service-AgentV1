@@ -439,13 +439,15 @@ def _extract_raw_text_content(raw_content) -> str:
     return ""
 
 
-def _extract_balanced_json_object(text: str) -> str | None:
-    """在带前后解释或 Markdown 代码围栏的原始回复中提取首个平衡 JSON 对象。"""
+def _extract_balanced_json_objects(text: str) -> list[str]:
+    """在带前后解释或 Markdown 代码围栏的原始回复中按序提取所有平衡 JSON 对象候选。"""
+    objects: list[str] = []
     start = text.find("{")
     while start != -1:
         depth = 0
         in_string = False
         escaped = False
+        end_idx = -1
         for index in range(start, len(text)):
             ch = text[index]
             if in_string:
@@ -463,15 +465,46 @@ def _extract_balanced_json_object(text: str) -> str | None:
             elif ch == "}":
                 depth -= 1
                 if depth == 0:
-                    return text[start : index + 1]
-        start = text.find("{", start + 1)
-    return None
+                    end_idx = index
+                    break
+        if end_idx != -1:
+            objects.append(text[start : end_idx + 1])
+            start = text.find("{", end_idx + 1)
+        else:
+            start = text.find("{", start + 1)
+    return objects
 
 
-_NULLISH_STRINGS = frozenset({"", "null", "none", "n/a", "na", "无"})
-_BENIGN_EXTRA_SELECTION_KEYS = frozenset(
-    {"reason", "explanation", "rationale", "note", "notes", "analysis", "thought", "comment"}
+def _extract_balanced_json_object(text: str) -> str | None:
+    """兼容旧调用：返回首个平衡 JSON 对象。"""
+    objects = _extract_balanced_json_objects(text)
+    return objects[0] if objects else None
+
+
+_NULLISH_STRINGS = frozenset({"", "null", "none", "n/a", "na", "无", "nil", "undefined"})
+_QUALITY_OPTIONAL_NULLISH_STRINGS = _NULLISH_STRINGS | frozenset(
+    {"not_applicable", "unapplicable", "inapplicable", "不适用", "无适用"}
 )
+_BENIGN_EXTRA_SELECTION_KEYS = frozenset(
+    {
+        "reason",
+        "explanation",
+        "rationale",
+        "note",
+        "notes",
+        "analysis",
+        "thought",
+        "comment",
+        "reasoning",
+        "summary",
+        "remarks",
+        "document",
+        "document_name",
+        "excerpt",
+    }
+)
+_RULE_SELECTION_FIELD_NAMES = frozenset(RuleSelection.model_fields)
+_PARAGRAPH_LABEL_RE = re.compile(r"^(?:[Pp]|第)\s*(\d+)\s*段?$")
 _CLARIFYING_SLOT_ALIASES: dict[str, str] = {
     "side": "side",
     "单侧": "side",
@@ -589,6 +622,36 @@ def _infer_slot_from_question(question: str) -> str:
     return "other"
 
 
+def _parse_int_like_paragraph(val):
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        stripped = val.strip()
+        if stripped.isascii() and stripped.isdigit():
+            return int(stripped)
+        matched = _PARAGRAPH_LABEL_RE.match(stripped)
+        if matched is not None:
+            return int(matched.group(1))
+    return val
+
+
+def _extract_contiguous_paragraph_bounds(raw_paragraphs) -> tuple[int, int] | None:
+    if not isinstance(raw_paragraphs, list) or not raw_paragraphs:
+        return None
+    nums: list[int] = []
+    for item in raw_paragraphs:
+        parsed_item = _parse_int_like_paragraph(item)
+        if not (isinstance(parsed_item, int) and not isinstance(parsed_item, bool)) or (
+            parsed_item < 1
+        ):
+            return None
+        nums.append(parsed_item)
+    ordered = sorted(set(nums))
+    if ordered == list(range(ordered[0], ordered[-1] + 1)):
+        return ordered[0], ordered[-1]
+    return None
+
+
 def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
     """对可确定解析的格式瑕疵做受控恢复（围栏、尾逗号、字面null、良性解释键等）。
 
@@ -598,13 +661,15 @@ def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
     if not text:
         return None
     parsed = None
-    candidates = [text]
-    fenced = re.search(r"```(?:json)?\s*([\[{].*[\]}])\s*```", text, re.S | re.I)
-    if fenced:
-        candidates.append(fenced.group(1).strip())
-    balanced = _extract_balanced_json_object(text)
-    if balanced:
-        candidates.append(balanced)
+    candidates: list[str] = [text]
+    for fenced in re.finditer(r"```(?:json)?\s*([\[{].*?[\]}])\s*```", text, re.S | re.I):
+        block = fenced.group(1).strip()
+        if block and block not in candidates:
+            candidates.append(block)
+    for balanced in _extract_balanced_json_objects(text):
+        if balanced not in candidates:
+            candidates.append(balanced)
+    fallback_dict = None
     for candidate in candidates:
         for attempt in (candidate, re.sub(r",\s*([}\]])", r"\1", candidate)):
             try:
@@ -614,10 +679,15 @@ def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
             if isinstance(obj, list) and len(obj) == 1 and isinstance(obj[0], dict):
                 obj = obj[0]
             if isinstance(obj, dict):
-                parsed = obj
-                break
+                if any(k in _RULE_SELECTION_FIELD_NAMES for k in obj):
+                    parsed = obj
+                    break
+                if fallback_dict is None:
+                    fallback_dict = obj
         if parsed is not None:
             break
+    if parsed is None:
+        parsed = fallback_dict
     if parsed is None:
         return None
     normalized = {
@@ -628,10 +698,15 @@ def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
     applicable = normalized.get("applicable")
     if isinstance(applicable, str) and applicable.strip().lower() in {"true", "false"}:
         normalized["applicable"] = applicable.strip().lower() == "true"
-    for nullable_enum in ("decision", "last_advice_feedback", "clarifying_slot"):
-        val = normalized.get(nullable_enum)
-        if isinstance(val, str) and val.strip().lower() in _NULLISH_STRINGS:
-            normalized[nullable_enum] = None
+    decision_val = normalized.get("decision")
+    if isinstance(decision_val, str) and decision_val.strip().lower() in _NULLISH_STRINGS:
+        normalized["decision"] = None
+    for quality_opt in ("last_advice_feedback", "clarifying_slot"):
+        val = normalized.get(quality_opt)
+        if val is False or (
+            isinstance(val, str) and val.strip().lower() in _QUALITY_OPTIONAL_NULLISH_STRINGS
+        ):
+            normalized[quality_opt] = None
     slot_val = normalized.get("clarifying_slot")
     if isinstance(slot_val, str):
         mapped_slot = _CLARIFYING_SLOT_ALIASES.get(slot_val.strip().lower())
@@ -639,9 +714,12 @@ def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
             normalized["clarifying_slot"] = mapped_slot
     for str_field in ("customer_reply", "clarifying_question"):
         val = normalized.get(str_field)
-        if isinstance(val, str) and val.strip().lower() in {"null", "none"}:
+        if val is None or (
+            isinstance(val, str)
+            and val.strip().lower() in {"null", "none", "nil", "undefined"}
+        ):
             normalized[str_field] = ""
-    # 仅修正 clarify 与 missing_information 互换笔误，绝不放宽未知枚举值（如 invalid-value）。
+    # 仅修正已知字段间的枚举笔误互换，绝不放宽未知枚举值（如 invalid-value）。
     if normalized.get("decision") == "clarify" and normalized.get("handling") == "clarify":
         normalized["decision"] = "missing_information"
     if normalized.get("handling") == "missing_information" and normalized.get("decision") in {
@@ -651,8 +729,22 @@ def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
     }:
         normalized["handling"] = "clarify"
         normalized["decision"] = "missing_information"
+    if normalized.get("decision") in {"return_eligible", "basic_troubleshooting"} and (
+        normalized.get("handling") == normalized.get("decision")
+    ):
+        normalized["decision"] = "applicable"
+    if (
+        normalized.get("decision") == "human"
+        and normalized.get("handling") == "human"
+        and normalized.get("applicable") in {False, None}
+    ):
+        normalized["decision"] = "not_applicable"
     missing_val = normalized.get("missing_information")
-    if isinstance(missing_val, list):
+    if missing_val is None or (
+        isinstance(missing_val, str) and missing_val.strip().lower() in _NULLISH_STRINGS
+    ):
+        normalized["missing_information"] = []
+    elif isinstance(missing_val, list):
         cleaned_missing = []
         valid_items = True
         for item in missing_val:
@@ -680,16 +772,70 @@ def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
                 valid_items = False
                 break
         if valid_items:
+            if (
+                cleaned_missing
+                and normalized.get("handling")
+                in {"return_eligible", "basic_troubleshooting", "human"}
+                and all(item.strip().lower() in _NULLISH_STRINGS for item in cleaned_missing)
+            ):
+                cleaned_missing = []
             normalized["missing_information"] = cleaned_missing
+    steps_val = normalized.get("unconfirmed_steps")
+    if steps_val is None or (
+        isinstance(steps_val, str) and steps_val.strip().lower() in _NULLISH_STRINGS
+    ):
+        normalized["unconfirmed_steps"] = []
+    elif isinstance(steps_val, list):
+        cleaned_steps = []
+        valid_steps = True
+        for item in steps_val:
+            if item is None:
+                continue
+            if isinstance(item, str):
+                s = item.strip()
+                if s and s.lower() not in _NULLISH_STRINGS:
+                    cleaned_steps.append(s)
+            else:
+                valid_steps = False
+                break
+        if valid_steps:
+            normalized["unconfirmed_steps"] = cleaned_steps[:3]
     for field in ("paragraph_start", "paragraph_end"):
-        val = normalized.get(field)
-        if isinstance(val, str) and val.strip().isascii() and val.strip().isdigit():
-            normalized[field] = int(val.strip())
+        if field in normalized:
+            normalized[field] = _parse_int_like_paragraph(normalized[field])
+    if "paragraphs" in normalized:
+        bounds = _extract_contiguous_paragraph_bounds(normalized["paragraphs"])
+        if bounds is not None:
+            p_start = normalized.get("paragraph_start")
+            p_end = normalized.get("paragraph_end")
+            if p_start is None and p_end is None:
+                normalized.pop("paragraphs")
+                normalized["paragraph_start"], normalized["paragraph_end"] = bounds
+            elif (p_start, p_end) == bounds:
+                normalized.pop("paragraphs")
     if normalized.get("applicable") is None:
         if normalized.get("decision") in {"not_applicable", "conflict", "unreliable"} or (
             normalized.get("handling") == "human"
         ):
             normalized["applicable"] = False
+        elif (
+            normalized.get("decision") == "applicable"
+            and normalized.get("handling") in {"return_eligible", "basic_troubleshooting"}
+            and isinstance(normalized.get("chunk_id"), str)
+            and normalized["chunk_id"].strip()
+            and isinstance(normalized.get("paragraph_start"), int)
+            and not isinstance(normalized.get("paragraph_start"), bool)
+            and isinstance(normalized.get("paragraph_end"), int)
+            and not isinstance(normalized.get("paragraph_end"), bool)
+            and 1 <= normalized["paragraph_start"] <= normalized["paragraph_end"]
+        ):
+            normalized["applicable"] = True
+        elif (
+            normalized.get("decision") == "missing_information"
+            and normalized.get("handling") == "clarify"
+            and bool(normalized.get("missing_information"))
+        ):
+            normalized["applicable"] = True
     if normalized.get("applicable") is False:
         chunk_val = normalized.get("chunk_id")
         if chunk_val is None or (
@@ -1524,6 +1670,7 @@ class RagflowKnowledge:
                         "usage": None,
                         "reasoning_effort": effort,
                         "selection_thinking": "disabled" if fast else "enabled",
+                        "selector_tier": "fast" if fast else "thinking",
                         "cached": True,
                     }
                 )
@@ -1554,7 +1701,26 @@ class RagflowKnowledge:
         selection_started = time.perf_counter()
 
         def _invoke_and_parse(active_selector):
-            raw_or_parsed = active_selector.invoke(messages)
+            try:
+                raw_or_parsed = active_selector.invoke(messages)
+            except OutputParserException as exc:
+                llm_output = getattr(exc, "llm_output", None)
+                if isinstance(llm_output, str) and llm_output.strip():
+                    capture.update(
+                        response_availability="raw_returned_parse_failed",
+                        raw_content=llm_output[:16000],
+                        raw_content_truncated=len(llm_output) > 16000,
+                        phase="model_returned",
+                    )
+                    recovered = _try_recover_raw_selection(llm_output)
+                    if recovered is not None:
+                        capture.update(
+                            response_availability="raw_and_structured",
+                            structured_result=recovered.model_dump(),
+                            raw_recovered=True,
+                        )
+                        return recovered
+                raise
             if (
                 isinstance(raw_or_parsed, dict)
                 and "raw" in raw_or_parsed
@@ -1612,7 +1778,47 @@ class RagflowKnowledge:
                     isinstance(first_exc, ValueError)
                     and str(first_exc) == "RAG_SELECTION_TRUNCATED"
                 )
+                is_parse_error = isinstance(first_exc, (OutputParserException, ValidationError))
+                first_finish_reason = (
+                    (capture.get("finish_reasons") or [None])[0]
+                    if isinstance(capture.get("finish_reasons"), list)
+                    else None
+                )
                 if (
+                    fast
+                    and (is_parse_error or is_truncated)
+                    and self.selector is not None
+                    and self.selector is not selector
+                ):
+                    self._diagnostic(
+                        {
+                            "stage": "selection_fallback",
+                            "fallback_reason": "truncation" if is_truncated else "parser_error",
+                            "original_tier": "fast",
+                            "fallback_tier": "thinking",
+                            "original_thinking": "disabled",
+                            "fallback_thinking": "enabled",
+                            "first_error_type": type(first_exc).__name__,
+                            "first_finish_reason": first_finish_reason,
+                        }
+                    )
+                    capture.update(
+                        thinking="enabled",
+                        reasoning_effort=getattr(self, "selection_effort", None),
+                        parser_fallback=True,
+                        fallback_tier="thinking",
+                        first_error_type=type(first_exc).__name__,
+                        first_finish_reason=first_finish_reason,
+                        raw_recovered=False,
+                        response_availability="not_returned",
+                        raw_content=None,
+                        raw_content_truncated=False,
+                        structured_result=None,
+                        finish_reasons=None,
+                        token_usage=None,
+                    )
+                    selection = _invoke_and_parse(self.selector)
+                elif (
                     is_truncated
                     and not fast
                     and fast_selector is not None
@@ -1621,14 +1827,29 @@ class RagflowKnowledge:
                     self._diagnostic(
                         {
                             "stage": "selection_truncation_fallback",
+                            "fallback_reason": "truncation",
+                            "original_tier": "thinking",
+                            "fallback_tier": "fast",
                             "original_thinking": "enabled",
                             "fallback_thinking": "disabled",
+                            "first_error_type": type(first_exc).__name__,
+                            "first_finish_reason": first_finish_reason,
                         }
                     )
                     capture.update(
                         thinking="disabled",
                         reasoning_effort=None,
                         truncation_fallback=True,
+                        fallback_tier="fast",
+                        first_error_type=type(first_exc).__name__,
+                        first_finish_reason=first_finish_reason,
+                        raw_recovered=False,
+                        response_availability="not_returned",
+                        raw_content=None,
+                        raw_content_truncated=False,
+                        structured_result=None,
+                        finish_reasons=None,
+                        token_usage=None,
                     )
                     selection = _invoke_and_parse(fast_selector)
                 else:
@@ -1662,6 +1883,13 @@ class RagflowKnowledge:
                             )
                     cause = cause.__cause__
                 parser_input = getattr(exc, "llm_output", None)
+                raw_text = (
+                    _extract_raw_text_content(capture.get("raw_content")).strip()
+                    if capture.get("raw_content") is not None
+                    else ""
+                )
+                if not raw_text and not (isinstance(parser_input, str) and parser_input.strip()):
+                    categories.append("empty_content")
                 capture["parsing_error"] = {
                     "type": type(exc).__name__,
                     "detail": str(exc)[:16000],
@@ -2071,17 +2299,28 @@ class RagflowKnowledge:
         return knowledge
 
     def _selection_metrics(self, capture, **extra):
-        """规则选择耗时/用量摘要；异常路径额外附error_code。"""
-        self._diagnostic(
-            {
-                "stage": "selection_metrics",
-                "seconds": capture["selection_seconds"],
-                "usage": capture["token_usage"],
-                "reasoning_effort": capture["reasoning_effort"],
-                "selection_thinking": capture["thinking"],
-                **extra,
-            }
-        )
+        """规则选择耗时/用量摘要；异常路径额外附error_code及降级/恢复诊断。"""
+        finish_reasons = capture.get("finish_reasons")
+        metrics = {
+            "stage": "selection_metrics",
+            "seconds": capture["selection_seconds"],
+            "usage": capture["token_usage"],
+            "reasoning_effort": capture["reasoning_effort"],
+            "selection_thinking": capture["thinking"],
+            "selector_tier": "fast" if capture["thinking"] == "disabled" else "thinking",
+            "finish_reason": finish_reasons[0]
+            if isinstance(finish_reasons, list) and finish_reasons
+            else None,
+            "raw_recovered": bool(capture.get("raw_recovered")),
+            "fallback_used": bool(
+                capture.get("parser_fallback") or capture.get("truncation_fallback")
+            ),
+            **extra,
+        }
+        if capture.get("first_error_type"):
+            metrics["first_error_type"] = capture["first_error_type"]
+            metrics["fallback_outcome"] = "failed" if extra.get("error_code") else "succeeded"
+        self._diagnostic(metrics)
 
     def _diagnostic(self, data):
         """发出官方自定义事件；独立非Runnable调用无回调上下文时保持原行为。"""

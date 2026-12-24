@@ -34,6 +34,8 @@ from orderagent.support_symptoms import (
     QUESTION_SPLIT_RE,
     SNAPSHOT_CATEGORY_HINTS,
     adapt_experience_reply,
+    build_connection_clarification_question,
+    detect_assumed_unstated_mouse_usb_connection,
     extract_action_spans,
     has_explicit_model_code,
     has_known_connection,
@@ -577,6 +579,14 @@ def extract_clarification_and_flags(
     return clarification_history, flags_history, tuple(visible), frozenset(flags)
 
 
+def _already_asked_connection(asked_questions: tuple[str, ...] | list[str]) -> bool:
+    """检查当前问题是否已经追问过连接方式，避免反复澄清死循环。"""
+    return any(
+        any(token in q.casefold() for token in ("连接方式", "蓝牙", "接收器", "怎么连", "如何连"))
+        for q in (asked_questions or ())
+    )
+
+
 def _with_handoff_suggestion(message: str, question_count: int) -> str:
     if SUGGEST_HANDOFF_FROM <= question_count < AUTO_HANDOFF_FROM:
         return message + HANDOFF_SUGGESTION
@@ -989,6 +999,51 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
             )
         # 本地摘要已有可直接使用的条件/安全步骤，不额外调用模型。
         adapted_reply = knowledge.answer
+    known_text = " ".join(
+        part
+        for part in (
+            query.issue,
+            query.environment,
+            ctx.effective_env,
+            ctx.latest_user,
+            *ctx.all_user_statements,
+        )
+        if part
+    )
+    if (
+        query.category == "mice"
+        and not _already_asked_connection(ctx.asked_questions)
+        and detect_assumed_unstated_mouse_usb_connection(adapted_reply, known_text)
+    ):
+        conn_q = build_connection_clarification_question("mice", known_text)
+        clarify_advice = {
+            **advice,
+            "customer_reply": "",
+            "source": {**(advice.get("source") or {}), "handling": "clarify"},
+            "missing_information": [conn_q],
+        }
+        return QualityDecision(
+            action=QualityAction.CLARIFY,
+            branch="B16_RULE_CLARIFY",
+            message=_with_handoff_suggestion(conn_q, ctx.question_count),
+            error_code="",
+            append_clarification=conn_q,
+            advice=clarify_advice,
+            result_extras={
+                "clarification_reason": "unstated_mouse_connection_usb_only",
+                "missing_slot": "connection",
+                "missing_information": [conn_q],
+            },
+            diagnostic=(
+                "rag_diagnostic",
+                {
+                    "stage": "reply_downgraded_to_clarify",
+                    "chunk_id": knowledge.id,
+                    "handling": "clarify",
+                    "failure_reasons": ["UNSTATED_MOUSE_CONNECTION_USB_ONLY"],
+                },
+            ),
+        )
     advice["customer_reply"] = adapted_reply
     return QualityDecision(
         action=QualityAction.ADVISE,

@@ -1295,10 +1295,64 @@ _CLARIFY_OTHER_DIMENSION_RE = re.compile(
     r"系统|操作系统|型号|品牌|单侧|双侧|单边|两边|哪边|哪一侧"
 )
 _USER_EXCLUDED_BLUETOOTH_RE = re.compile(
-    r"(?:不是|非|并非|不用|没用|没有用|未用|不走|不连|没连|不支持|没有|无|排除)"
-    r"(?:通过|用|连|接)?(?:的)?\s*(?:蓝牙|bluetooth)",
+    r"(?:(?<!是)不是|非|并非|不用|没用|没有用|未用|不走|不连|没连|没有连|未连|"
+    r"不支持|不带|没有|无|排除)"
+    r"(?:通过|用|连|接|了)?(?:的)?\s*(?:蓝牙|bluetooth)",
     re.I,
 )
+_BLUETOOTH_EXCLUDED_IN_REPLY_RE = re.compile(
+    r"(?:不适用(?:于)?|不支持|不含|不包含|不包括|排除|(?<!是)不是|非|仅限非|除外)"
+    r"(?:仅|通过|用|连|接)?(?:的)?\s*(?:蓝牙|bluetooth)",
+    re.I,
+)
+_MOUSE_USB_ONLY_ADVICE_RE = re.compile(
+    r"(?<![a-z])usb(?![a-z])|"
+    r"有线(?:鼠标|连接)?|"
+    r"(?:2\.4\s?g\s*)?接收器|"
+    r"\bdongle\b|"
+    r"集线器|扩展坞|"
+    r"拔下.{0,8}(?:插|重插|插回)|"
+    r"插回|重新插(?:入|紧)|重插|"
+    r"直连电脑|"
+    r"换.{0,6}(?:端口|接口|插口)",
+    re.I,
+)
+
+
+def has_excluded_bluetooth(text: str) -> bool:
+    """判断用户文本是否明确排除了蓝牙连接（避免把“是不是蓝牙”误判为排除）。"""
+    return bool(_USER_EXCLUDED_BLUETOOTH_RE.search(text or ""))
+
+
+def _reply_positively_covers_bluetooth(reply: str) -> bool:
+    """判断回复是否正向覆盖了蓝牙场景，而非仅在“不适用于蓝牙”等排除说明中提及。"""
+    src = (reply or "").strip()
+    if not src or not _CLARIFY_HAS_BLUETOOTH_RE.search(src):
+        return False
+    for clause in _CLAUSE_SPLIT_RE.split(src):
+        piece = clause.strip()
+        if not piece or not _CLARIFY_HAS_BLUETOOTH_RE.search(piece):
+            continue
+        for match in _CLARIFY_HAS_BLUETOOTH_RE.finditer(piece):
+            prefix = piece[max(0, match.start() - 14) : match.start()].rstrip()
+            if _BLUETOOTH_EXCLUDED_IN_REPLY_RE.search(prefix + match.group(0)):
+                continue
+            return True
+    return False
+
+
+def detect_assumed_unstated_mouse_usb_connection(reply: str, user_context: str) -> bool:
+    """检测鼠标故障在用户未说明连接方式且未排除蓝牙时，回复是否仅给出 USB/有线/接收器排查。"""
+    src = (reply or "").strip()
+    if not src:
+        return False
+    if has_known_connection(user_context) or has_excluded_bluetooth(user_context):
+        return False
+    if not _MOUSE_USB_ONLY_ADVICE_RE.search(src):
+        return False
+    if _reply_positively_covers_bluetooth(src):
+        return False
+    return True
 
 
 def build_connection_clarification_question(category: str, known_text: str) -> str:
