@@ -200,6 +200,8 @@ const MD_FENCE_RE = /^\s*```/;
 const MD_UL_RE = /^(\s*)[-*•]\s+(.*)$/;
 const MD_OL_RE = /^(\s*)(\d{1,3})(?:\.\s+|）\s*|\)\s+)(.+)$/;
 const MD_QUOTE_RE = /^\s*>\s?(.*)$/;
+const MD_RESPONSIVE_TABLE_MIN_COLS = 2;
+const MD_RESPONSIVE_TABLE_MAX_COLS = 5;
 
 function findClosingBold(text, fromIndex) {
   let inCode = false;
@@ -442,14 +444,21 @@ function renderSafeMarkdown(rawText) {
         bodyRows.push(normalizedRow);
         i += 1;
       }
-      const wrap = el("div", "md-table-wrap");
+      const responsiveTable =
+        colCount >= MD_RESPONSIVE_TABLE_MIN_COLS &&
+        colCount <= MD_RESPONSIVE_TABLE_MAX_COLS &&
+        bodyRows.length > 0;
+      const wrap = el("div", responsiveTable ? "md-table-wrap md-table-wrap-responsive" : "md-table-wrap");
       const table = document.createElement("table");
+      if (responsiveTable) table.className = "md-table-responsive";
       const thead = document.createElement("thead");
       const headTr = document.createElement("tr");
+      const headerLabels = [];
       headerCells.forEach((cell, idx) => {
         const th = document.createElement("th");
         if (alignments[idx]) th.className = `md-align-${alignments[idx]}`;
         th.append(renderInlineMarkdown(cell));
+        headerLabels.push(th.textContent.trim());
         headTr.append(th);
       });
       thead.append(headTr);
@@ -461,6 +470,7 @@ function renderSafeMarkdown(rawText) {
           row.forEach((cell, idx) => {
             const td = document.createElement("td");
             if (alignments[idx]) td.className = `md-align-${alignments[idx]}`;
+            td.setAttribute("data-label", headerLabels[idx] || "");
             td.append(renderInlineMarkdown(cell));
             tr.append(td);
           });
