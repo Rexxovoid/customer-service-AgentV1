@@ -47,6 +47,8 @@ let openChatHydrationPromise = null;
 let pendingOpenChatIntent = null;
 let loginTriggerWaitPromise = null;
 let loginFocusTimer = null;
+let loginModalOpenSeq = 0;
+let loginModalInteracted = false;
 let lastFocusBeforeModal = null;
 let lastFocusBeforeDrawer = null;
 let drawerFocusTimer = null;
@@ -753,8 +755,9 @@ function openModal(id) {
 
 function closeModal(id) {
   if (id === "#login-panel") {
-    window.clearTimeout(loginFocusTimer);
-    loginFocusTimer = null;
+    loginModalOpenSeq += 1;
+    loginModalInteracted = false;
+    cancelLoginFocus();
   }
   const wasOpen = !$(id).hidden;
   $(id).hidden = true;
@@ -764,7 +767,16 @@ function closeModal(id) {
   const target = modalFocusStack.get(id) || lastFocusBeforeModal;
   modalFocusStack.delete(id);
   if (wasOpen && target === lastFocusBeforeModal) lastFocusBeforeModal = null;
-  if (wasOpen && isFocusableVisible(target)) target.focus();
+  if (wasOpen && isFocusableVisible(target)) {
+    target.focus();
+  } else if (
+    wasOpen &&
+    id === "#login-panel" &&
+    isInsideLoginModal(document.activeElement) &&
+    typeof document.activeElement.blur === "function"
+  ) {
+    document.activeElement.blur();
+  }
 }
 
 let detailProduct = null;
@@ -807,19 +819,84 @@ function renderAuth(session) {
   }
 }
 
+function isInsideLoginModal(node) {
+  if (!node) return false;
+  const panel = $("#login-panel");
+  const form = $("#login-form");
+  const username = $("#username");
+  const password = $("#password");
+  const submit = $("#login-button");
+  if (node === panel || node === form || node === username || node === password || node === submit) {
+    return true;
+  }
+  if (panel && typeof panel.contains === "function" && panel.contains(node)) {
+    return true;
+  }
+  if (typeof node.closest === "function" && node.closest("#login-panel")) {
+    return true;
+  }
+  return false;
+}
+
+function cancelLoginFocus() {
+  if (loginFocusTimer !== null) {
+    window.clearTimeout(loginFocusTimer);
+    loginFocusTimer = null;
+  }
+}
+
+function markLoginModalInteracted() {
+  if ($("#login-panel").hidden) return;
+  loginModalInteracted = true;
+  cancelLoginFocus();
+}
+
+function canAutoFocusLoginUsername(openSeq, initialUsername, initialPassword) {
+  if (authenticated) return false;
+  const panel = $("#login-panel");
+  const username = $("#username");
+  const password = $("#password");
+  if (!panel || panel.hidden || !username || username.disabled) return false;
+  if (openSeq !== loginModalOpenSeq || loginModalInteracted) return false;
+  if (isInsideLoginModal(document.activeElement)) return false;
+  if (initialUsername !== undefined && username.value !== initialUsername) return false;
+  if (initialPassword !== undefined && password && password.value !== initialPassword) return false;
+  return true;
+}
+
 function openLogin(reason) {
   if (authenticated) return;
   $("#login-reason").textContent = reason || "登录后即可联系店铺客服、查询你的订单。";
   $("#login-error").textContent = "";
   const wasHidden = $("#login-panel").hidden;
   openModal("#login-panel");
-  if (wasHidden) {
-    window.clearTimeout(loginFocusTimer);
-    loginFocusTimer = window.setTimeout(() => {
-      loginFocusTimer = null;
-      if (!$("#login-panel").hidden) $("#username").focus();
-    }, 50);
+  if (!wasHidden) return;
+
+  cancelLoginFocus();
+  loginModalOpenSeq += 1;
+  loginModalInteracted = false;
+  const openSeq = loginModalOpenSeq;
+  const username = $("#username");
+  const password = $("#password");
+  const initialUsername = username ? username.value : "";
+  const initialPassword = password ? password.value : "";
+
+  // 会话水合已完成时同步聚焦账号框，彻底消除延迟定时器抢回密码框焦点的竞态；
+  // 若会话水合仍在途，仅做 0ms 防护延时，避免已登录水合随即关闭弹窗时触发多余聚焦，
+  // 且只要用户交互、焦点已进入弹窗、输入已变化或弹窗关闭即刻取消。
+  if (sessionHydrated && !sessionReadyPromise) {
+    if (canAutoFocusLoginUsername(openSeq, initialUsername, initialPassword)) {
+      username.focus();
+    }
+    return;
   }
+
+  loginFocusTimer = window.setTimeout(() => {
+    loginFocusTimer = null;
+    if (canAutoFocusLoginUsername(openSeq, initialUsername, initialPassword)) {
+      username.focus();
+    }
+  }, 0);
 }
 
 async function ensureSessionHydrated() {
@@ -1307,6 +1384,16 @@ $("#user-chip").addEventListener("click", event => {
 });
 document.addEventListener("click", event => {
   if (!event.target.closest("#user-menu")) { $("#user-dropdown").hidden = true; $("#user-chip").setAttribute("aria-expanded", "false"); }
+});
+["focusin", "input", "pointerdown", "keydown"].forEach(type => {
+  $("#login-panel").addEventListener(type, markLoginModalInteracted);
+});
+["#username", "#password"].forEach(selector => {
+  const field = $(selector);
+  if (!field) return;
+  ["focus", "input", "pointerdown", "keydown"].forEach(type => {
+    field.addEventListener(type, markLoginModalInteracted);
+  });
 });
 $("#login-form").addEventListener("submit", async event => {
   event.preventDefault();
