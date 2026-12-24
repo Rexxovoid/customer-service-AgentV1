@@ -146,4 +146,4 @@ uv run ruff check src tests
 uv run orderagent-eval validate
 ```
 
-[Agent 组装](src/orderagent/agents/agent_factory.py) · [网页入口](src/orderagent/web.py) · [售前导购指南](docs/PRESALES_SHOPPING_GUIDE.md) · [实机 QA 修复报告](docs/BROWSER_QA_FIXES_REPORT.md) · [Codex R2 复测修复报告](docs/CODEX_R2_QA_FIXES_REPORT.md) · [演化引擎](src/orderagent/evolution/engine.py) · [数据说明](data/README.md) · [记忆案例](data/evaluation/MEMORY_CASES.md) · [测评与追踪](evals/EVALUATION_GUIDE.md) · [客服响应时间和转人工对照](evals/SUPPORT_PERFORMANCE.md)
+[Agent 组装](src/orderagent/agents/agent_factory.py) · [网页入口](src/orderagent/web.py) · [售前导购指南](docs/PRESALES_SHOPPING_GUIDE.md) · [实机 QA 修复报告](docs/BROWSER_QA_FIXES_REPORT.md) · [Codex R2 复测修复报告](docs/CODEX_R2_QA_FIXES_REPORT.md) · [Codex R3 复测修复报告](docs/CODEX_R3_QA_FIXES_REPORT.md) · [演化引擎](src/orderagent/evolution/engine.py) · [数据说明](data/README.md) · [记忆案例](data/evaluation/MEMORY_CASES.md) · [测评与追踪](evals/EVALUATION_GUIDE.md) · [客服响应时间和转人工对照](evals/SUPPORT_PERFORMANCE.md)
