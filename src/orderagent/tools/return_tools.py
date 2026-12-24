@@ -74,10 +74,14 @@ _MISSING_PLACEHOLDER_RE = re.compile(
     re.I,
 )
 _DATE_ROLE_CUES: dict[str, re.Pattern[str]] = {
-    "purchase_date": re.compile(r"购买|下单|买于|买的"),
+    "purchase_date": re.compile(r"购买|下单|买于|买的|买了"),
     "receipt_date": re.compile(r"签收|收到|收货|到货"),
     "notice_date": re.compile(r"提出|申请|通知|联系|要求退"),
 }
+_NEGATED_DATE_ROLE_PREFIX_RE = re.compile(
+    r"(?:还未|还没|还没有|尚未|并未|暂未|未曾|没有|没|未|不)(?:完全|正式)?$"
+)
+_FORWARD_DATE_LINK_RE = re.compile(r"(?:于|在|为|是|[:：])\s*$")
 _FACT_FIELD_LABELS: dict[str, str] = {
     "reason": "退货原因",
     "symptom": "故障表现",
@@ -108,7 +112,7 @@ _CONCRETE_RELATIVE_DAY_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
 _JUST_RECEIVED_RE = re.compile(r"刚签收|刚收到")
 _FACT_DOMAIN_CUES: dict[str, re.Pattern[str]] = {
     "condition": re.compile(
-        r"配件|包装|外观|完好|齐全|损坏|破损|划痕|污渍|磨损|维修|拆封|拆开|原装|完整|全新|功能|赠品|缺少|缺失"
+        r"配件|包装|外观|完好|齐全|损坏|破损|划痕|污渍|磨损|维修|修过|拆封|拆开|原装|完整|全新|功能|赠品|缺少|缺失"
     ),
     "wear": re.compile(r"磨损|划痕|磕碰|刮花|使用痕迹|痕迹|污渍|外观|完好|全新|成色|破损|损坏"),
     "activation": re.compile(r"激活|绑定|注册|开机|配对|通电|使用过|未用|没用"),
@@ -295,10 +299,13 @@ def _locate_descriptive_clause(field: str, quote: str, value: str, text: str) ->
     matched_clauses: list[str] = []
     for raw_clause in _CLAUSE_BREAK_RE.split(src):
         clause = raw_clause.strip()
-        if not clause or not cue.search(clause):
+        if not clause:
             continue
+        # 先跨全部分句执行极性矛盾检查（防“配件齐全，但修过一次”等跨分句否定遗漏）。
         if _polarity_contradicts(q, clause) or (v and _polarity_contradicts(v, clause)):
             return None
+        if not cue.search(clause):
+            continue
         clause_same_side = False
         for idx, expected_side in q_sides.items():
             neg_re, aff_re = _POLARITY_STEM_CHECKS[idx]
@@ -322,9 +329,61 @@ def _locate_descriptive_clause(field: str, quote: str, value: str, text: str) ->
     return None
 
 
+def _scan_clause_date_tokens(clause: str) -> list[tuple[int, int, str, object]]:
+    """按原文顺序提取分句内全部非重叠公历日期与单日相对日期位置。"""
+    tokens: list[tuple[int, int, str, object]] = []
+    occupied: list[tuple[int, int]] = []
+    for match in _CALENDAR_DATE_RE.finditer(clause):
+        y_s = match.group("y1") or match.group("y2")
+        m_s = match.group("m1") or match.group("m2")
+        d_s = match.group("d1") or match.group("d2")
+        try:
+            parsed = date(int(y_s), int(m_s), int(d_s))
+        except ValueError:
+            continue
+        span = match.span()
+        occupied.append(span)
+        tokens.append((span[0], span[1], "cal", parsed))
+    if not _VAGUE_DATE_RE.search(clause):
+        for pattern, base_offset in _CONCRETE_RELATIVE_DAY_PATTERNS:
+            for match in pattern.finditer(clause):
+                span = match.span()
+                if any(not (span[1] <= a or span[0] >= b) for a, b in occupied):
+                    continue
+                if base_offset == -100:
+                    offset = -int(match.group(1))
+                elif base_offset == -200:
+                    offset = 100 + int(match.group(1))
+                else:
+                    offset = base_offset
+                occupied.append(span)
+                tokens.append((span[0], span[1], "rel", offset))
+        if not any(kind == "rel" for _, _, kind, _ in tokens):
+            just_match = _JUST_RECEIVED_RE.search(clause)
+            if just_match is not None:
+                span = just_match.span()
+                if not any(not (span[1] <= a or span[0] >= b) for a, b in occupied):
+                    occupied.append(span)
+                    tokens.append((span[0], span[1], "rel", 0))
+    tokens.sort(key=lambda item: item[0])
+    return tokens
+
+
+def _scan_role_cues(segment: str) -> list[tuple[int, int, str, bool]]:
+    """提取片段内全部日期角色词及其是否被否定修饰（如“还没签收”“未签收”“没收到”）。"""
+    found: list[tuple[int, int, str, bool]] = []
+    for role_name, role_re in _DATE_ROLE_CUES.items():
+        for match in role_re.finditer(segment):
+            prefix = segment[: match.start()].rstrip()
+            negated = bool(_NEGATED_DATE_ROLE_PREFIX_RE.search(prefix))
+            found.append((match.start(), match.end(), role_name, negated))
+    found.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    return found
+
+
 def _locate_date_clause(field: str, quote: str, value: str, text: str) -> str | None:
     """当日期 quote 仅因公历格式差异（2026-10-20↔2026年10月20日）或单日相对同义词（昨日↔昨天）
-    未逐字命中时，回落到同角色同日期的用户真实片段；严禁跨角色（下单充签收）或错配多日期分句。
+    未逐字命中时，按单 token 紧邻非否定角色锚定用户真实片段；严禁跨日期、跨角色或放行未签收。
     """
     q = (quote or "").strip()
     src = text or ""
@@ -341,59 +400,52 @@ def _locate_date_clause(field: str, quote: str, value: str, text: str) -> str | 
         return None
     q_dates = _extract_explicit_calendar_dates(q)
     q_rel = _extract_concrete_relative_days(q)
-    clauses = [c.strip() for c in _CLAUSE_BREAK_RE.split(src) if c.strip()]
     if len(q_dates) == 1:
-        target_d = q_dates[0]
-        hits: list[str] = []
-        for clause in clauses:
-            c_dates = _extract_explicit_calendar_dates(clause)
-            if target_d not in c_dates or not role_re.search(clause):
+        target_kind: str = "cal"
+        target_val: object = q_dates[0]
+    elif len(q_rel) == 1 and not q_dates and role_re.search(q):
+        target_kind = "rel"
+        target_val = q_rel[0][0]
+    else:
+        return None
+    # 若 quote 自身的角色词已被否定（如“还没签收”），不放宽匹配。
+    q_roles = _scan_role_cues(q)
+    if any(r == field and neg for _, _, r, neg in q_roles):
+        return None
+    hits: list[str] = []
+    for raw_clause in _CLAUSE_BREAK_RE.split(src):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+        tokens = _scan_clause_date_tokens(clause)
+        if not tokens:
+            continue
+        for idx, (tok_start, tok_end, kind, val) in enumerate(tokens):
+            if kind != target_kind or val != target_val:
                 continue
-            if len(c_dates) == 1:
-                hits.append(clause)
+            prev_end = tokens[idx - 1][1] if idx > 0 else 0
+            next_start = tokens[idx + 1][0] if idx + 1 < len(tokens) else len(clause)
+            right_seg = clause[tok_end : min(next_start, tok_end + 8)]
+            right_roles = _scan_role_cues(right_seg)
+            if right_roles:
+                r_start, r_end, r_name, r_neg = right_roles[0]
+                if r_name == field and not r_neg:
+                    hits.append(clause[tok_start : tok_end + r_end])
                 continue
-            # 同分句含多个公历日期时，仅当目标日期紧邻对应角色词才可匹配。
-            for match in _CALENDAR_DATE_RE.finditer(clause):
-                y_s = match.group("y1") or match.group("y2")
-                m_s = match.group("m1") or match.group("m2")
-                d_s = match.group("d1") or match.group("d2")
-                try:
-                    if date(int(y_s), int(m_s), int(d_s)) != target_d:
-                        continue
-                except ValueError:
-                    continue
-                window = clause[max(0, match.start() - 4) : min(len(clause), match.end() + 6)]
-                if role_re.search(window):
-                    hits.append(window.strip())
-                    break
-        if len(hits) == 1:
-            return hits[0]
-    if len(q_rel) == 1 and not q_dates and role_re.search(q):
-        target_off = q_rel[0][0]
-        hits = []
-        for clause in clauses:
-            if _VAGUE_DATE_RE.search(clause):
+            # 右侧无任何角色词时，仅在无前驱日期或存在明确前向连接词（于/为/是/：）时检查左侧角色。
+            left_seg = clause[prev_end:tok_start]
+            if prev_end > 0 and not _FORWARD_DATE_LINK_RE.search(left_seg):
                 continue
-            c_rel = _extract_concrete_relative_days(clause)
-            if not any(off == target_off for off, _ in c_rel) or not role_re.search(clause):
-                continue
-            if len(c_rel) == 1:
-                hits.append(clause)
-                continue
-            # 同分句含多个相对日（如“昨天签收今天提出”）须紧邻角色词，防误配“今天签收昨天提出”。
-            for off, tok in c_rel:
-                if off != target_off:
-                    continue
-                pos = clause.find(tok)
-                if pos == -1:
-                    continue
-                after = clause[pos : min(len(clause), pos + len(tok) + 4)]
-                role_hit = role_re.search(after)
-                if role_hit is not None:
-                    hits.append(after[: role_hit.end()])
-                    break
-        if len(hits) == 1:
-            return hits[0]
+            left_window_start = max(0, len(left_seg) - 8)
+            left_window = left_seg[left_window_start:]
+            left_roles = _scan_role_cues(left_window)
+            if left_roles:
+                l_start, _, l_name, l_neg = left_roles[-1]
+                if l_name == field and not l_neg:
+                    abs_start = prev_end + left_window_start + l_start
+                    hits.append(clause[abs_start:tok_end])
+    if len(hits) == 1:
+        return hits[0]
     return None
 
 

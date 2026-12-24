@@ -779,7 +779,42 @@ def test_r3_relative_date_synonym_and_month_day_inferred_year_stay_consistent(tm
     assert r1["return_reported_facts"]["receipt_date"]["quote"] == "昨天签收"
     assert r1["return_reported_facts"]["notice_date"]["quote"] == "今天提出"
 
-    # 2) 用户说“10月20日签收”，模型臆测“2026-10-20” -> 回退保存原文“10月20日签收”
+    # 2) 同分句重复相对词“昨天签收昨天提出”也能精准定位到“昨天提出”
+    g_dup, _ = _build_graph(
+        tmp_path,
+        db_name="r3_rel_dup.sqlite3",
+        responses=[
+            tool_call(
+                "handle_return",
+                {
+                    "order_id": KB_ORDER,
+                    "target_product_id": "KB-P-0004",
+                    "reason": "手感不喜欢",
+                    "turn_kind": "request",
+                    "reported_facts": [
+                        {
+                            "field": "receipt_date",
+                            "value": "昨日签收",
+                            "status": "explicit",
+                            "quote": "昨日签收",
+                        },
+                        {
+                            "field": "notice_date",
+                            "value": "昨日提出",
+                            "status": "explicit",
+                            "quote": "昨日提出",
+                        },
+                    ],
+                },
+            )
+        ],
+    )
+    r_dup = _say(g_dup, f"订单{KB_ORDER}键盘手感不喜欢想退货，昨天签收昨天提出。")
+    assert r_dup["return_stage"] == "awaiting_confirmation"
+    assert r_dup["return_reported_facts"]["receipt_date"]["quote"] == "昨天签收"
+    assert r_dup["return_reported_facts"]["notice_date"]["quote"] == "昨天提出"
+
+    # 3) 用户说“10月20日签收”，模型臆测“2026-10-20” -> 回退保存原文“10月20日签收”
     g2, _ = _build_graph(
         tmp_path,
         db_name="r3_md.sqlite3",
@@ -855,6 +890,71 @@ def test_r3_relative_date_synonym_and_month_day_inferred_year_stay_consistent(tm
                 "quote": "2026-10-18购买",
             },
             "购买时间",
+        ),
+        # 混合公历+相对日：下单日不得冒充签收日
+        (
+            f"订单{KB_ORDER}键盘手感不喜欢想退货，2026年10月20日下单昨天签收。",
+            {
+                "field": "receipt_date",
+                "value": "2026-10-20",
+                "status": "explicit",
+                "quote": "2026-10-20签收",
+            },
+            "签收时间",
+        ),
+        # 混合公历+相对日：今天提出不得冒充今日签收
+        (
+            f"订单{KB_ORDER}键盘手感不喜欢想退货，2026年10月20日签收今天提出。",
+            {
+                "field": "receipt_date",
+                "value": "今日签收",
+                "status": "explicit",
+                "quote": "今日签收",
+            },
+            "签收时间",
+        ),
+        # 紧邻双公历日期：不得用回看窗口把 10月20日的“签收”偷给 10月21日
+        (
+            f"订单{KB_ORDER}键盘手感不喜欢想退货，2026年10月20日签收2026年10月21日提出。",
+            {
+                "field": "receipt_date",
+                "value": "2026-10-21",
+                "status": "explicit",
+                "quote": "2026-10-21签收",
+            },
+            "签收时间",
+        ),
+        # 否定日期角色（还没签收 / 未签收 / 没收到）绝不能捏造签收日期
+        (
+            f"订单{KB_ORDER}键盘不想买了想退货，2026年10月20日下单还没签收。",
+            {
+                "field": "receipt_date",
+                "value": "2026-10-20",
+                "status": "explicit",
+                "quote": "2026-10-20签收",
+            },
+            "签收时间",
+        ),
+        (
+            f"订单{KB_ORDER}键盘不想买了想退货，昨天买了还没签收。",
+            {
+                "field": "receipt_date",
+                "value": "昨日签收",
+                "status": "explicit",
+                "quote": "昨日签收",
+            },
+            "签收时间",
+        ),
+        # 跨分句极性矛盾：“配件齐全，但修过一次”绝不能放行“配件齐全未维修”
+        (
+            f"订单{KB_ORDER}键盘手感不喜欢想退货，配件齐全，但修过一次。",
+            {
+                "field": "condition",
+                "value": "配件齐全未维修",
+                "status": "explicit",
+                "quote": "配件齐全未维修",
+            },
+            "商品状态",
         ),
     ],
 )
@@ -1087,6 +1187,36 @@ def test_r3_structured_clean_return_uses_fast_selector_while_risky_or_bare_keeps
                     "quote": "店铺承诺30天可退",
                 }
             ],
+        ),
+        # 8) 未被提取到 reported_facts 但出现在 original_statements 的中文超期/阻断词 -> 保持思考
+        SupportQuery(
+            category="keyboards",
+            task="return",
+            issue="退货规则与适用条件：用户报告：手感不喜欢",
+            reported_facts=[
+                {
+                    "field": "wear",
+                    "value": "配件齐全无磨损",
+                    "status": "explicit",
+                    "quote": "配件齐全无磨损",
+                }
+            ],
+            original_statements=["这把键盘签收十天前了，配件齐全无磨损，我想退货。"],
+        ),
+        # 9) 原话出现中文数字“八天/十五天”或未提取的“刻字定制” -> 保持思考模式
+        SupportQuery(
+            category="keyboards",
+            task="return",
+            issue="退货规则与适用条件：用户报告：手感不喜欢",
+            reported_facts=[
+                {
+                    "field": "receipt_date",
+                    "value": "昨天签收",
+                    "status": "explicit",
+                    "quote": "昨天签收",
+                }
+            ],
+            original_statements=["这把键盘是刻字定制款，昨天签收的，手感不喜欢想退货。"],
         ),
     ],
 )

@@ -509,6 +509,8 @@ _RETURN_CALENDAR_DATE_RE = re.compile(
 _RETURN_DISQUALIFIER_RE = re.compile(
     r"(?:超过|超|过了|已过|满|不止)\s*(?:7|七)\s*[天日]|"
     r"(?<!月)(?<!\d)(?:[89]|[1-9]\d+)\s*(?:天|日(?:前|了|以上))|"
+    r"(?<!月)(?:八|九|十[一二三四五六七八九]?|二十[一二三四五六七八九]?|三十一?)"
+    r"\s*(?:天|日(?:前|了|以上))|"
     r"半个月|两周|三周|一个月|几个月|半年|一年|两年|"
     r"(?:已|已经)(?:进行|完成)?激活|(?<!未)(?<!没)(?<!没有)激活(?:了|过)|"
     r"(?:已|已经)(?:进行|经过)?维修|(?<!未)(?<!没)(?<!没有)维修过|(?<!没)修过|"
@@ -562,12 +564,7 @@ def _can_use_fast_return_selector(query) -> bool:
     joined = " ".join(text_parts)
     if has_safety_risk_term(joined):
         return False
-    fact_texts = " ".join(
-        f"{f.get('value') or ''} {f.get('quote') or ''}" for f in facts
-    )
-    if _RETURN_DISQUALIFIER_RE.search(fact_texts) or _RETURN_DISQUALIFIER_RE.search(
-        str(getattr(query, "issue", "") or "")
-    ):
+    if _RETURN_DISQUALIFIER_RE.search(joined):
         return False
     by_field = {f.get("field"): str(f.get("value") or "") for f in facts}
     receipt_d = _extract_single_calendar_date(by_field.get("receipt_date", ""))
