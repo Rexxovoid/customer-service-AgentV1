@@ -908,3 +908,71 @@ def test_p1_7_connection_negation_variants_dual_mode_exclusion_and_relaxed_hard_
     assert impossible.action == "no_match_relaxed"
     assert impossible.candidates == []
     assert any("无线连接" in u and "有线连接" in u for u in impossible.unmet_constraints)
+
+
+def test_p1_4_and_p1_7_comma_contrast_clauses_preserve_wanted_brand_and_connection(recommender):
+    # 1) 连接方式逗号转折：“不要无线，有线就行” 绝不能把有线一并排除
+    conn_contrast_1 = recommender.recommend(
+        PresalesRecommendQuery(query_text="我想买个鼠标，不要无线，有线就行，预算100块。")
+    )
+    assert conn_contrast_1.action == "recommend"
+    assert conn_contrast_1.applied_constraints["connections"] == ["wired"]
+    assert conn_contrast_1.applied_constraints["excluded_connections"] == ["wireless"]
+    assert conn_contrast_1.candidates
+    for item in conn_contrast_1.candidates:
+        indexed = recommender.get_indexed(item.product_id)
+        assert indexed is not None
+        assert "wired" in indexed.connection_types
+        assert "wireless" not in indexed.connection_types
+
+    # 2) 连接方式后置否定逗号转折：“我要有线，无线不要”
+    conn_contrast_2 = parse_presales_constraints(
+        PresalesRecommendQuery(query_text="我要有线，无线不要，给我挑个鼠标"),
+        known_brands=recommender._known_brands,
+    )
+    assert conn_contrast_2.connections == ("wired",)
+    assert conn_contrast_2.excluded_connections == ("wireless",)
+
+    # 3) 品牌逗号转折：“不要罗技，雷蛇就行” / “不要罗技，索尼的可以”
+    brand_contrast_1 = parse_presales_constraints(
+        PresalesRecommendQuery(query_text="我想买个游戏鼠标，不要罗技，雷蛇就行"),
+        known_brands=recommender._known_brands,
+    )
+    assert brand_contrast_1.excluded_brand_keys == ("logitech",)
+    assert brand_contrast_1.brand_key == "razer"
+    razer_res = recommender.recommend(
+        PresalesRecommendQuery(query_text="我想买个游戏鼠标，不要罗技，雷蛇就行")
+    )
+    assert razer_res.action == "recommend"
+    assert razer_res.candidates
+    assert all(item.brand == "Razer" for item in razer_res.candidates)
+
+    brand_contrast_2 = parse_presales_constraints(
+        PresalesRecommendQuery(query_text="想买个降噪耳机，不要罗技，索尼的可以"),
+        known_brands=recommender._known_brands,
+    )
+    assert brand_contrast_2.excluded_brand_keys == ("logitech",)
+    assert brand_contrast_2.brand_key == "sony"
+
+    # 4) 品牌后置否定逗号转折：“我要雷蛇，罗技不要”
+    brand_contrast_3 = parse_presales_constraints(
+        PresalesRecommendQuery(query_text="我要雷蛇，罗技不要，推荐个鼠标"),
+        known_brands=recommender._known_brands,
+    )
+    assert brand_contrast_3.excluded_brand_keys == ("logitech",)
+    assert brand_contrast_3.brand_key == "razer"
+
+    # 5) 纯逗号品牌排除清单（句末/标点收尾）仍可同时排除多个品牌
+    comma_list_ex = parse_presales_constraints(
+        PresalesRecommendQuery(query_text="给我推荐个无线鼠标，不要罗技，雷蛇"),
+        known_brands=recommender._known_brands,
+    )
+    assert set(comma_list_ex.excluded_brand_keys) == {"logitech", "razer"}
+    assert comma_list_ex.brand_key is None
+
+    comma_list_mid = parse_presales_constraints(
+        PresalesRecommendQuery(query_text="不要罗技，雷蛇，预算300以内的无线鼠标"),
+        known_brands=recommender._known_brands,
+    )
+    assert set(comma_list_mid.excluded_brand_keys) == {"logitech", "razer"}
+    assert comma_list_mid.brand_key is None

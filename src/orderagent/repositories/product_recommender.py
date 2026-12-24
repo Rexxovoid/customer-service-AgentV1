@@ -933,7 +933,7 @@ _NEG_PREFIX_RE_PART = (
     r"(?<![a-z0-9])non-"
     r")"
 )
-_NEG_LIST_SEP_RE_PART = r"\s*(?:、|，|,|/|和|与|跟|或者|或|以及|及|\band\b|\bor\b)\s*"
+_NEG_LIST_SEP_STRICT_RE_PART = r"\s*(?:、|/|和|与|跟|或者|或|以及|及|\band\b|\bor\b)\s*"
 _NEG_POST_TRIGGER_RE_PART = (
     r"(?:除外|不要|不需要|别给我推荐|别推荐|别推|不推荐|不考虑|不想买|不喜欢|排除|不行|"
     r"(?<![a-z0-9])pass(?![a-z0-9]))"
@@ -998,15 +998,22 @@ def _extract_negated_brands(
 
     brand_unit = rf"(?:{'|'.join(pieces)})"
     brand_unit_re = re.compile(brand_unit, re.I)
-    brand_list = rf"{brand_unit}(?:{_NEG_LIST_SEP_RE_PART}{brand_unit})*"
+    strict_brand_list = rf"{brand_unit}(?:{_NEG_LIST_SEP_STRICT_RE_PART}{brand_unit})*"
+    comma_brand_list = rf"{strict_brand_list}(?:\s*[，,]\s*{strict_brand_list})+"
 
+    # 逗号串联多品牌仅在逗号列表以句末/标点/全否定收尾时生效，避免吞掉“不要罗技，雷蛇就行”等转折句。
     prefix_re = re.compile(
-        rf"{_NEG_PREFIX_RE_PART}\s*(?P<brands>{brand_list})"
-        r"(?:牌子?|品牌)?(?:以外|之外|除外)?(?:的|了)?",
+        rf"{_NEG_PREFIX_RE_PART}\s*(?:"
+        rf"(?P<brands_comma>{comma_brand_list})"
+        r"(?:牌子?|品牌)?(?:以外|之外|除外)?(?:的|了)?"
+        r"(?=$|[，,。！？!?;；]|都?(?:不要|不考虑|不行|排除|除外))|"
+        rf"(?P<brands_strict>{strict_brand_list})"
+        r"(?:牌子?|品牌)?(?:以外|之外|除外)?(?:的|了)?"
+        r")",
         re.I,
     )
     post_re = re.compile(
-        rf"(?P<brands>{brand_list})(?:的|牌子?|品牌)?\s*{_NEG_POST_TRIGGER_RE_PART}",
+        rf"(?P<brands>{strict_brand_list})(?:的|牌子?|品牌)?\s*{_NEG_POST_TRIGGER_RE_PART}",
         re.I,
     )
 
@@ -1022,7 +1029,7 @@ def _extract_negated_brands(
                 excluded.append(pair)
 
     for match in prefix_re.finditer(text):
-        collect_brands(match.group("brands"))
+        collect_brands(match.group("brands_comma") or match.group("brands_strict"))
         spans.append(match.span())
 
     masked = _mask_spans(text, spans)
@@ -1052,7 +1059,7 @@ def _build_connection_negation_patterns() -> tuple[
 
     conn_unit = rf"(?:{'|'.join(pieces)})"
     conn_unit_re = re.compile(conn_unit, re.I)
-    conn_list = rf"{conn_unit}(?:{_NEG_LIST_SEP_RE_PART}{conn_unit})*"
+    conn_list = rf"{conn_unit}(?:{_NEG_LIST_SEP_STRICT_RE_PART}{conn_unit})*"
 
     prefix_re = re.compile(
         rf"{_NEG_PREFIX_RE_PART}\s*(?P<conns>{conn_list})"
