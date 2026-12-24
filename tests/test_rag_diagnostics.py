@@ -339,7 +339,7 @@ def test_selection_budget_does_not_mutate_main_model(monkeypatch):
 
     monkeypatch.setattr(type(model), "with_structured_output", structured)
     RagflowKnowledge(settings, model)
-    assert model.max_tokens == 1200
+    assert model.max_tokens == 4096
     assert model.reasoning_effort is None
     assert not model.extra_body
     assert observed == [
