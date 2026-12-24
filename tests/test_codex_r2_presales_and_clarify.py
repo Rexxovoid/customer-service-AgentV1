@@ -483,6 +483,22 @@ def test_p2_7_connection_clarify_guards_for_steps_wireless_and_excluded_bluetoot
     )
     assert "蓝牙" in wl_q and "接收器" in wl_q and "有线" not in wl_q
 
+    # 4) 复合多维度缺项（如“连接方式和设备系统？”）未列举局部连接方式时保持原样，不丢失其他维度
+    multi_dim_q = "连接方式和设备系统？"
+    assert (
+        normalize_connection_clarification(
+            multi_dim_q, category="headphones", known_text="左耳无声"
+        )
+        == multi_dim_q
+    )
+    multi_model_q = "请补充设备型号和连接方式？"
+    assert (
+        normalize_connection_clarification(
+            multi_model_q, category="mice", known_text="鼠标左键失灵"
+        )
+        == multi_model_q
+    )
+
 
 def test_codex_r2_p2_7_e53_end_to_end_agent_and_presales_mouse_clarify(
     tmp_path, presales_tool: PresalesRecommendTool

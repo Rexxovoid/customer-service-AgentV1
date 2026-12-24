@@ -1291,6 +1291,9 @@ _CLARIFY_STEP_QUESTION_RE = re.compile(
     r"拔下|重插|插紧|直连|避开.{0,4}(?:扩展坞|集线器)",
     re.I,
 )
+_CLARIFY_OTHER_DIMENSION_RE = re.compile(
+    r"系统|操作系统|型号|品牌|单侧|双侧|单边|两边|哪边|哪一侧"
+)
 _USER_EXCLUDED_BLUETOOTH_RE = re.compile(
     r"(?:不是|非|并非|不用|没用|没有用|未用|不走|不连|没连|不支持|没有|无|排除)"
     r"(?:通过|用|连|接)?(?:的)?\s*(?:蓝牙|bluetooth)",
@@ -1326,12 +1329,16 @@ def normalize_connection_clarification(
         return text
     if _CLARIFY_STEP_QUESTION_RE.search(text) or extract_troubleshooting_actions(text):
         return text
+    has_mode_token = bool(_CLARIFY_CONN_MODE_TOKEN_RE.search(text))
+    if (
+        not force_connection_slot
+        and not has_mode_token
+        and _CLARIFY_OTHER_DIMENSION_RE.search(text)
+    ):
+        return text
     is_conn_question = force_connection_slot or (
         bool(_CLARIFY_CONN_INTENT_RE.search(text))
-        and (
-            bool(_CLARIFY_CONN_MODE_TOKEN_RE.search(text))
-            or any(k in text for k in ("连接方式", "怎么连", "如何连"))
-        )
+        and (has_mode_token or any(k in text for k in ("连接方式", "怎么连", "如何连")))
     )
     if not is_conn_question:
         return text
