@@ -1,7 +1,7 @@
 import json
 import re
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 from typing import Literal
 from urllib.parse import urlsplit
@@ -42,15 +42,305 @@ from orderagent.tools.support_tools import support_reply, transfer_support
 CST = timezone(timedelta(hours=8))
 
 _REASON_REPLACE_HARD_BLOCK_RE = re.compile(
-    r"(?:不要|别|不用|不必|并非|不是)(?:把)?(?:这次|本次)?(?:退货|申请)?原因(?:改|换|变更|修改)|"
+    r"(?:不要|别|不用|不必|并非|不是在?|暂时?不|先不|并没有|没打算|不打算)"
+    r"(?:把)?(?:这次|本次|该)?(?:退货|申请)?(?:原因|理由)?(?:改|换|变更|修改)|"
+    r"不(?:改|换|变更|修改)(?:这次|本次|该)?(?:退货|申请)?(?:原因|理由)|"
     r"(?:他说|她说|别人说|有人说|朋友说|引用|举例)"
 )
 _REASON_REPLACE_QUOTE_CHAR_RE = re.compile(r"[“”‘’「」『』\"']")
 _EXPLICIT_REASON_REPLACE_RE = re.compile(
-    r"(?:(?:退货|申请)?原因|理由)?(?:改为|改成|换成|换为|变更为|修改为|更改为|改写成)|"
+    r"(?:(?:退货|申请)?原因|理由)?(?:从[^，,。！？!?;；]{1,24})?"
+    r"(?:改为|改成|换成|换为|变更为|修改为|更改为|改写成)|"
     r"(?:修改|更改|变更|换一下|改一下)(?:这次|本次|该)?(?:申请|退货原因|原因)|"
-    r"(?:按|按照|用|以).{1,24}(?:这个原因|作为(?:新的?)?(?:退货)?原因|办理)"
+    r"(?:请)?(?:按|按照|用|以)[^，,。！？!?;；]{1,24}"
+    r"(?:这个原因|作为(?:新的?)?(?:退货)?原因|办理|处理|申请|核对)|"
+    r"(?:刚才的?|之前的?|原先的?)(?:退货)?(?:原因|理由)(?:说得?不准确|说错了|填错了|写错了)"
 )
+_BENIGN_SEP_RE = re.compile(r"[\s,，、；;：:]")
+_SENTENCE_BREAK_CHARS = frozenset("。！？!?\r\n")
+_DATE_FIELDS = frozenset({"purchase_date", "receipt_date", "notice_date"})
+_CALENDAR_DATE_RE = re.compile(
+    r"(?<!\d)(?P<y1>\d{4})\s*年\s*(?P<m1>\d{1,2})\s*月\s*(?P<d1>\d{1,2})\s*[日号]?|"
+    r"(?<!\d)(?P<y2>\d{4})[-/.](?P<m2>\d{1,2})[-/.](?P<d2>\d{1,2})(?!\d)"
+)
+_VAGUE_DATE_RE = re.compile(
+    r"前几天|前些天|前阵子|几天前|好几天|最近|不久前|大概|大约|左右|差不多|"
+    r"好像|似乎|可能|应该|记不清|不太记得|忘了|不确定|上周|上个月|半个月|几周|一阵子|之前|以前|早些时候"
+)
+_CONCRETE_RELATIVE_DAY_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"大前天"), -3),
+    (re.compile(r"前天|前日"), -2),
+    (re.compile(r"昨天|昨日"), -1),
+    (re.compile(r"今天|今日|当天|当日"), 0),
+    (re.compile(r"([1-7])\s*天前"), -100),  # 动态负偏移
+    (re.compile(r"签收后?第\s*([1-7])\s*[天日]"), -200),  # 签收后第N天
+)
+_JUST_RECEIVED_RE = re.compile(r"刚签收|刚收到")
+_FACT_DOMAIN_CUES: dict[str, re.Pattern[str]] = {
+    "condition": re.compile(
+        r"配件|包装|外观|完好|齐全|损坏|破损|划痕|污渍|磨损|维修|拆封|拆开|原装|完整|全新|功能|赠品|缺少|缺失"
+    ),
+    "wear": re.compile(r"磨损|划痕|磕碰|刮花|使用痕迹|痕迹|污渍|外观|完好|全新|成色|破损|损坏"),
+    "activation": re.compile(r"激活|绑定|注册|开机|配对|通电|使用过|未用|没用"),
+    "exception": re.compile(r"定制|定作|刻字|个性化|专属|特制|例外|无理由|拆封|不可退|不支持"),
+    "exception_acknowledgement": re.compile(
+        r"确认|例外|无理由|告知|提示|同意|勾选|协议|说明|不支持|不适用"
+    ),
+    "store_promise": re.compile(r"承诺|保证|答应|客服说|店铺|商家|包邮|延保|运费|质保|退换"),
+}
+_POLARITY_STEM_CHECKS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    # (negative_pattern, affirmative_pattern)
+    (
+        re.compile(r"(?:未|没|没有|未曾|无)(?:进行|任何|经过)?激活"),
+        re.compile(r"(?:已|已经)(?:进行|完成)?激活|激活(?:了|过)"),
+    ),
+    (
+        re.compile(
+            r"(?:无|未|没|没有)(?:外观|表面|明显|轻微|严重|任何){0,3}"
+            r"(?:磨损|划痕|磕碰|刮花|破损|损坏|痕迹)|完好(?:无损)?"
+        ),
+        re.compile(
+            r"(?:有|存在|出现|已|已经)(?:外观|表面|明显|轻微|严重|较多|一定){0,3}"
+            r"(?:磨损|划痕|磕碰|刮花|破损|损坏|痕迹)|"
+            r"(?<!无)(?<!未)(?<!没)(?<!没有)(?:轻微|明显|严重)(?:外观|表面)?"
+            r"(?:磨损|划痕|磕碰|刮花|破损|损坏)|"
+            r"(?:磨损|划痕|磕碰|刮花|破损|损坏)(?:明显|严重)"
+        ),
+    ),
+    (
+        re.compile(r"(?:不是|非|未|没|没有)(?:私人|个性化|专属|消费者)?(?:定制|定作)"),
+        re.compile(
+            r"(?:属于|是)(?:私人|个性化|专属|消费者)?(?:定制|定作)|"
+            r"(?<!不是)(?<!非)(?<!未)(?<!没)(?<!没有)(?:私人|个性化)?(?:定制|定作)(?:款|刻字|商品|版)|"
+            r"刻字定制"
+        ),
+    ),
+    (
+        re.compile(r"(?:未|没|没有|无)(?:进行|经过|任何)?维修|没修过"),
+        re.compile(r"(?:已|已经)(?:进行|经过)?维修|维修过|修过"),
+    ),
+    (
+        re.compile(r"(?:未|没|没有)(?:勾选|签字|明确)?确认"),
+        re.compile(
+            r"(?:已|已经)(?:勾选|签字|明确)?确认|确认(?:过|了)|"
+            r"(?<!未)(?<!没)(?<!没有)(?<!不)确认(?:不适用|例外)"
+        ),
+    ),
+    (
+        re.compile(r"配件(?:齐全|完整|都在|无缺|完好)"),
+        re.compile(r"(?:缺|缺少|缺失|少了|丢了|遗失).{0,4}配件|配件(?:缺失|不全|缺少|少了|不齐)"),
+    ),
+)
+
+
+def _find_quote_in_text(quote: str, text: str) -> str | None:
+    """在用户原文中查找逐字引用；仅容忍句内空白与逗号/顿号/分号等良性分隔符差异并返回真实原文切片。"""
+    q = (quote or "").strip()
+    src = text or ""
+    if not q or not src:
+        return None
+    if q in src:
+        return q
+    if any(ch in _SENTENCE_BREAK_CHARS for ch in q):
+        return None
+    q_core = _BENIGN_SEP_RE.sub("", q)
+    if not q_core:
+        return None
+    # 按句切分匹配，禁止跨越句号/问号/感叹号/换行拼接不同句子。
+    seg_start = 0
+    for idx, ch in enumerate(src + "\n"):
+        if ch not in _SENTENCE_BREAK_CHARS and idx < len(src):
+            continue
+        segment = src[seg_start:idx]
+        if segment:
+            chars: list[str] = []
+            positions: list[int] = []
+            for pos, sch in enumerate(segment):
+                if not _BENIGN_SEP_RE.fullmatch(sch):
+                    chars.append(sch)
+                    positions.append(seg_start + pos)
+            joined = "".join(chars)
+            hit = joined.find(q_core)
+            if hit != -1:
+                orig_start = positions[hit]
+                orig_end = positions[hit + len(q_core) - 1] + 1
+                return src[orig_start:orig_end]
+        seg_start = idx + 1
+    return None
+
+
+def _extract_explicit_calendar_dates(text: str) -> list[date]:
+    """仅解析显式公历年月日（ISO/斜杠/点分/中文年月日），不推算相对时间。"""
+    found: list[date] = []
+    for match in _CALENDAR_DATE_RE.finditer(text or ""):
+        y_s = match.group("y1") or match.group("y2")
+        m_s = match.group("m1") or match.group("m2")
+        d_s = match.group("d1") or match.group("d2")
+        try:
+            parsed = date(int(y_s), int(m_s), int(d_s))
+        except ValueError:
+            continue
+        if parsed not in found:
+            found.append(parsed)
+    return found
+
+
+def _extract_concrete_relative_days(text: str) -> list[tuple[int, str]]:
+    """提取明确单日相对日期（如昨日/昨天/今天/前天/N天前）及相对偏移，排除含模糊修饰语的表达。"""
+    src = (text or "").strip()
+    if not src or _VAGUE_DATE_RE.search(src):
+        return []
+    hits: list[tuple[int, str]] = []
+    occupied: list[tuple[int, int]] = []
+    for pattern, base_offset in _CONCRETE_RELATIVE_DAY_PATTERNS:
+        for match in pattern.finditer(src):
+            span = match.span()
+            if any(not (span[1] <= a or span[0] >= b) for a, b in occupied):
+                continue
+            if base_offset == -100:
+                offset = -int(match.group(1))
+            elif base_offset == -200:
+                offset = 100 + int(match.group(1))
+            else:
+                offset = base_offset
+            occupied.append(span)
+            hits.append((offset, match.group(0)))
+    if not hits:
+        just_match = _JUST_RECEIVED_RE.search(src)
+        if just_match is not None:
+            hits.append((0, just_match.group(0)))
+    return hits
+
+
+def _ground_date_fact(
+    raw_value: str, canonical_quote: str, input_status: str
+) -> tuple[bool, str, str, str | None]:
+    """对日期字段执行确定性原文校验与三层状态归一（明确公历 / 明确单日相对 / 模糊待澄清）。
+
+    返回 (valid, normalized_value, normalized_status, diagnostic_change)。
+    """
+    value_dates = _extract_explicit_calendar_dates(raw_value)
+    quote_dates = _extract_explicit_calendar_dates(canonical_quote)
+    quote_vague = bool(_VAGUE_DATE_RE.search(canonical_quote))
+    value_vague = bool(_VAGUE_DATE_RE.search(raw_value))
+    quote_rel = _extract_concrete_relative_days(canonical_quote)
+    value_rel = _extract_concrete_relative_days(raw_value)
+
+    # 1) 用户原文含明确公历日期
+    if quote_dates:
+        if len(value_dates) == 1:
+            if value_dates[0] in quote_dates:
+                norm_status = "conflict" if input_status == "conflict" else (
+                    "ambiguous" if (quote_vague or value_vague) else "explicit"
+                )
+                return True, value_dates[0].isoformat(), norm_status, None
+            return False, raw_value, input_status, "unsupported_value"
+        if len(quote_dates) == 1 and (
+            _find_quote_in_text(raw_value, canonical_quote) is not None
+            or input_status != "explicit"
+        ):
+            norm_status = "conflict" if input_status == "conflict" else (
+                "ambiguous" if (quote_vague or value_vague) else "explicit"
+            )
+            return True, quote_dates[0].isoformat(), norm_status, None
+        if input_status == "explicit":
+            return False, raw_value, input_status, "unsupported_value"
+
+    # 2) 用户原文无公历日期，但模型输出了公历日期：
+    #    - 若原文为明确单日相对日期（如“昨日签收”），绝不采信模型推算ISO，回退保存用户原文；
+    #    - 否则（如“购买不到七天”捏造签收日期）严格拒绝 UNSUPPORTED_USER_FACT。
+    if value_dates and not quote_dates:
+        if quote_rel and not quote_vague:
+            norm_status = "conflict" if input_status == "conflict" else "explicit"
+            return True, canonical_quote, norm_status, "reverted_inferred_date_to_quote"
+        return False, raw_value, input_status, "unsupported_value"
+
+    # 3) 明确单日相对日期（如昨日签收/昨天签收/今天提出/前天）：不推算ISO，但状态确定为explicit。
+    if quote_rel and not quote_vague:
+        quote_offsets = {off for off, _ in quote_rel}
+        if value_rel and not any(off in quote_offsets for off, _ in value_rel):
+            return False, raw_value, input_status, "unsupported_value"
+        matched_span = _find_quote_in_text(raw_value, canonical_quote)
+        if matched_span is not None:
+            resolved_val = matched_span
+        elif value_rel:
+            resolved_val = next(
+                (tok for off, tok in quote_rel if any(v_off == off for v_off, _ in value_rel)),
+                canonical_quote,
+            )
+        elif input_status != "explicit":
+            resolved_val = raw_value or canonical_quote
+        else:
+            return False, raw_value, input_status, "unsupported_value"
+        norm_status = "conflict" if input_status == "conflict" else (
+            "ambiguous" if value_vague else "explicit"
+        )
+        return True, resolved_val, norm_status, None
+
+    # 4) 模糊日期（如“前几天”“最近”“大概一周前”）：一律确定性归为 ambiguous（除明确 conflict 外）。
+    if quote_vague or value_vague:
+        if input_status == "explicit":
+            matched_span = _find_quote_in_text(raw_value, canonical_quote)
+            if matched_span is None:
+                return False, raw_value, input_status, "unsupported_value"
+            raw_value = matched_span
+        norm_status = "conflict" if input_status == "conflict" else "ambiguous"
+        return True, raw_value or canonical_quote, norm_status, None
+
+    # 5) 其余日期文本：沿用原文子串核验。
+    if input_status == "explicit":
+        matched_span = _find_quote_in_text(raw_value, canonical_quote)
+        if matched_span is None:
+            return False, raw_value, input_status, "unsupported_value"
+        return True, matched_span, input_status, None
+    return True, raw_value, input_status, None
+
+
+def _date_values_equivalent(before_val: str, after_val: str) -> bool:
+    """判断同一日期字段前后两值是否等价（如 2026年10月20日==2026-10-20，昨日签收==昨天签收）。"""
+    if before_val == after_val:
+        return True
+    b_dates = _extract_explicit_calendar_dates(before_val)
+    a_dates = _extract_explicit_calendar_dates(after_val)
+    if len(b_dates) == 1 and len(a_dates) == 1:
+        return b_dates[0] == a_dates[0]
+    b_rel = _extract_concrete_relative_days(before_val)
+    a_rel = _extract_concrete_relative_days(after_val)
+    if len(b_rel) == 1 and len(a_rel) == 1 and not b_dates and not a_dates:
+        return b_rel[0][0] == a_rel[0][0]
+    return False
+
+
+def _polarity_contradicts(value: str, quote: str) -> bool:
+    """检查模型提炼的 value 是否与用户原文 quote 在关键状态极性上相反。"""
+    for neg_re, aff_re in _POLARITY_STEM_CHECKS:
+        v_neg = bool(neg_re.search(value))
+        v_aff = bool(aff_re.search(value))
+        q_neg = bool(neg_re.search(quote))
+        q_aff = bool(aff_re.search(quote))
+        if v_neg and q_aff and not q_neg:
+            return True
+        if v_aff and q_neg and not q_aff:
+            return True
+    return False
+
+
+def _ground_descriptive_fact(field: str, raw_value: str, canonical_quote: str) -> str | None:
+    """在 quote 已通过逐字核验的前提下，容忍模型对条件类字段的同义简写，统一落盘用户真实原文。
+
+    严格拒绝无领域相关线索或极性相反的编造值，绝不弱化防编造边界。
+    """
+    matched = _find_quote_in_text(raw_value, canonical_quote)
+    if matched is not None:
+        return matched
+    cue = _FACT_DOMAIN_CUES.get(field)
+    if cue is None:
+        return None
+    if not cue.search(canonical_quote):
+        return None
+    if _polarity_contradicts(raw_value, canonical_quote):
+        return None
+    return canonical_quote
 
 
 def _resolve_reason_update_quote(latest_user: str, reason: str, reason_quote: str) -> str | None:
@@ -60,16 +350,18 @@ def _resolve_reason_update_quote(latest_user: str, reason: str, reason_quote: st
     quote = (reason_quote or "").strip()
     if not src or not new_reason or _REASON_REPLACE_HARD_BLOCK_RE.search(src):
         return None
-    if quote and quote in src and new_reason in quote:
-        return quote
-    if new_reason not in src or _REASON_REPLACE_QUOTE_CHAR_RE.search(src):
+    canonical_quote = _find_quote_in_text(quote, src) if quote else None
+    canonical_reason = _find_quote_in_text(new_reason, src)
+    if canonical_quote and _find_quote_in_text(new_reason, canonical_quote):
+        return canonical_quote
+    if not canonical_reason or _REASON_REPLACE_QUOTE_CHAR_RE.search(src):
         return None
-    if quote and quote in src:
-        q_idx = src.find(quote)
-        r_idx = src.find(new_reason)
+    if canonical_quote:
+        q_idx = src.find(canonical_quote)
+        r_idx = src.find(canonical_reason)
         if q_idx != -1 and r_idx != -1:
             start = min(q_idx, r_idx)
-            end = max(q_idx + len(quote), r_idx + len(new_reason))
+            end = max(q_idx + len(canonical_quote), r_idx + len(canonical_reason))
             span = src[start:end]
             if _EXPLICIT_REASON_REPLACE_RE.search(span) or _EXPLICIT_REASON_REPLACE_RE.search(src):
                 return span[:500]
@@ -79,7 +371,7 @@ def _resolve_reason_update_quote(latest_user: str, reason: str, reason_quote: st
         segments = [
             seg.strip() for seg in re.split(r"[：:，,。！？!?;；\s]+", quote) if seg.strip()
         ]
-        if not segments or not any(seg in src for seg in segments):
+        if not segments or not any(_find_quote_in_text(seg, src) for seg in segments):
             return None
     return src[:500]
 
@@ -292,13 +584,55 @@ def create_return_tool(
             False if switching or new_issue else state.get("return_reason_update_pending", False)
         )
         reason_replaced_this_turn = False
-        if args.reason_update == "keep" and args.reason_quote and args.reason_quote in latest_user:
+        previous_reason = state.get("return_reason", "")
+        effective_reason_update = args.reason_update
+        effective_new_reason = args.reason
+        # 当本轮原文明确要求更换退货原因（且无否定/引用阻断），即使模型传了 uncertain/keep，
+        # 也按代码确定性识别为明确替换，避免反复陷入关系澄清死循环。
+        if (
+            latest
+            and not switching
+            and not new_issue
+            and state.get("return_has_request")
+            and effective_reason_update in {"uncertain", "keep"}
+            and not confirmation_attempt
+            and _EXPLICIT_REASON_REPLACE_RE.search(latest_user)
+            and not _REASON_REPLACE_HARD_BLOCK_RE.search(latest_user)
+            and not _REASON_REPLACE_QUOTE_CHAR_RE.search(latest_user)
+        ):
+            candidate_reason = args.reason.strip()
+            if (not candidate_reason or candidate_reason == previous_reason) and (
+                effective_reason_update == "uncertain"
+            ):
+                latest_symptoms = [
+                    f.value.strip()
+                    for f in args.reported_facts
+                    if f.field == "symptom"
+                    and f.value.strip()
+                    and f.value.strip() != previous_reason
+                    and _find_quote_in_text(f.value.strip(), latest_user)
+                ]
+                if len(latest_symptoms) == 1:
+                    candidate_reason = latest_symptoms[0]
+            if (
+                candidate_reason
+                and candidate_reason != previous_reason
+                and _resolve_reason_update_quote(latest_user, candidate_reason, args.reason_quote)
+            ):
+                effective_reason_update = "replace"
+                effective_new_reason = candidate_reason
+
+        if (
+            effective_reason_update == "keep"
+            and args.reason_quote
+            and _find_quote_in_text(args.reason_quote, latest_user)
+        ):
             pending_reason = False
-        if args.reason_update == "uncertain":
+        if effective_reason_update == "uncertain":
             pending_reason = True
-        elif args.reason_update == "replace":
+        elif effective_reason_update == "replace":
             resolved_reason_quote = (
-                _resolve_reason_update_quote(latest_user, args.reason, args.reason_quote)
+                _resolve_reason_update_quote(latest_user, effective_new_reason, args.reason_quote)
                 if latest
                 else None
             )
@@ -306,8 +640,8 @@ def create_return_tool(
                 reason_event = {
                     "kind": "reason_update",
                     "order_id": current_order,
-                    "before": state.get("return_reason", ""),
-                    "after": args.reason,
+                    "before": previous_reason,
+                    "after": effective_new_reason,
                     "quote": resolved_reason_quote,
                     "message_id": latest.id,
                     "source": "user_statement",
@@ -316,11 +650,11 @@ def create_return_tool(
                 if not any(
                     event.get("kind") == "reason_update"
                     and event.get("message_id") == latest.id
-                    and event.get("after") == args.reason
+                    and event.get("after") == effective_new_reason
                     for event in information_history
                 ):
                     information_history.append(reason_event)
-                current_reason = args.reason
+                current_reason = effective_new_reason
                 update["return_reason"] = current_reason
                 pending_reason = False
                 reason_replaced_this_turn = True
@@ -328,12 +662,42 @@ def create_return_tool(
                 invalid_fact = True
                 pending_reason = True
                 fact_diagnostics.append({"field": "reason", "change": "unsupported_reason_update"})
+        owned_order_for_facts = (
+            repository.find_owned(current_order, runtime.context.user_id)
+            if current_order and isinstance(runtime.context, ToolContext)
+            else None
+        )
+        owned_model_tokens = (
+            {
+                token.strip().casefold()
+                for item in owned_order_for_facts.items
+                for token in (item.model, item.product_id, item.name)
+                if token and token.strip()
+            }
+            if owned_order_for_facts is not None
+            else set()
+        )
         new_pending_fields: set[str] = set()
         for fact in args.reported_facts:
-            source = next(
-                (m for m in reversed(user_messages) if fact.quote and fact.quote in m.text), None
-            )
-            if source is None:
+            source = None
+            canonical_quote = None
+            for msg in reversed(user_messages):
+                matched_quote = _find_quote_in_text(fact.quote, msg.text)
+                if matched_quote is not None:
+                    source = msg
+                    canonical_quote = matched_quote
+                    break
+            if source is None or canonical_quote is None:
+                # 若模型在先调用 query_order 后误把本人可信订单中的已知商品型号塞入 reported_facts，
+                # 跳过该冗余项（不伪造用户陈述，也不因可信订单型号误报 UNSUPPORTED_USER_FACT）。
+                if (
+                    fact.field == "product_model"
+                    and fact.value.strip().casefold() in owned_model_tokens
+                ):
+                    fact_diagnostics.append(
+                        {"field": "product_model", "change": "skipped_trusted_order_model"}
+                    )
+                    continue
                 invalid_fact = True
                 fact_diagnostics.append({"field": fact.field, "change": "unsupported_quote"})
                 continue
@@ -344,7 +708,7 @@ def create_return_tool(
                 and previous_fact
                 and previous_fact.get("status") == "explicit"
                 and fact.value == previous_fact.get("value")
-                and fact.value not in fact.quote
+                and fact.value not in canonical_quote
                 and current_reason == state.get("return_reason")
                 and previous_fact.get("quote")
                 and fact.value in previous_fact["quote"]
@@ -355,15 +719,67 @@ def create_return_tool(
                 fact_diagnostics.append({"field": "symptom", "change": "reused_supported_symptom"})
                 continue
             raw_value = fact.value
+            normalized_status = fact.status
             search_description = fact.normalized_description if fact.field == "symptom" else ""
-            if fact.field == "symptom" and fact.value and fact.value not in fact.quote:
+            if fact.field == "symptom" and fact.value and not _find_quote_in_text(
+                fact.value, canonical_quote
+            ):
                 # 兼容旧症状参数：原文仍用quote，概括只作为检索提示，不用于条件绑定。
-                raw_value = fact.quote
+                raw_value = canonical_quote
                 search_description = search_description or fact.value
-            if fact.status == "explicit" and (not raw_value or raw_value not in fact.quote):
-                invalid_fact = True
-                fact_diagnostics.append({"field": fact.field, "change": "unsupported_value"})
-                continue
+            elif fact.field in _DATE_FIELDS:
+                ok_date, raw_value, normalized_status, date_diag = _ground_date_fact(
+                    raw_value, canonical_quote, fact.status
+                )
+                if date_diag:
+                    fact_diagnostics.append({"field": fact.field, "change": date_diag})
+                if not ok_date:
+                    invalid_fact = True
+                    continue
+            elif fact.status == "explicit":
+                if not raw_value:
+                    invalid_fact = True
+                    fact_diagnostics.append({"field": fact.field, "change": "unsupported_value"})
+                    continue
+                if fact.field == "product_model":
+                    matched_model = _find_quote_in_text(raw_value, canonical_quote)
+                    if matched_model is None:
+                        if raw_value.strip().casefold() in owned_model_tokens:
+                            fact_diagnostics.append(
+                                {
+                                    "field": "product_model",
+                                    "change": "skipped_trusted_order_model",
+                                }
+                            )
+                            continue
+                        invalid_fact = True
+                        fact_diagnostics.append(
+                            {"field": fact.field, "change": "unsupported_value"}
+                        )
+                        continue
+                    raw_value = matched_model
+                elif fact.field in _FACT_DOMAIN_CUES:
+                    grounded = _ground_descriptive_fact(fact.field, raw_value, canonical_quote)
+                    if grounded is None:
+                        invalid_fact = True
+                        fact_diagnostics.append(
+                            {"field": fact.field, "change": "unsupported_value"}
+                        )
+                        continue
+                    if grounded != raw_value:
+                        fact_diagnostics.append(
+                            {"field": fact.field, "change": "grounded_to_quote"}
+                        )
+                    raw_value = grounded
+                else:
+                    matched_val = _find_quote_in_text(raw_value, canonical_quote)
+                    if matched_val is None:
+                        invalid_fact = True
+                        fact_diagnostics.append(
+                            {"field": fact.field, "change": "unsupported_value"}
+                        )
+                        continue
+                    raw_value = matched_val
             # 症状可共存；仅显式纠正选择旧陈述，不以新旧字符串不同判症状冲突。
             fact_key = (
                 "other:" + sha256(raw_value.encode("utf-8")).hexdigest()[:24]
@@ -371,45 +787,89 @@ def create_return_tool(
                 else fact.field
             )
             same_field = [(k, v) for k, v in facts.items() if v.get("field") == fact.field]
+            effective_relation = fact.relation
             if fact.field == "symptom":
                 matches = [(k, v) for k, v in same_field if v.get("value") == raw_value]
-                if fact.relation == "correction":
-                    if not same_field and source is latest and not fact.replaces_quote:
+                if (
+                    effective_relation == "uncertain"
+                    and reason_replaced_this_turn
+                    and source is latest
+                ):
+                    if (
+                        raw_value == current_reason
+                        or raw_value in current_reason
+                        or current_reason in raw_value
+                    ):
+                        effective_relation = "correction" if len(same_field) <= 1 else "supplement"
+                if effective_relation == "correction":
+                    if not same_field and source is latest and (
+                        not fact.replaces_quote
+                        or reason_replaced_this_turn
+                        or fact.replaces_quote in previous_reason
+                        or previous_reason in fact.replaces_quote
+                    ):
                         matches = []
                     else:
-                        matches = [
-                            (k, v)
-                            for k, v in same_field
-                            if not fact.replaces_quote or v.get("quote") == fact.replaces_quote
-                        ]
+                        if fact.replaces_quote:
+                            matches = [
+                                (k, v)
+                                for k, v in same_field
+                                if v.get("quote") == fact.replaces_quote
+                            ]
+                            if not matches:
+                                matches = [
+                                    (k, v)
+                                    for k, v in same_field
+                                    if v.get("value") == fact.replaces_quote
+                                    or fact.replaces_quote in (v.get("quote") or "")
+                                    or (v.get("quote") or "") in fact.replaces_quote
+                                ]
+                        else:
+                            matches = list(same_field)
+                            if len(matches) > 1 and reason_replaced_this_turn and previous_reason:
+                                prev_matches = [
+                                    (k, v)
+                                    for k, v in same_field
+                                    if v.get("value") == previous_reason
+                                    or previous_reason in (v.get("quote") or "")
+                                ]
+                                if len(prev_matches) == 1:
+                                    matches = prev_matches
                         if source is not latest or len(matches) != 1:
-                            pending_information[fact.field] = {
-                                "reason": "correction_target_uncertain"
-                            }
-                            new_pending_fields.add(fact.field)
-                            fact_diagnostics.append(
-                                {"field": "symptom", "change": "correction_target_uncertain"}
-                            )
-                            continue
+                            if reason_replaced_this_turn and source is latest:
+                                # 本轮已明确更换核心退货原因，新症状不阻塞原因更新，按共存记录。
+                                matches = [
+                                    (k, v) for k, v in same_field if v.get("value") == raw_value
+                                ]
+                                effective_relation = "supplement"
+                            else:
+                                pending_information[fact.field] = {
+                                    "reason": "correction_target_uncertain"
+                                }
+                                new_pending_fields.add(fact.field)
+                                fact_diagnostics.append(
+                                    {"field": "symptom", "change": "correction_target_uncertain"}
+                                )
+                                continue
                 if matches:
                     fact_key = matches[0][0]
                 elif same_field:
                     fact_key = "symptom:" + sha256(raw_value.encode("utf-8")).hexdigest()[:24]
             previous_fact = facts.get(fact_key)
-            if fact.relation == "uncertain":
+            if effective_relation == "uncertain":
                 pending_information[fact.field] = {"reason": "information_relation_uncertain"}
                 new_pending_fields.add(fact.field)
                 fact_diagnostics.append(
                     {"field": fact.field, "change": "information_relation_uncertain"}
                 )
                 continue
-            correction = fact.relation == "correction" and source is latest
+            correction = effective_relation == "correction" and source is latest
             if source is latest:
                 pending_information.pop(fact.field, None)
             if (
                 previous_fact
                 and previous_fact.get("status") in {"ambiguous", "conflict"}
-                and fact.status == "explicit"
+                and normalized_status == "explicit"
                 and source is not latest
             ):
                 fact_diagnostics.append(
@@ -422,7 +882,10 @@ def create_return_tool(
                 continue
             facts[fact_key] = {
                 **fact.model_dump(),
+                "quote": canonical_quote,
                 "value": raw_value,
+                "status": normalized_status,
+                "relation": effective_relation,
                 "normalized_description": search_description,
                 "source": "user_statement",
                 "message_id": source.id,
@@ -432,27 +895,28 @@ def create_return_tool(
                 fact.field not in {"other", "symptom"}
                 and previous_fact
                 and previous_fact["status"] == "explicit"
-                and fact.status == "explicit"
+                and normalized_status == "explicit"
                 and previous_fact["value"] != raw_value
+                and not (
+                    fact.field in _DATE_FIELDS
+                    and _date_values_equivalent(previous_fact["value"], raw_value)
+                )
                 and not correction
             ):
-                # 非同文不等于语义矛盾：保留两个陈述，默认待澄清；不同ISO日期可确定不一致。
+                # 非同文不等于语义矛盾：保留两个陈述，默认待澄清；不同明确公历日期可确定不一致。
                 facts[fact_key]["status"] = "ambiguous"
-                if fact.field in {"purchase_date", "receipt_date", "notice_date"}:
-                    try:
-                        before_date = datetime.strptime(previous_fact["value"], "%Y-%m-%d").date()
-                        after_date = datetime.strptime(raw_value, "%Y-%m-%d").date()
-                        if before_date != after_date:
-                            facts[fact_key]["status"] = "conflict"
-                    except ValueError:
-                        pass
+                if fact.field in _DATE_FIELDS:
+                    b_dates = _extract_explicit_calendar_dates(previous_fact["value"])
+                    a_dates = _extract_explicit_calendar_dates(raw_value)
+                    if len(b_dates) == 1 and len(a_dates) == 1 and b_dates[0] != a_dates[0]:
+                        facts[fact_key]["status"] = "conflict"
                 facts[fact_key]["previous_value"] = previous_fact["value"]
             if source is latest:
                 history_event = {
                     "kind": "fact",
                     "order_id": current_order,
                     "field": fact.field,
-                    "relation": fact.relation,
+                    "relation": effective_relation,
                     "before": previous_fact,
                     "after": dict(facts[fact_key]),
                     "message_id": source.id,
@@ -481,7 +945,12 @@ def create_return_tool(
         statements = (
             [] if switching or new_issue else list(state.get("return_original_statements", []))
         )
-        if latest_user and (not statements or statements[-1] != latest_user):
+        is_exact_confirm_cmd = bool(
+            current_order and normalized_confirmation == f"确认退货 {current_order}"
+        )
+        if latest_user and not is_exact_confirm_cmd and (
+            not statements or statements[-1] != latest_user
+        ):
             statements.append(latest_user)
         target = args.target_product_id or (
             "" if switching else state.get("return_target_product_id", "")
@@ -802,15 +1271,19 @@ def create_return_tool(
                 "collecting",
                 missing_fields=uncertain,
             )
-        # 只对用户逐字提供的ISO日期做确定性一致性检查；不把模糊自然语言换算为日期。
-        dates = {}
+        # 对公历日期（含中文年月日）与明确单日相对日期做确定性一致性检查；不把相对时间换算为ISO。
+        dates: dict[str, date] = {}
+        rel_offsets: dict[str, int] = {}
         for key in ("purchase_date", "receipt_date", "notice_date"):
             fact = facts.get(key)
             if fact and fact["status"] == "explicit":
-                try:
-                    dates[key] = datetime.strptime(fact["value"], "%Y-%m-%d").date()
-                except ValueError:
-                    pass
+                parsed_dates = _extract_explicit_calendar_dates(fact["value"])
+                if len(parsed_dates) == 1:
+                    dates[key] = parsed_dates[0]
+                else:
+                    parsed_rel = _extract_concrete_relative_days(fact["value"])
+                    if len(parsed_rel) == 1 and parsed_rel[0][0] <= 0:
+                        rel_offsets[key] = parsed_rel[0][0]
         date_conflict = any(value > now.date() for value in dates.values())
         date_conflict = (
             date_conflict
@@ -823,6 +1296,16 @@ def create_return_tool(
                 "receipt_date" in dates
                 and "notice_date" in dates
                 and dates["receipt_date"] > dates["notice_date"]
+            )
+            or (
+                "purchase_date" in rel_offsets
+                and "receipt_date" in rel_offsets
+                and rel_offsets["purchase_date"] > rel_offsets["receipt_date"]
+            )
+            or (
+                "receipt_date" in rel_offsets
+                and "notice_date" in rel_offsets
+                and rel_offsets["receipt_date"] > rel_offsets["notice_date"]
             )
         )
         if date_conflict:
@@ -892,6 +1375,14 @@ def create_return_tool(
                     "awaiting_confirmation",
                     code="RETURN_CONFIRMATION_INVALID",
                 )
+            if args.turn_kind == "progress" and state.get("return_rule_source"):
+                return finish(
+                    f"当前待确认退货申请：订单 {current_order} 的商品 {target}，"
+                    f"退货原因：{current_reason}。"
+                    f"\n如确认，请单独回复以下指令：\n确认退货 {current_order}"
+                    "\n目前仅登记待确认引导，未生成链接或提交申请，仍未完成售后；如不退货可直接说明。",
+                    "awaiting_confirmation",
+                )
         if entry["count"] >= AUTO_HANDOFF_FROM or prior_stage == "handoff":
             return handoff()
         confirmed = (
@@ -931,7 +1422,17 @@ def create_return_tool(
                             {
                                 key: value
                                 for key, value in fact.items()
-                                if key != "normalized_description"
+                                if key
+                                in {
+                                    "field",
+                                    "value",
+                                    "status",
+                                    "quote",
+                                    "relation",
+                                    "source",
+                                    "verified",
+                                    "previous_value",
+                                }
                             }
                             for fact in facts.values()
                         ],
@@ -939,6 +1440,7 @@ def create_return_tool(
                             fact.get("normalized_description", "")
                             for fact in facts.values()
                             if fact["field"] == "symptom"
+                            and fact.get("normalized_description")
                         )[:500],
                         original_statements=list(
                             dict.fromkeys(

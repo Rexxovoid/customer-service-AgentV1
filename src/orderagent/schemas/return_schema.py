@@ -42,10 +42,13 @@ class ReturnQuery(BaseModel):
     ] = "request"
     reported_facts: list[ReportedFact] = Field(default_factory=list, max_length=20)
     reason_update: Literal["keep", "replace", "uncertain"] = Field(
-        default="keep", description="保持申请原因、明确修改或关系待澄清；不等于执行确认"
+        default="keep",
+        description="保持申请原因(keep)、用户明确改原因(replace)或关系不明(uncertain)；补症状不改原因用keep",
     )
     reason_quote: str = Field(
-        default="", max_length=500, description="本轮修改/澄清申请意图的逐字原文；replace须含新原因"
+        default="",
+        max_length=500,
+        description="本轮修改/澄清申请意图的逐字原文；replace须含修改意图与新原因",
     )
 
 
