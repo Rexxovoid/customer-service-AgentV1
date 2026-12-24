@@ -1,3 +1,5 @@
+import html
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -8,6 +10,32 @@ DEFAULT_UNKNOWN_SPECS_NOTICE = "当前售价、库存及未记载参数如DPI/�
 CATALOG_PRICE_AND_STOCK_NOTICE = (
     "商品资料来自2016年历史目录，所列价格均为2016年历史参考价，非当前售价；"
     "当前售价、库存及未记载参数均未知。"
+)
+HeadphoneFormFactor = Literal["in_ear", "earbud", "on_ear", "over_ear"]
+UNRECORDED_HEADPHONE_FORM_FACTOR_NOTICE = "佩戴方式未在原目录明确记载，无法确认"
+
+_RE_FORM_DESC_CLAUSE = re.compile(r"(?:&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z]+);|[^;\r\n])+")
+_RE_FORM_IN_EAR_LITERAL = re.compile(r"\bin[\s-]ear\b", re.I)
+_RE_FORM_IN_EAR = re.compile(r"\bin[\s-]ear\b|ear\s+tips|ear\s+sleeves", re.I)
+_RE_FORM_EARBUD = re.compile(r"\bearbud(?:s)?\b", re.I)
+_RE_FORM_OVER_EAR_LITERAL = re.compile(
+    r"\bover[\s-](?:the[\s-])?ear\b(?!\s*(?:hooks?|loops?|clips?))", re.I
+)
+_RE_FORM_OVER_EAR = re.compile(
+    r"\bover[\s-](?:the[\s-])?ear\b(?!\s*(?:hooks?|loops?|clips?))|"
+    r"\bcircumaural\b|\baround[\s-]ear\b",
+    re.I,
+)
+_RE_FORM_ON_EAR_LITERAL = re.compile(
+    r"\bon[\s-](?:the[\s-])?ear\b"
+    r"(?!\s*(?:controls?|buttons?|volume|audio\s+controls?|touch|dial|switch))",
+    re.I,
+)
+_RE_FORM_ON_EAR = re.compile(
+    r"\bon[\s-](?:the[\s-])?ear\b"
+    r"(?!\s*(?:controls?|buttons?|volume|audio\s+controls?|touch|dial|switch))|"
+    r"\bsupra[\s-]aural\b",
+    re.I,
 )
 
 
@@ -89,6 +117,130 @@ class StoredProduct(BaseModel):
     # 供售前推荐引擎建立结构化索引使用；序列化给既有 query_products 时默认排除，保持 100% 向后兼容。
     source_categories: list[str] = Field(default_factory=list, exclude=True)
     historical_price: HistoricalPrice | None = Field(default=None, exclude=True)
+
+
+def _dedup_quotes(items: list[str], limit: int = 3) -> tuple[str, ...]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+            if len(result) >= limit:
+                break
+    return tuple(result)
+
+
+def resolve_headphone_form_factor(
+    product: StoredProduct,
+) -> tuple[HeadphoneFormFactor | None, str | None, tuple[str, ...]]:
+    """严格基于原目录叶类目、商品名、描述与证据分组解析耳机佩戴方式，杜绝入耳式误标头戴式。
+
+    非耳机品类返回 (None, None, ())；耳机若原目录未明确标注佩戴方式，返回
+    (None, UNRECORDED_HEADPHONE_FORM_FACTOR_NOTICE, ())。所有 evidence 均为原文逐字子串。
+    """
+    if product.category != "headphones":
+        return None, None, ()
+
+    clauses: list[str] = []
+    seen_clauses: set[str] = set()
+    for match in _RE_FORM_DESC_CLAUSE.finditer(product.description):
+        piece = match.group(0).strip()
+        if piece and piece not in seen_clauses:
+            seen_clauses.add(piece)
+            clauses.append(piece)
+
+    primary_sources: list[tuple[str, str]] = [(c, html.unescape(c)) for c in clauses]
+    clause_norms = {c.rstrip(";").casefold() for c in clauses}
+    for group in product.evidence_groups.values():
+        for snippet in group.evidence:
+            cleaned = snippet.strip()
+            if cleaned and cleaned.rstrip(";").casefold() not in clause_norms:
+                clause_norms.add(cleaned.rstrip(";").casefold())
+                primary_sources.append((cleaned, html.unescape(cleaned)))
+
+    name_sources: list[tuple[str, str]] = []
+    seen_name: set[str] = set()
+    for part in re.split(r"\s+-\s+|:\s+", product.name):
+        piece = part.strip()
+        if piece and piece not in seen_name:
+            seen_name.add(piece)
+            name_sources.append((piece, html.unescape(piece)))
+    if not name_sources and product.name.strip():
+        stripped = product.name.strip()
+        name_sources.append((stripped, html.unescape(stripped)))
+
+    def collect_matches(pattern: re.Pattern[str]) -> list[str]:
+        hits: list[str] = []
+        for raw, unescaped in primary_sources:
+            if pattern.search(unescaped) and raw not in hits:
+                hits.append(raw)
+        if not hits:
+            for raw, unescaped in name_sources:
+                if pattern.search(unescaped) and raw not in hits:
+                    hits.append(raw)
+                    break
+        return hits
+
+    in_ear_text = collect_matches(_RE_FORM_IN_EAR)
+    in_ear_literal = collect_matches(_RE_FORM_IN_EAR_LITERAL)
+    earbud_text = collect_matches(_RE_FORM_EARBUD)
+    over_ear_text = collect_matches(_RE_FORM_OVER_EAR)
+    over_ear_literal = collect_matches(_RE_FORM_OVER_EAR_LITERAL)
+    on_ear_text = collect_matches(_RE_FORM_ON_EAR)
+    on_ear_literal = collect_matches(_RE_FORM_ON_EAR_LITERAL)
+
+    sc_set = set(product.source_categories)
+    sc_in_ear = "Earbud & In-Ear Headphones" in sc_set
+    sc_over_ear = "Over-Ear Headphones" in sc_set
+    sc_on_ear = "On-Ear Headphones" in sc_set
+
+    # 1. 权威叶类目优先（三类叶类目互斥，绝不使用组合父类 "Over-Ear & On-Ear Headphones"）
+    if sc_in_ear:
+        if earbud_text and not in_ear_literal:
+            evidence = _dedup_quotes([*earbud_text, "Earbud & In-Ear Headphones"])
+            return "earbud", "耳塞式/入耳式（以原目录 Earbud 为准，非头戴式）", evidence
+        evidence = _dedup_quotes([*in_ear_text, *earbud_text, "Earbud & In-Ear Headphones"])
+        if in_ear_literal:
+            return "in_ear", "入耳式（以原目录 In-Ear 为准，非头戴式）", evidence
+        return (
+            "in_ear",
+            "入耳式/耳塞式（以原目录 Earbud & In-Ear Headphones 为准，非头戴式）",
+            evidence,
+        )
+
+    if sc_over_ear:
+        evidence = _dedup_quotes([*over_ear_text, "Over-Ear Headphones"])
+        return "over_ear", "头戴包耳式/头戴式（以原目录 Over-Ear 为准）", evidence
+
+    if sc_on_ear:
+        evidence = _dedup_quotes([*on_ear_text, "On-Ear Headphones"])
+        return "on_ear", "压耳式/贴耳式（以原目录 On-Ear 为准）", evidence
+
+    # 2. 无叶类目时按原文/商品名显式形态词判定，优先保护入耳/耳塞不被误判为头戴
+    if in_ear_text:
+        evidence = _dedup_quotes([*in_ear_text, *earbud_text])
+        if in_ear_literal:
+            return "in_ear", "入耳式（以原目录 In-Ear 为准，非头戴式）", evidence
+        return "in_ear", "入耳式（以原目录 ear tips/sleeves 为准，非头戴式）", evidence
+
+    if earbud_text:
+        evidence = _dedup_quotes(earbud_text)
+        return "earbud", "耳塞式/入耳式（以原目录 Earbud 为准，非头戴式）", evidence
+
+    if over_ear_text:
+        evidence = _dedup_quotes(over_ear_text)
+        if over_ear_literal:
+            return "over_ear", "头戴包耳式/头戴式（以原目录 Over-Ear 为准）", evidence
+        return "over_ear", "头戴包耳式/头戴式（以原目录 Circumaural/Around-Ear 为准）", evidence
+
+    if on_ear_text:
+        evidence = _dedup_quotes(on_ear_text)
+        if on_ear_literal:
+            return "on_ear", "压耳式/贴耳式（以原目录 On-Ear 为准）", evidence
+        return "on_ear", "压耳式/贴耳式（以原目录 Supra-Aural 为准）", evidence
+
+    return None, UNRECORDED_HEADPHONE_FORM_FACTOR_NOTICE, ()
 
 
 class PresalesRecommendQuery(BaseModel):
@@ -272,6 +424,8 @@ class RecommendedProductItem(BaseModel):
     model: str = Field(min_length=1)
     category: Literal["mice", "keyboards", "headphones"]
     category_name: str
+    form_factor: HeadphoneFormFactor | None = None
+    form_factor_display: str | None = None
     historical_price_usd: float | None = None
     historical_price_cny_approx: float | None = None
     historical_price_display: str

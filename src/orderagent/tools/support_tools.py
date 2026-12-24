@@ -41,6 +41,7 @@ from orderagent.support_symptoms import (
     has_known_system,
     has_positive_term,
     is_known_single_side_audio,
+    normalize_connection_clarification,
     pick_low_risk_clarification,
     symptom_label,
 )
@@ -435,7 +436,11 @@ def _select_clarification_message(
     for item in fields:
         if _field_already_answered(item, known_text, known_facts, tried_actions):
             continue
-        question = quality_question([item])
+        question = normalize_connection_clarification(
+            quality_question([item]),
+            category=category,
+            known_text=known_text,
+        )
         if question and question not in asked_questions:
             return question, True
         cleaned = CLARIFY_PREFIX_RE.sub("", (item or "").strip()).strip("？?。！! ")
@@ -592,12 +597,12 @@ def _pick_selector_clarification(
     slot: str | None,
     known_text: str,
     asked_questions: tuple[str, ...],
+    *,
+    category: str = "",
 ) -> tuple[str, str, str] | None:
     """复用选规生成的单句低风险补问；若已追问过或对应已知槽位已回答则拒绝。"""
     text = (question or "").strip()
     if not text:
-        return None
-    if any(text in asked for asked in asked_questions):
         return None
     valid_slot = slot if slot in _SLOT_FIELD_LABELS else "other"
     known_low = (known_text or "").casefold()
@@ -611,6 +616,14 @@ def _pick_selector_clarification(
     if valid_slot == "system" and has_known_system(known_text):
         return None
     if valid_slot == "model" and has_known_model(known_text):
+        return None
+    text = normalize_connection_clarification(
+        text,
+        category=category,
+        known_text=known_text,
+        force_connection_slot=(valid_slot == "connection"),
+    )
+    if any(text in asked for asked in asked_questions):
         return None
     return valid_slot, text, _SLOT_FIELD_LABELS[valid_slot]
 
@@ -806,6 +819,7 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
                 ctx.selector_clarifying_slot,
                 known_text,
                 ctx.asked_questions,
+                category=query.category,
             )
             if picked is None:
                 label = symptom_label(query.category, known_text)
@@ -899,8 +913,18 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
     if handling == "clarify":
         known_text = " ".join([*ctx.all_user_statements, ctx.effective_env])
         tried_actions = extract_tried_actions(ctx.all_user_statements)
+        normalized_missing: list[str] = []
+        for raw_field in knowledge.missing_information:
+            raw_q = quality_question([raw_field])
+            norm_q = normalize_connection_clarification(
+                raw_q,
+                category=query.category,
+                known_text=known_text,
+            )
+            normalized_missing.append(norm_q if norm_q != raw_q else raw_field)
+        advice["missing_information"] = normalized_missing
         base_msg, is_new_question = _select_clarification_message(
-            knowledge.missing_information,
+            normalized_missing,
             known_text,
             list(ctx.asked_questions),
             tried_actions,

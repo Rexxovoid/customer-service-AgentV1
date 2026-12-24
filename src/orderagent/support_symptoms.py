@@ -1271,6 +1271,80 @@ def match_single_category_quality(text: str) -> tuple[str, str] | None:
     return category, extract_explicit_environment(src)
 
 
+_MOUSE_BUTTON_UNRESPONSIVE_RE = re.compile(
+    r"(?:左键|右键|中键|侧键|按键).{0,6}(?:失灵|没反应|无响应|点不动|按不动|不灵|按了没用|按了没反应)|"
+    r"(?:失灵|没反应|无响应|点不动|按不动).{0,4}(?:左键|右键|中键|侧键|按键)"
+)
+_CLARIFY_HAS_BLUETOOTH_RE = re.compile(r"蓝牙|bluetooth", re.I)
+_CLARIFY_CONN_MODE_TOKEN_RE = re.compile(
+    r"有线|插线|接收器|2\.4\s?g|dongle|无线|(?<![a-z])usb(?![a-z])|type-?c|3\.5\s?mm",
+    re.I,
+)
+_CLARIFY_CONN_INTENT_RE = re.compile(
+    r"连接方式|怎么连|如何连|哪种方式|通过.{0,14}连|用.{0,14}连|"
+    r"(?:有线|usb|接收器|2\.4\s?g|无线).{0,10}(?:还是|或|或者).{0,10}(?:有线|usb|接收器|2\.4\s?g|无线)",
+    re.I,
+)
+_CLARIFY_STEP_QUESTION_RE = re.compile(
+    r"试过|试了|有没有试|是否试过|恢复|仍然|还是(?:没反应|不行|失灵|没声音|断连)|之后|以后|"
+    r"换(?:一个|个|其他|别的).{0,6}(?:口|端口|接口|电脑|设备)|"
+    r"拔下|重插|插紧|直连|避开.{0,4}(?:扩展坞|集线器)",
+    re.I,
+)
+_CLARIFY_OTHER_DIMENSION_RE = re.compile(
+    r"系统|操作系统|型号|品牌|单侧|双侧|单边|两边|哪边|哪一侧"
+)
+_USER_EXCLUDED_BLUETOOTH_RE = re.compile(
+    r"(?:不是|非|并非|不用|没用|没有用|未用|不走|不连|没连|不支持|没有|无|排除)"
+    r"(?:通过|用|连|接)?(?:的)?\s*(?:蓝牙|bluetooth)",
+    re.I,
+)
+
+
+def build_connection_clarification_question(category: str, known_text: str) -> str:
+    """生成完整且口语化的连接方式单问，确保未排除蓝牙时始终涵盖蓝牙选项。"""
+    cat_noun = {"headphones": "耳机", "mice": "鼠标", "keyboards": "键盘"}.get(category, "设备")
+    low = (known_text or "").casefold()
+    if _has_positive_env(low, _WIRELESS_RE):
+        return f"这款{cat_noun}目前是用蓝牙还是 USB 接收器连接的？"
+    if category in {"mice", "keyboards"}:
+        return f"这款{cat_noun}目前是通过有线、2.4G/USB 接收器还是蓝牙连接的？"
+    return f"这款{cat_noun}目前是通过蓝牙、2.4G/USB 接收器还是有线连接的？"
+
+
+def normalize_connection_clarification(
+    question: str,
+    *,
+    category: str,
+    known_text: str,
+    force_connection_slot: bool = False,
+) -> str:
+    """兜底补全遗漏蓝牙选项的连接方式补问，绝不改写排查步骤追问或用户已排除蓝牙的场景。"""
+    text = (question or "").strip()
+    if not text or category not in {"headphones", "mice", "keyboards"}:
+        return text
+    if _CLARIFY_HAS_BLUETOOTH_RE.search(text):
+        return text
+    if has_known_connection(known_text) or _USER_EXCLUDED_BLUETOOTH_RE.search(known_text or ""):
+        return text
+    if _CLARIFY_STEP_QUESTION_RE.search(text) or extract_troubleshooting_actions(text):
+        return text
+    has_mode_token = bool(_CLARIFY_CONN_MODE_TOKEN_RE.search(text))
+    if (
+        not force_connection_slot
+        and not has_mode_token
+        and _CLARIFY_OTHER_DIMENSION_RE.search(text)
+    ):
+        return text
+    is_conn_question = force_connection_slot or (
+        bool(_CLARIFY_CONN_INTENT_RE.search(text))
+        and (has_mode_token or any(k in text for k in ("连接方式", "怎么连", "如何连")))
+    )
+    if not is_conn_question:
+        return text
+    return build_connection_clarification_question(category, known_text)
+
+
 def pick_low_risk_clarification(
     category: str,
     label: str | None,
@@ -1278,11 +1352,15 @@ def pick_low_risk_clarification(
     asked_questions: tuple[str, ...] | list[str] = (),
 ) -> tuple[str, str, str] | None:
     """为已识别的常见低风险无规则症状挑选首个未回答且未问过的关键条件。"""
-    if not label or label not in _LOW_RISK_CLARIFY_SLOTS:
-        return None
     low = (known_text or "").casefold()
+    if label and label in _LOW_RISK_CLARIFY_SLOTS:
+        slots = _LOW_RISK_CLARIFY_SLOTS[label]
+    elif category == "mice" and _MOUSE_BUTTON_UNRESPONSIVE_RE.search(low):
+        slots = ("connection", "system")
+    else:
+        return None
     cat_noun = {"headphones": "耳机", "mice": "鼠标", "keyboards": "键盘"}.get(category, "设备")
-    for slot in _LOW_RISK_CLARIFY_SLOTS[label]:
+    for slot in slots:
         if slot == "side":
             if is_known_single_side_audio(low) or _BOTH_SIDES_RE.search(low):
                 continue
@@ -1291,12 +1369,7 @@ def pick_low_risk_clarification(
         elif slot == "connection":
             if _has_positive_env(low, _CONNECTION_KNOWN_RE):
                 continue
-            if _has_positive_env(low, _WIRELESS_RE):
-                question = f"这款{cat_noun}目前是用蓝牙还是 USB 接收器连接的？"
-            elif category == "keyboards":
-                question = "这款键盘目前是通过有线、蓝牙还是 USB 接收器连接的？"
-            else:
-                question = f"这款{cat_noun}目前是通过蓝牙、2.4G/USB 接收器还是有线连接的？"
+            question = build_connection_clarification_question(category, low)
             field = "当前连接方式"
         elif slot == "system":
             if _has_positive_env(low, _SYSTEM_KNOWN_RE):

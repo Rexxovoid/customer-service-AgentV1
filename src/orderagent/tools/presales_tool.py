@@ -21,6 +21,8 @@ class PresalesRecommendTool:
         "必须填入excluded_brands/excluded_connections，绝不能填入brand或connection。"
         "严格遵循返回action：clarify时先按clarifying_question单轮澄清再筛选；"
         "recommend时仅依据matched_reasons、evidence_quotes和known_specs_summary推荐；"
+        "耳机佩戴方式须严格遵循候选中的form_factor与form_factor_display，"
+        "禁止将入耳式/耳塞式（in_ear/earbud）误描述为头戴式，未标注时须如实说明未记载；"
         "compare时按product_id隔离展示comparison_rows，禁止跨型号拼接参数；"
         "no_match_relaxed时先说明unmet_constraints，再说明放宽候选的relaxed_gaps（若候选为空则如实告知）。"
         "unverified_requirements与未记载参数(如DPI/静音/续航/回报率)必须如实说明未知，"

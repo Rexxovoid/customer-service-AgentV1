@@ -24,12 +24,14 @@ from orderagent.repositories.product_repository import (
 from orderagent.schemas.product_schema import (
     CNY_TO_USD_REFERENCE_RATE,
     ComparisonRow,
+    HeadphoneFormFactor,
     PresalesDecision,
     PresalesRecommendationResult,
     PresalesRecommendQuery,
     RecommendedProductItem,
     StoredProduct,
     format_historical_price_fields,
+    resolve_headphone_form_factor,
 )
 
 CategoryLiteral = Literal["mice", "keyboards", "headphones"]
@@ -464,18 +466,6 @@ _FEATURE_PATTERNS: dict[str, re.Pattern[str]] = {
         r"boom\s+mic|hands[\s-]free|\bheadset\b|voice\s+chat|call\s+control",
         re.I,
     ),
-    "in_ear": re.compile(
-        r"\bin[\s-]ear\b|\bearbud(?:s)?\b|ear\s+tips|ear\s+sleeves",
-        re.I,
-    ),
-    "over_ear": re.compile(
-        r"\bover[\s-](?:the[\s-])?ear\b|\bcircumaural\b|\baround[\s-]ear\b",
-        re.I,
-    ),
-    "on_ear": re.compile(
-        r"\bon[\s-]ear\b|\bsupra[\s-]aural\b",
-        re.I,
-    ),
     "mac_compatible": re.compile(
         r"\bmac\b|\bos\s*x\b|\bapple\b|\bios\b|\biphone\b|\bipad\b",
         re.I,
@@ -492,9 +482,6 @@ _SOURCE_CATEGORY_FEATURE_MAP: dict[str, tuple[str, ...]] = {
     "Studio Headphones": ("dj_studio",),
     "Computer Headsets": ("microphone",),
     "Headsets & Microphones": ("microphone",),
-    "Earbud & In-Ear Headphones": ("in_ear",),
-    "Over-Ear Headphones": ("over_ear",),
-    "On-Ear Headphones": ("on_ear",),
 }
 
 # Spec-level patterns strictly run on description + evidence_groups (NEVER on color names in name)
@@ -668,6 +655,8 @@ class IndexedProduct:
     evidence_items: tuple[str, ...]
     searchable_tokens: frozenset[str]
     evidence_richness: int
+    form_factor: HeadphoneFormFactor | None = None
+    form_factor_display: str | None = None
 
 
 @dataclass(frozen=True)
@@ -860,6 +849,21 @@ def _index_product(product: StoredProduct) -> IndexedProduct:
                     features.add(feat)
                     record_evidence(feat, sc)
 
+    # 4c. 耳机佩戴方式由 resolve_headphone_form_factor 互斥判定，防入耳误标头戴或控件误标压耳
+    form_factor, form_factor_display, form_factor_evidence = resolve_headphone_form_factor(product)
+    if form_factor in {"in_ear", "earbud"}:
+        features.add("in_ear")
+        for quote in form_factor_evidence:
+            record_evidence("in_ear", quote)
+    elif form_factor == "over_ear":
+        features.add("over_ear")
+        for quote in form_factor_evidence:
+            record_evidence("over_ear", quote)
+    elif form_factor == "on_ear":
+        features.add("on_ear")
+        for quote in form_factor_evidence:
+            record_evidence("on_ear", quote)
+
     # 5. 高风险未记载参数核验（严格只看 evidence_groups 和 description，绝不看商品名颜色词）
     spec_traits: set[str] = set()
     dpi_values: list[int] = []
@@ -896,6 +900,8 @@ def _index_product(product: StoredProduct) -> IndexedProduct:
         evidence_items=evidence_items,
         searchable_tokens=frozenset(searchable.split()),
         evidence_richness=richness,
+        form_factor=form_factor,
+        form_factor_display=form_factor_display,
     )
 
 
@@ -1504,7 +1510,7 @@ def _build_clarifying_prompt(
         )
     if category == "mice":
         return (
-            "想挑鼠标的话，您平时主要是办公还是打游戏用呀？更想要无线/蓝牙还是有线的，大概预算多少？",
+            "想挑鼠标的话，您平时主要是办公还是打游戏用呀？更想要有线、2.4G无线还是蓝牙的，大概预算多少？",
             ["use_case", "connection", "budget"],
         )
     if category == "keyboards":
@@ -1623,11 +1629,13 @@ def _format_historical_price(
 
 def _build_known_specs_summary(item: IndexedProduct) -> str:
     parts: list[str] = []
+    if item.product.category == "headphones" and item.form_factor_display:
+        parts.append(f"佩戴方式：{item.form_factor_display}")
     for group_name, group in item.product.evidence_groups.items():
         if group.evidence:
             joined = ", ".join(group.evidence[:3])
             parts.append(f"{group_name}：{joined}")
-        if len(parts) >= 4:
+        if len(parts) >= (5 if item.product.category == "headphones" else 4):
             break
     if parts:
         return "；".join(parts)
@@ -2052,6 +2060,8 @@ class ProductRecommender:
             model=item.product.model,
             category=item.product.category,
             category_name=item.product.category_name,
+            form_factor=item.form_factor,
+            form_factor_display=item.form_factor_display,
             historical_price_usd=item.historical_price_usd,
             historical_price_cny_approx=cny_approx,
             historical_price_display=price_display,
@@ -2352,6 +2362,24 @@ class ProductRecommender:
             ComparisonRow(
                 dimension="品类",
                 values={item.product.id: item.product.category_name for item in resolved},
+            ),
+            *(
+                [
+                    ComparisonRow(
+                        dimension="佩戴方式（原目录依据）",
+                        values={
+                            item.product.id: (
+                                item.form_factor_display
+                                if item.product.category == "headphones"
+                                and item.form_factor_display
+                                else "非耳机品类（不适用）"
+                            )
+                            for item in resolved
+                        },
+                    )
+                ]
+                if any(item.product.category == "headphones" for item in resolved)
+                else []
             ),
             ComparisonRow(
                 dimension="2016年历史参考价",
