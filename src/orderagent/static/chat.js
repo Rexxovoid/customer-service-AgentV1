@@ -6,7 +6,8 @@
  * - 店铺按品牌在前端分组；所有店铺客服都调用同一个 /api/chat（同一个 OrderAgent），
  *   请求体仍只有 message/message_id/conversation_id，不向 Agent 传店铺身份。
  * - 会话与店铺的对应关系仅存浏览器 localStorage，用于显示，不影响服务端权限。
- * - 所有模型、用户、商品字段只经 textContent 写入，禁止 HTML 注入。
+ * - 所有用户、商品、系统字段只经 textContent 写入；客服回复仅经纯 DOM 节点
+ *   （createElement/createTextNode）渲染受限 Markdown，禁止 innerHTML 与 HTML 注入。
  */
 
 const $ = selector => document.querySelector(selector);
@@ -136,13 +137,402 @@ function bindStore(id, brand) {
   try { window.localStorage.setItem(STORE_KEY, JSON.stringify(map)); } catch { /* 仅影响显示 */ }
 }
 
+const NETWORK_ERROR_MESSAGE = "网络连接异常，暂时无法连接客服服务，请检查网络后点击“重新连接”。";
+const TIMEOUT_ERROR_MESSAGE = "网络请求超时，请检查网络后点击“重新连接”，或稍后再试。";
+
+function isAbortOrTimeoutError(err) {
+  if (!err) return false;
+  const name = typeof err === "object" && typeof err.name === "string" ? err.name : "";
+  const causeName = typeof err === "object" && typeof err.causeName === "string" ? err.causeName : "";
+  const raw = typeof err === "string" ? err : (typeof err.message === "string" ? err.message : "");
+  return (
+    name === "AbortError" ||
+    name === "TimeoutError" ||
+    causeName === "AbortError" ||
+    causeName === "TimeoutError" ||
+    /\b(aborted|abort|timed?\s*out|timeout)\b/i.test(raw)
+  );
+}
+
+function isNetworkFetchError(err) {
+  if (!err) return false;
+  if (typeof err === "object" && err.isNetworkError) return true;
+  if (typeof err === "object" && typeof err.status === "number") return false;
+  const name = typeof err === "object" && typeof err.name === "string" ? err.name : "";
+  const raw = typeof err === "string" ? err : (typeof err.message === "string" ? err.message : "");
+  if (
+    /(failed to fetch|networkerror|network error|network request failed|load failed|fetch failed|err_internet_disconnected|err_network|err_connection|err_name_not_resolved|err_failed|the internet connection appears to be offline|cancelled)/i.test(raw)
+  ) {
+    return true;
+  }
+  if (name === "TypeError" && (!raw || !/[\u4e00-\u9fff]/.test(raw))) {
+    return true;
+  }
+  if (typeof navigator !== "undefined" && navigator && navigator.onLine === false && (!raw || !/[\u4e00-\u9fff]/.test(raw))) {
+    return true;
+  }
+  return false;
+}
+
+function formatUserErrorMessage(err, fallback = "请求未完成，请稍后再试。") {
+  if (!err) return fallback;
+  if (typeof err === "object" && typeof err.status === "number") {
+    const serverMsg = typeof err.message === "string" ? err.message.trim() : "";
+    return serverMsg || fallback;
+  }
+  if (isAbortOrTimeoutError(err)) return TIMEOUT_ERROR_MESSAGE;
+  if (isNetworkFetchError(err)) return NETWORK_ERROR_MESSAGE;
+  const raw = typeof err === "string" ? err.trim() : (typeof err.message === "string" ? err.message.trim() : "");
+  return raw || fallback;
+}
+
+// ---------- 受限 Markdown 安全渲染（纯 DOM，严禁 innerHTML） ----------
+const MD_HEADING_RE = /^\s*(#{1,4})\s+(.+?)\s*#*$/;
+const MD_HR_RE = /^\s*([-*_])(?:\s*\1){2,}\s*$/;
+const MD_FENCE_RE = /^\s*```/;
+const MD_UL_RE = /^(\s*)[-*•]\s+(.*)$/;
+const MD_OL_RE = /^(\s*)(\d{1,3})(?:\.\s+|）\s*|\)\s+)(.+)$/;
+const MD_QUOTE_RE = /^\s*>\s?(.*)$/;
+
+function findClosingBold(text, fromIndex) {
+  let inCode = false;
+  for (let i = fromIndex; i < text.length - 1; i++) {
+    const ch = text[i];
+    if (ch === "`") {
+      inCode = !inCode;
+      continue;
+    }
+    if (!inCode && ch === "*" && text[i + 1] === "*") {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function renderInlineMarkdown(rawText, options = {}) {
+  const allowBold = options.allowBold !== false;
+  const text = String(rawText ?? "");
+  const frag = document.createDocumentFragment();
+  let plain = "";
+  const flushPlain = () => {
+    if (plain) {
+      frag.append(document.createTextNode(plain));
+      plain = "";
+    }
+  };
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "`") {
+      const end = text.indexOf("`", i + 1);
+      if (end > i + 1) {
+        flushPlain();
+        const code = document.createElement("code");
+        code.append(document.createTextNode(text.slice(i + 1, end)));
+        frag.append(code);
+        i = end + 1;
+        continue;
+      }
+    }
+    if (allowBold && ch === "*" && text[i + 1] === "*") {
+      const end = findClosingBold(text, i + 2);
+      if (end > i + 2) {
+        const inner = text.slice(i + 2, end);
+        if (inner.trim().length > 0) {
+          flushPlain();
+          const strong = document.createElement("strong");
+          strong.append(renderInlineMarkdown(inner, {allowBold: false}));
+          frag.append(strong);
+          i = end + 2;
+          continue;
+        }
+      }
+    }
+    plain += ch;
+    i += 1;
+  }
+  flushPlain();
+  return frag;
+}
+
+function splitTableRow(line) {
+  let trimmed = line.trim();
+  if (!trimmed.includes("|")) return null;
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|")) {
+    let slashes = 0;
+    for (let j = trimmed.length - 2; j >= 0 && trimmed[j] === "\\"; j--) slashes += 1;
+    if (slashes % 2 === 0) trimmed = trimmed.slice(0, -1);
+  }
+  const cells = [];
+  let current = "";
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] === "\\" && trimmed[i + 1] === "|") {
+      current += "|";
+      i += 1;
+      continue;
+    }
+    if (trimmed[i] === "|") {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += trimmed[i];
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function parseTableSeparator(line) {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|") || !/^[\s|:-]+$/.test(trimmed)) return null;
+  const cells = splitTableRow(trimmed);
+  if (!cells || !cells.length) return null;
+  if (cells.length === 1 && !(trimmed.startsWith("|") && trimmed.endsWith("|"))) return null;
+  const alignments = [];
+  for (const cell of cells) {
+    if (!/^:?-{1,}:?$/.test(cell)) return null;
+    if (cell.startsWith(":") && cell.endsWith(":") && cell.length >= 3) alignments.push("center");
+    else if (cell.endsWith(":")) alignments.push("right");
+    else alignments.push("");
+  }
+  return alignments;
+}
+
+function isTableStart(lines, index) {
+  if (index + 1 >= lines.length) return false;
+  const headerCells = splitTableRow(lines[index]);
+  const alignments = parseTableSeparator(lines[index + 1]);
+  if (!headerCells || !alignments) return false;
+  if (headerCells.length < 2 && !(lines[index].trim().startsWith("|") && lines[index].trim().endsWith("|"))) {
+    return false;
+  }
+  return headerCells.length === alignments.length;
+}
+
+function matchListLine(line) {
+  if (MD_HR_RE.test(line)) return null;
+  const ul = MD_UL_RE.exec(line);
+  if (ul) {
+    return {type: "ul", indent: ul[1].replace(/\t/g, "  ").length, text: ul[2], start: 1};
+  }
+  const ol = MD_OL_RE.exec(line);
+  if (ol) {
+    return {type: "ol", indent: ol[1].replace(/\t/g, "  ").length, text: ol[3], start: Number(ol[2]) || 1};
+  }
+  return null;
+}
+
+function parseListBlock(lines, startIndex) {
+  const first = matchListLine(lines[startIndex]);
+  const root = document.createElement(first.type);
+  if (first.type === "ol" && first.start > 1) root.start = first.start;
+  const stack = [{list: root, type: first.type, indent: first.indent, lastLi: null}];
+  let i = startIndex;
+  while (i < lines.length) {
+    const item = matchListLine(lines[i]);
+    if (!item) break;
+    if (item.indent <= stack[0].indent && item.type !== stack[0].type) break;
+    while (stack.length > 1 && item.indent < stack[stack.length - 1].indent) {
+      stack.pop();
+    }
+    let top = stack[stack.length - 1];
+    if (item.indent >= top.indent + 2 && top.lastLi) {
+      const nested = document.createElement(item.type);
+      if (item.type === "ol" && item.start > 1) nested.start = item.start;
+      top.lastLi.append(nested);
+      top = {list: nested, type: item.type, indent: item.indent, lastLi: null};
+      stack.push(top);
+    } else if (item.type !== top.type) {
+      if (stack.length > 1) {
+        stack.pop();
+        const parent = stack[stack.length - 1];
+        const sibling = document.createElement(item.type);
+        if (item.type === "ol" && item.start > 1) sibling.start = item.start;
+        parent.lastLi.append(sibling);
+        top = {list: sibling, type: item.type, indent: item.indent, lastLi: null};
+        stack.push(top);
+      } else {
+        break;
+      }
+    }
+    const li = document.createElement("li");
+    li.append(renderInlineMarkdown(item.text));
+    top.list.append(li);
+    top.lastLi = li;
+    i += 1;
+  }
+  return {node: root, nextIndex: i};
+}
+
+function isBlockBoundary(lines, i) {
+  const line = lines[i];
+  if (!line.trim()) return true;
+  if (MD_FENCE_RE.test(line)) return true;
+  if (isTableStart(lines, i)) return true;
+  if (MD_HEADING_RE.test(line)) return true;
+  if (MD_HR_RE.test(line)) return true;
+  if (MD_QUOTE_RE.test(line)) return true;
+  if (matchListLine(line)) return true;
+  return false;
+}
+
+function renderSafeMarkdown(rawText) {
+  const frag = document.createDocumentFragment();
+  const normalized = String(rawText ?? "").replace(/\r\n?/g, "\n");
+  if (!normalized.trim()) {
+    if (normalized) frag.append(document.createTextNode(normalized));
+    return frag;
+  }
+  const lines = normalized.split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+    if (MD_FENCE_RE.test(line)) {
+      i += 1;
+      const codeLines = [];
+      while (i < lines.length && !MD_FENCE_RE.test(lines[i])) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length && MD_FENCE_RE.test(lines[i])) i += 1;
+      const pre = el("pre", "md-pre");
+      const code = document.createElement("code");
+      code.append(document.createTextNode(codeLines.join("\n")));
+      pre.append(code);
+      frag.append(pre);
+      continue;
+    }
+    if (isTableStart(lines, i)) {
+      const headerCells = splitTableRow(lines[i]);
+      const alignments = parseTableSeparator(lines[i + 1]);
+      const colCount = headerCells.length;
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length) {
+        const rowLine = lines[i];
+        if (!rowLine.trim() || !rowLine.includes("|")) break;
+        if (
+          MD_FENCE_RE.test(rowLine) ||
+          MD_HEADING_RE.test(rowLine) ||
+          MD_HR_RE.test(rowLine) ||
+          MD_QUOTE_RE.test(rowLine) ||
+          (!rowLine.trim().startsWith("|") && matchListLine(rowLine))
+        ) {
+          break;
+        }
+        const cells = splitTableRow(rowLine);
+        if (!cells) break;
+        const normalizedRow = cells.slice(0, colCount);
+        while (normalizedRow.length < colCount) normalizedRow.push("");
+        if (cells.length > colCount) {
+          normalizedRow[colCount - 1] = [normalizedRow[colCount - 1], ...cells.slice(colCount)].filter(Boolean).join(" | ");
+        }
+        bodyRows.push(normalizedRow);
+        i += 1;
+      }
+      const wrap = el("div", "md-table-wrap");
+      const table = document.createElement("table");
+      const thead = document.createElement("thead");
+      const headTr = document.createElement("tr");
+      headerCells.forEach((cell, idx) => {
+        const th = document.createElement("th");
+        if (alignments[idx]) th.className = `md-align-${alignments[idx]}`;
+        th.append(renderInlineMarkdown(cell));
+        headTr.append(th);
+      });
+      thead.append(headTr);
+      table.append(thead);
+      if (bodyRows.length) {
+        const tbody = document.createElement("tbody");
+        bodyRows.forEach(row => {
+          const tr = document.createElement("tr");
+          row.forEach((cell, idx) => {
+            const td = document.createElement("td");
+            if (alignments[idx]) td.className = `md-align-${alignments[idx]}`;
+            td.append(renderInlineMarkdown(cell));
+            tr.append(td);
+          });
+          tbody.append(tr);
+        });
+        table.append(tbody);
+      }
+      wrap.append(table);
+      frag.append(wrap);
+      continue;
+    }
+    const heading = MD_HEADING_RE.exec(line);
+    if (heading) {
+      const p = el("p", `md-heading md-h${heading[1].length}`);
+      p.append(renderInlineMarkdown(heading[2]));
+      frag.append(p);
+      i += 1;
+      continue;
+    }
+    if (MD_HR_RE.test(line)) {
+      frag.append(el("hr", "md-hr"));
+      i += 1;
+      continue;
+    }
+    if (MD_QUOTE_RE.test(line)) {
+      const quoteLines = [];
+      while (i < lines.length && MD_QUOTE_RE.test(lines[i])) {
+        quoteLines.push(MD_QUOTE_RE.exec(lines[i])[1]);
+        i += 1;
+      }
+      const quote = el("blockquote", "md-quote");
+      quoteLines.forEach((qLine, idx) => {
+        if (idx > 0) quote.append(document.createElement("br"));
+        quote.append(renderInlineMarkdown(qLine));
+      });
+      frag.append(quote);
+      continue;
+    }
+    if (matchListLine(line)) {
+      const parsed = parseListBlock(lines, i);
+      frag.append(parsed.node);
+      i = parsed.nextIndex;
+      continue;
+    }
+    const paraLines = [];
+    while (i < lines.length && !isBlockBoundary(lines, i)) {
+      paraLines.push(lines[i]);
+      i += 1;
+    }
+    if (!paraLines.length) {
+      paraLines.push(lines[i]);
+      i += 1;
+    }
+    const p = document.createElement("p");
+    paraLines.forEach((pLine, idx) => {
+      if (idx > 0) p.append(document.createElement("br"));
+      p.append(renderInlineMarkdown(pLine));
+    });
+    frag.append(p);
+  }
+  return frag;
+}
+
 async function request(path, body) {
-  const response = await fetch(path, {
-    method: body === undefined ? "GET" : "POST",
-    credentials: "same-origin",
-    headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
-    ...(body === undefined ? {} : {body: JSON.stringify(body)}),
-  });
+  let response;
+  try {
+    response = await fetch(path, {
+      method: body === undefined ? "GET" : "POST",
+      credentials: "same-origin",
+      headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
+      ...(body === undefined ? {} : {body: JSON.stringify(body)}),
+    });
+  } catch (cause) {
+    const error = new Error(formatUserErrorMessage(cause));
+    error.isNetworkError = true;
+    if (cause && typeof cause.name === "string") error.causeName = cause.name;
+    error.cause = cause;
+    throw error;
+  }
   let data = {};
   try { data = await response.json(); } catch { /* 非JSON错误 */ }
   if (!response.ok) {
@@ -308,7 +698,11 @@ async function loadCatalog() {
   } catch (error) {
     grid.replaceChildren();
     $("#load-more").hidden = true;
-    const message = error.message || "商品目录加载失败。";
+    const message = isAbortOrTimeoutError(error)
+      ? "网络请求超时，暂时无法加载商品目录，请稍后重试。"
+      : isNetworkFetchError(error)
+        ? "网络连接异常，暂时无法加载商品目录，请检查网络后重试。"
+        : formatUserErrorMessage(error, "商品目录加载失败，请稍后重试。");
     $("#catalog-meta").textContent = message;
     empty.textContent = message;
     const retry = el("button", "btn ghost", "重新加载商品");
@@ -506,11 +900,12 @@ async function openChat({brand = PLATFORM, product = null, keep = false} = {}) {
     contextProduct = product;
     connected = await connect({newStore: brand});
   } catch (error) {
+    const message = formatUserErrorMessage(error);
     if (error.status === 401) {
       connected = await connect();
-      if (connected) showNotice(error.message);
+      if (connected) showNotice(message);
     } else {
-      showNotice(error.message, true);
+      showNotice(message, true);
     }
   } finally {
     if (connected) setBusy(!authenticated);
@@ -583,6 +978,9 @@ function addMessage(role, text, options = {}) {
     const dots = el("span", "loading-dots");
     for (let i = 0; i < 3; i++) dots.append(el("span"));
     content.append(dots, el("span", "wait-text", "客服正在查询…"));
+  } else if (role === "assistant") {
+    content.classList.add("md-content");
+    content.append(renderSafeMarkdown(text));
   } else {
     content.textContent = text;
   }
@@ -633,7 +1031,7 @@ async function connect({newStore} = {}) {
     setBusy(false);
     return true;
   } catch (error) {
-    const message = error.message || "连接失败，请确认本地服务仍在运行。";
+    const message = formatUserErrorMessage(error, NETWORK_ERROR_MESSAGE);
     showNotice(message, true);
     const drawerOpen = document.body.classList.contains("chat-open");
     toast(drawerOpen ? message : "暂时无法连接客服服务，打开客服窗口可重新连接。");
@@ -726,11 +1124,12 @@ async function loadHistory(reset = false) {
         input.dispatchEvent(new Event("input"));
         setHistoryPanel(false);
       } catch (error) {
+        const message = formatUserErrorMessage(error);
         if (error.status === 401) {
           connected = await connect();
-          if (connected) showNotice(error.message);
+          if (connected) showNotice(message);
         } else {
-          showNotice(error.message);
+          showNotice(message, isNetworkFetchError(error));
         }
       } finally {
         if (connected) setBusy(!authenticated);
@@ -823,7 +1222,7 @@ $("#login-form").addEventListener("submit", async event => {
       await openChat(next);
     }
   } catch (error) {
-    $("#login-error").textContent = error.message;
+    $("#login-error").textContent = formatUserErrorMessage(error);
     if (error.status === 401 || error.status === 403) await connect();
   } finally {
     button.disabled = false;
@@ -847,7 +1246,7 @@ $("#forget-memory").addEventListener("click", async () => {
     if (connected) toast("长期记忆已清除，请重新登录。");
   } catch (error) {
     if (error.status === 401) connected = await connect();
-    toast(error.message);
+    toast(formatUserErrorMessage(error));
   } finally {
     if (connected) setBusy(!authenticated);
   }
@@ -869,7 +1268,7 @@ $("#logout").addEventListener("click", async () => {
     if (connected) toast("已退出登录");
   } catch (error) {
     if (error.status === 401) connected = await connect();
-    toast(error.message);
+    toast(formatUserErrorMessage(error));
   } finally {
     if (connected) setBusy(!authenticated);
   }
@@ -887,11 +1286,12 @@ $("#history-toggle").addEventListener("click", async () => {
   setHistoryPanel(open);
   if (open && !busy) {
     try { await loadHistory(true); } catch (error) {
+      const message = formatUserErrorMessage(error);
       if (error.status === 401) {
         const connected = await connect();
-        if (connected) showNotice(error.message);
+        if (connected) showNotice(message);
       } else {
-        showNotice(error.message);
+        showNotice(message, isNetworkFetchError(error));
       }
     }
   }
@@ -901,11 +1301,12 @@ $("#history-more").addEventListener("click", async () => {
   setBusy(true);
   let connected = true;
   try { await loadHistory(); } catch (error) {
+    const message = formatUserErrorMessage(error);
     if (error.status === 401) {
       connected = await connect();
-      if (connected) showNotice(error.message);
+      if (connected) showNotice(message);
     } else {
-      showNotice(error.message);
+      showNotice(message, isNetworkFetchError(error));
     }
   } finally {
     if (connected) setBusy(!authenticated);
@@ -923,11 +1324,12 @@ $("#messages-more").addEventListener("click", async () => {
     scrollArea.scrollTop = 0;
     $("#messages-more").hidden = data.messages.length < 100;
   } catch (error) {
+    const message = formatUserErrorMessage(error);
     if (error.status === 401) {
       connected = await connect();
-      if (connected) showNotice(error.message);
+      if (connected) showNotice(message);
     } else {
-      showNotice(error.message);
+      showNotice(message, isNetworkFetchError(error));
     }
   } finally {
     if (connected) setBusy(!authenticated);
@@ -942,19 +1344,21 @@ $("#end-service").addEventListener("click", async () => {
     try {
       await loadHistory(true);
     } catch (historyError) {
+      const message = formatUserErrorMessage(historyError);
       if (historyError.status === 401) {
         connected = await connect();
-        if (connected) showNotice(historyError.message);
+        if (connected) showNotice(message);
       } else {
-        toast(historyError.message);
+        toast(message);
       }
     }
   } catch (error) {
+    const message = formatUserErrorMessage(error);
     if (error.status === 401) {
       connected = await connect();
-      if (connected) showNotice(error.message);
+      if (connected) showNotice(message);
     } else {
-      showNotice(error.message);
+      showNotice(message, isNetworkFetchError(error));
     }
   } finally {
     if (connected) setBusy(!authenticated);
@@ -974,11 +1378,12 @@ newChat.addEventListener("click", async () => {
       setHistoryPanel(false);
     }
   } catch (error) {
+    const message = formatUserErrorMessage(error);
     if (error.status === 401) {
       connected = await connect();
-      if (connected) showNotice(error.message);
+      if (connected) showNotice(message);
     } else {
-      showNotice(error.message, true);
+      showNotice(message, true);
     }
   } finally {
     if (connected) setBusy(!authenticated);
@@ -1013,9 +1418,10 @@ $("#chat-form").addEventListener("submit", async event => {
   } catch (error) {
     stopWaitTimer();
     pending.remove();
+    const message = formatUserErrorMessage(error);
     if (error.status === 401) {
       connected = await connect();
-      if (connected) showNotice(error.message);
+      if (connected) showNotice(message);
       return;
     }
     if (error.status === 409 || error.status === 422 || error.status === 503) {
@@ -1025,10 +1431,11 @@ $("#chat-form").addEventListener("submit", async event => {
         input.value = text;
         input.dispatchEvent(new Event("input"));
       }
-      showNotice(error.message);
+      showNotice(message);
       return;
     }
-    showNotice(`${error.message} 如连接中断，处理可能仍在继续；请先查询进度，不要重复提交确认。`, true);
+    const separator = /[。！？!?.]$/.test(message) ? "" : " ";
+    showNotice(`${message}${separator}如连接中断，处理可能仍在继续；请先查询进度，不要重复提交确认。`, true);
   } finally {
     if (connected) setBusy(!authenticated);
     if (connected && authenticated) input.focus();

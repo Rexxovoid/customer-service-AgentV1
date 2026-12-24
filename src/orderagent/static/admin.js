@@ -183,13 +183,45 @@ function toast(text) {
   toast.timer = window.setTimeout(() => { node.hidden = true; }, 2800);
 }
 
+const NETWORK_ERROR_MESSAGE = "网络连接异常，暂时无法连接本地管理服务，请检查网络或服务状态后重试。";
+const TIMEOUT_ERROR_MESSAGE = "网络请求超时，请检查网络或服务状态后重试。";
+
+function formatUserErrorMessage(err, fallback = "请求失败，请稍后重试。") {
+  if (!err) return fallback;
+  if (typeof err === "object" && typeof err.status === "number") {
+    const serverMsg = typeof err.message === "string" ? err.message.trim() : "";
+    return serverMsg || fallback;
+  }
+  const name = typeof err === "object" && typeof err.name === "string" ? err.name : "";
+  const raw = typeof err === "string" ? err.trim() : (typeof err.message === "string" ? err.message.trim() : "");
+  if (name === "AbortError" || name === "TimeoutError" || /\b(aborted|abort|timed?\s*out|timeout)\b/i.test(raw)) {
+    return TIMEOUT_ERROR_MESSAGE;
+  }
+  if (
+    (typeof err === "object" && err.isNetworkError) ||
+    /(failed to fetch|networkerror|network error|network request failed|load failed|fetch failed|err_internet_disconnected|err_network|err_connection|err_name_not_resolved|err_failed|the internet connection appears to be offline|cancelled)/i.test(raw) ||
+    (name === "TypeError" && (!raw || !/[\u4e00-\u9fff]/.test(raw)))
+  ) {
+    return NETWORK_ERROR_MESSAGE;
+  }
+  return raw || fallback;
+}
+
 async function request(path, body) {
-  const response = await fetch(path, {
-    method: body === undefined ? "GET" : "POST",
-    credentials: "same-origin",
-    headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
-    ...(body === undefined ? {} : {body: JSON.stringify(body)}),
-  });
+  let response;
+  try {
+    response = await fetch(path, {
+      method: body === undefined ? "GET" : "POST",
+      credentials: "same-origin",
+      headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf},
+      ...(body === undefined ? {} : {body: JSON.stringify(body)}),
+    });
+  } catch (cause) {
+    const error = new Error(formatUserErrorMessage(cause));
+    error.isNetworkError = true;
+    error.cause = cause;
+    throw error;
+  }
   let data = {};
   try { data = await response.json(); } catch { /* 非JSON响应 */ }
   if (!response.ok) {
