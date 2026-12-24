@@ -14,16 +14,20 @@ class PresalesRecommendTool:
     description = (
         "当用户寻求购物建议、按场景/预算/连接方式/品牌挑选耳机/鼠标/键盘，"
         "或要求对2至4款型号做横向对比时调用，公开只读，无需订单号。"
-        "按需提取category、brand、connection、use_cases、min/max_budget_usd或min/max_budget_cny、"
-        "query_text、compare_models、limit(1-5)；禁止传user_id或其他额外字段。"
+        "按需提取category、brand、excluded_brands、connection、excluded_connections、use_cases、"
+        "min/max_budget_usd或min/max_budget_cny、query_text、compare_models、limit(1-5)；"
+        "禁止传user_id或其他额外字段。"
+        "用户说不要/别推荐/排除某品牌或连接方式（如不要罗技、别推荐无线的）时，"
+        "必须填入excluded_brands/excluded_connections，绝不能填入brand或connection。"
         "严格遵循返回action：clarify时先按clarifying_question单轮澄清再筛选；"
         "recommend时仅依据matched_reasons、evidence_quotes和known_specs_summary推荐；"
         "compare时按product_id隔离展示comparison_rows，禁止跨型号拼接参数；"
-        "no_match_relaxed时先说明unmet_constraints，再说明放宽候选的relaxed_gaps。"
+        "no_match_relaxed时先说明unmet_constraints，再说明放宽候选的relaxed_gaps（若候选为空则如实告知）。"
         "unverified_requirements与未记载参数(如DPI/静音/续航/回报率)必须如实说明未知，"
         "空证据分组不代表不支持；所列价格均为2016年历史参考价，当前售价和库存未知。"
-        "查单个已知型号详情用query_products；查已购订单用query_order；"
-        "实际设备故障排查必须用query_quality_support，退货用handle_return，本工具不处理售后。"
+        "查单个已知型号详情或历史参考价用query_products（两者均返回一致的2016年历史参考价）；"
+        "查已购订单用query_order；实际设备故障排查必须用query_quality_support，"
+        "退货用handle_return，本工具不处理售后。"
     )
 
     def __init__(self, recommender: ProductRecommender | JsonProductRepository):
@@ -50,7 +54,9 @@ class PresalesRecommendTool:
         def recommend_products(
             category: str | None = None,
             brand: str | None = None,
+            excluded_brands: list[str] | None = None,
             connection: str | None = None,
+            excluded_connections: list[str] | None = None,
             use_cases: list[str] | None = None,
             min_budget_usd: float | None = None,
             max_budget_usd: float | None = None,
@@ -64,7 +70,9 @@ class PresalesRecommendTool:
             query = PresalesRecommendQuery(
                 category=category,
                 brand=brand,
+                excluded_brands=excluded_brands or [],
                 connection=connection,
+                excluded_connections=excluded_connections or [],
                 use_cases=use_cases or [],
                 min_budget_usd=min_budget_usd,
                 max_budget_usd=max_budget_usd,

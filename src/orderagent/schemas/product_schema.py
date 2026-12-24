@@ -3,6 +3,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 CNY_TO_USD_REFERENCE_RATE = 7.2
+HISTORICAL_PRICE_NOTICE = "2016年历史参考价，非当前售价"
 DEFAULT_UNKNOWN_SPECS_NOTICE = "当前售价、库存及未记载参数如DPI/回报率/续航均为未知"
 CATALOG_PRICE_AND_STOCK_NOTICE = (
     "商品资料来自2016年历史目录，所列价格均为2016年历史参考价，非当前售价；"
@@ -45,6 +46,30 @@ class HistoricalPrice(BaseModel):
     is_current: bool = False
 
 
+def format_historical_price_fields(
+    price: HistoricalPrice | float | None,
+    *,
+    show_cny_approx: bool = False,
+) -> tuple[float | None, float | None, str]:
+    """统一格式化2016年历史参考价，返回 (usd, cny_approx, display)。"""
+    if price is None:
+        return None, None, "2016年历史参考价未记载（当前售价及库存未知）"
+    if isinstance(price, HistoricalPrice):
+        amount = float(price.amount)
+        currency = price.currency.strip().upper()
+    else:
+        amount = float(price)
+        currency = "USD"
+    if currency != "USD":
+        return None, None, f"{amount:.2f} {currency}（{HISTORICAL_PRICE_NOTICE}）"
+    cny_approx = round(amount * CNY_TO_USD_REFERENCE_RATE, 2)
+    if show_cny_approx:
+        display = f"{amount:.2f} USD（约合人民币 {cny_approx:.0f} 元；{HISTORICAL_PRICE_NOTICE}）"
+    else:
+        display = f"{amount:.2f} USD（{HISTORICAL_PRICE_NOTICE}）"
+    return amount, cny_approx, display
+
+
 class StoredProduct(BaseModel):
     """仅保留商品查询所需字段，不将归档文本和图片等原始信息传给模型。"""
 
@@ -81,10 +106,26 @@ class PresalesRecommendQuery(BaseModel):
         max_length=80,
         description="偏好品牌，支持中英文别名，如罗技/Logitech、雷蛇/Razer、索尼/Sony、Bose等。",
     )
+    excluded_brands: list[str] = Field(
+        default_factory=list,
+        max_length=10,
+        description=(
+            "需要排除的品牌列表，支持中英文别名，如['罗技']、['Logitech', 'Razer']。"
+            "用户表示不要/别推荐/排除某品牌时必须填入此字段，禁止填入brand。"
+        ),
+    )
     connection: str | None = Field(
         default=None,
         max_length=64,
         description="连接方式要求，如无线/wireless、蓝牙/bluetooth、有线/wired/USB。",
+    )
+    excluded_connections: list[str] = Field(
+        default_factory=list,
+        max_length=4,
+        description=(
+            "需要排除的连接方式列表，如['wireless']、['无线']、['bluetooth']、['wired']。"
+            "用户表示不要无线/别推荐蓝牙/不要有线时必须填入此字段，禁止填入connection。"
+        ),
     )
     use_cases: list[str] = Field(
         default_factory=list,
@@ -145,7 +186,13 @@ class PresalesRecommendQuery(BaseModel):
         cleaned = value.strip()
         return cleaned or None
 
-    @field_validator("use_cases", "compare_models", mode="before")
+    @field_validator(
+        "use_cases",
+        "compare_models",
+        "excluded_brands",
+        "excluded_connections",
+        mode="before",
+    )
     @classmethod
     def _validate_str_list(cls, value: Any) -> list[str]:
         if value is None:
@@ -254,7 +301,9 @@ class PresalesDecision(BaseModel):
     resolved_category: Literal["mice", "keyboards", "headphones"] | None = None
     unsupported_category: str | None = None
     resolved_brand: str | None = None
+    excluded_brands: list[str] = Field(default_factory=list)
     resolved_connections: list[str] = Field(default_factory=list)
+    excluded_connections: list[str] = Field(default_factory=list)
     resolved_features: list[str] = Field(default_factory=list)
     unrecorded_requested_traits: list[str] = Field(default_factory=list)
     effective_min_budget_usd: float | None = None

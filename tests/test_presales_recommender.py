@@ -64,6 +64,12 @@ def _assert_quotes_are_verbatim(
         {"category": 123},
         {"use_cases": "办公"},
         {"use_cases": [123]},
+        {"excluded_brands": "罗技"},
+        {"excluded_brands": [123]},
+        {"excluded_brands": [f"B{i}" for i in range(11)]},
+        {"excluded_connections": "无线"},
+        {"excluded_connections": [123]},
+        {"excluded_connections": ["a", "b", "c", "d", "e"]},
         {"compare_models": ["A", "B", "C", "D", "E"]},
         {"limit": 0},
         {"limit": 6},
@@ -645,3 +651,328 @@ def test_model_hint_adjacent_to_chinese_chars_and_unmatched_model_gap(recommende
     assert missing_model.candidates
     for item in missing_model.candidates:
         assert any("MX9999" in g for g in item.relaxed_gaps)
+
+
+# =============================================================================
+# 9. P1-4 & P1-7 真实 Chrome QA 回归：品牌排除与连接方式否定硬约束
+# =============================================================================
+
+
+def test_p1_4_brand_negation_wireless_keyboard_under_200_cny_never_returns_logitech(recommender):
+    query = PresalesRecommendQuery(query_text="我想买把无线键盘，200块以内，不要罗技的。")
+    parsed = parse_presales_constraints(query, known_brands=recommender._known_brands)
+    assert parsed.category == "keyboards"
+    assert parsed.brand_key is None
+    assert parsed.excluded_brand_keys == ("logitech",)
+    assert parsed.connections == ("wireless",)
+    assert parsed.max_budget_usd == round(200 / CNY_TO_USD_REFERENCE_RATE, 2)
+
+    result = recommender.recommend(query)
+    assert result.action == "recommend"
+    assert result.candidates
+    assert all(item.category == "keyboards" for item in result.candidates)
+    assert all(item.brand != "Logitech" for item in result.candidates)
+    assert any(item.product_id == "KB-P-0030" for item in result.candidates)
+    assert result.applied_constraints["excluded_brands"] == ["Logitech"]
+    for item in result.candidates:
+        assert item.historical_price_usd is not None
+        assert item.historical_price_usd <= parsed.max_budget_usd
+        _assert_quotes_are_verbatim(recommender, item.product_id, item.evidence_quotes)
+
+
+def test_p1_4_brand_negation_wireless_mouse_under_300_cny_and_multi_brand_phrases(recommender):
+    mouse_res = recommender.recommend(
+        PresalesRecommendQuery(query_text="给我推荐个无线鼠标，不要罗技，300以内。")
+    )
+    assert mouse_res.action == "recommend"
+    assert mouse_res.candidates
+    assert all(item.category == "mice" for item in mouse_res.candidates)
+    assert all(item.brand != "Logitech" for item in mouse_res.candidates)
+    assert all(
+        item.historical_price_usd is not None
+        and item.historical_price_usd <= round(300 / CNY_TO_USD_REFERENCE_RATE, 2)
+        for item in mouse_res.candidates
+    )
+
+    for text, expected_excluded in [
+        ("别推荐雷蛇和罗技，帮我挑个游戏鼠标", {"razer", "logitech"}),
+        ("想买无线鼠标，不要罗技、微软，预算300块", {"logitech", "microsoft"}),
+        ("除了罗技以外，有没有300块以内的无线鼠标", {"logitech"}),
+        ("罗技不要，给我推荐个300块以内的无线鼠标", {"logitech"}),
+        ("不想买罗技的无线鼠标，300以内", {"logitech"}),
+        ("wireless mouse under 40 usd, no logitech", {"logitech"}),
+    ]:
+        parsed = parse_presales_constraints(
+            PresalesRecommendQuery(query_text=text),
+            known_brands=recommender._known_brands,
+        )
+        assert set(parsed.excluded_brand_keys) == expected_excluded
+        assert parsed.brand_key is None
+        res = recommender.recommend(PresalesRecommendQuery(query_text=text))
+        assert res.action == "recommend"
+        assert res.candidates
+        for item in res.candidates:
+            indexed = recommender.get_indexed(item.product_id)
+            assert indexed is not None
+            assert indexed.brand_key not in expected_excluded
+
+
+def test_p1_4_brand_negation_with_positive_brand_and_misfilled_llm_args(recommender):
+    # 排除罗技同时指定惠普：两者均可生效
+    combo = recommender.recommend(
+        PresalesRecommendQuery(query_text="别给我推荐罗技的，想看看惠普无线鼠标")
+    )
+    assert combo.action == "recommend"
+    assert combo.candidates
+    assert all(item.brand == "HP" for item in combo.candidates)
+
+    # 即使模型误把被否定品牌填进 brand 或 use_cases，也以原文否定为准，绝不反转成推荐罗技
+    misfilled_brand = recommender.recommend(
+        PresalesRecommendQuery(
+            category="键盘",
+            brand="罗技",
+            connection="无线",
+            max_budget_cny=200,
+            query_text="我想买把无线键盘，200块以内，不要罗技的。",
+        )
+    )
+    assert misfilled_brand.action == "recommend"
+    assert misfilled_brand.candidates
+    assert all(item.brand != "Logitech" for item in misfilled_brand.candidates)
+    assert any(item.product_id == "KB-P-0030" for item in misfilled_brand.candidates)
+
+    neg_in_brand = recommender.recommend(
+        PresalesRecommendQuery(category="鼠标", brand="不要罗技", connection="无线")
+    )
+    assert neg_in_brand.action == "recommend"
+    assert all(item.brand != "Logitech" for item in neg_in_brand.candidates)
+
+    neg_in_use_cases = parse_presales_constraints(
+        PresalesRecommendQuery(category="鼠标", use_cases=["不要罗技", "办公"]),
+        known_brands=recommender._known_brands,
+    )
+    assert neg_in_use_cases.excluded_brand_keys == ("logitech",)
+    assert neg_in_use_cases.raw_unmatched_use_cases == ()
+
+    # 防误判：正向品牌+“不超过预算”或“不要有线”绝不误排除正向品牌
+    positive_logi = parse_presales_constraints(
+        PresalesRecommendQuery(query_text="预算不超过300块的罗技无线鼠标"),
+        known_brands=recommender._known_brands,
+    )
+    assert positive_logi.brand_key == "logitech"
+    assert positive_logi.excluded_brand_keys == ()
+
+    logi_no_wired = parse_presales_constraints(
+        PresalesRecommendQuery(query_text="我想买罗技鼠标，不要有线的"),
+        known_brands=recommender._known_brands,
+    )
+    assert logi_no_wired.brand_key == "logitech"
+    assert logi_no_wired.excluded_brand_keys == ()
+    assert logi_no_wired.excluded_connections == ("wired",)
+
+
+def test_p1_4_brand_exclusion_is_hard_constraint_in_relaxed_and_zero_candidate_paths(recommender):
+    # 预算过低进入 no_match_relaxed 时，也绝不能违规推荐罗技
+    relaxed = recommender.recommend(
+        PresalesRecommendQuery(query_text="我想买把无线键盘，50块以内，不要罗技的。")
+    )
+    assert relaxed.action == "no_match_relaxed"
+    assert relaxed.candidates
+    assert all(item.brand != "Logitech" for item in relaxed.candidates)
+
+    # 显式冲突 brand="罗技" + excluded_brands=["罗技"]：严格执行排除，绝不返回罗技
+    conflict = recommender.recommend(
+        PresalesRecommendQuery(category="键盘", brand="罗技", excluded_brands=["罗技"])
+    )
+    assert conflict.action == "no_match_relaxed"
+    assert all(item.brand != "Logitech" for item in conflict.candidates)
+    assert any("冲突" in u for u in conflict.unmet_constraints)
+
+    # 若排除后池中无任何商品，必须坦诚返回空候选，绝不退回被排除品牌
+    only_logitech = [
+        item.product
+        for item in recommender._indexed
+        if item.product.category == "keyboards" and item.brand_key == "logitech"
+    ]
+    small_recommender = ProductRecommender(only_logitech)
+    empty_res = small_recommender.recommend(
+        PresalesRecommendQuery(query_text="我想买把无线键盘，不要罗技的")
+    )
+    assert empty_res.action == "no_match_relaxed"
+    assert empty_res.candidates == []
+    assert any("Logitech" in u for u in empty_res.unmet_constraints)
+
+
+def test_p1_7_connection_negation_wired_only_mouse_under_100_cny(recommender):
+    query = PresalesRecommendQuery(
+        query_text="我想买个鼠标，别给我推荐无线的，只要有线，预算100块。"
+    )
+    parsed = parse_presales_constraints(query, known_brands=recommender._known_brands)
+    assert parsed.category == "mice"
+    assert parsed.connections == ("wired",)
+    assert parsed.excluded_connections == ("wireless",)
+    assert parsed.max_budget_usd == round(100 / CNY_TO_USD_REFERENCE_RATE, 2)
+
+    decision = decide_presales_action(query, strict_match_count=2)
+    assert decision.resolved_connections == ["wired"]
+    assert decision.excluded_connections == ["wireless"]
+
+    result = recommender.recommend(query)
+    assert result.action == "recommend"
+    assert result.candidates
+    assert result.applied_constraints["connections"] == ["wired"]
+    assert result.applied_constraints["excluded_connections"] == ["wireless"]
+    for item in result.candidates:
+        indexed = recommender.get_indexed(item.product_id)
+        assert indexed is not None
+        assert "wired" in indexed.connection_types
+        assert "wireless" not in indexed.connection_types
+        assert "bluetooth" not in indexed.connection_types
+        assert item.historical_price_usd is not None
+        assert item.historical_price_usd <= parsed.max_budget_usd
+        _assert_quotes_are_verbatim(recommender, item.product_id, item.evidence_quotes)
+
+
+def test_p1_7_connection_negation_variants_dual_mode_exclusion_and_relaxed_hard_guard(recommender):
+    # 排除蓝牙但允许 2.4G 无线
+    no_bt = recommender.recommend(
+        PresalesRecommendQuery(query_text="别推荐蓝牙的，给我看看2.4G无线鼠标，300块以内")
+    )
+    assert no_bt.action == "recommend"
+    assert no_bt.candidates
+    for item in no_bt.candidates:
+        indexed = recommender.get_indexed(item.product_id)
+        assert indexed is not None
+        assert "wireless" in indexed.connection_types
+        assert "bluetooth" not in indexed.connection_types
+
+    # 排除有线（支持后置否定与英文表达）
+    for text in (
+        "只要有线鼠标，无线不要",
+        "wired mouse, non-wireless, under 20 usd",
+        "不要无线的，也不要蓝牙的，只要有线鼠标",
+    ):
+        parsed = parse_presales_constraints(PresalesRecommendQuery(query_text=text))
+        assert parsed.connections == ("wired",)
+        assert "wireless" in parsed.excluded_connections
+
+    # 模型误填 connection="无线" 且原文说“别给我推荐无线的，只要有线”，以否定为准
+    misfilled_conn = recommender.recommend(
+        PresalesRecommendQuery(
+            category="鼠标",
+            connection="无线",
+            max_budget_cny=100,
+            query_text="我想买个鼠标，别给我推荐无线的，只要有线，预算100块。",
+        )
+    )
+    assert misfilled_conn.action == "recommend"
+    for item in misfilled_conn.candidates:
+        indexed = recommender.get_indexed(item.product_id)
+        assert indexed is not None
+        assert "wireless" not in indexed.connection_types
+
+    # 双模有线/无线鼠标（MS-P-0004）在排除无线时绝不得混入
+    no_dual = recommender.recommend(
+        PresalesRecommendQuery(
+            category="鼠标",
+            connection="有线",
+            excluded_connections=["wireless"],
+            use_cases=["游戏", "高DPI"],
+            limit=5,
+        )
+    )
+    assert "MS-P-0004" not in {c.product_id for c in no_dual.candidates}
+    for item in no_dual.candidates:
+        indexed = recommender.get_indexed(item.product_id)
+        assert indexed is not None
+        assert "wireless" not in indexed.connection_types
+
+    # 预算过低进入 no_match_relaxed 时，也绝不能返回无线鼠标
+    relaxed_wired = recommender.recommend(
+        PresalesRecommendQuery(query_text="我想买个鼠标，别给我推荐无线的，只要有线，预算10块。")
+    )
+    assert relaxed_wired.action == "no_match_relaxed"
+    assert relaxed_wired.candidates
+    for item in relaxed_wired.candidates:
+        indexed = recommender.get_indexed(item.product_id)
+        assert indexed is not None
+        assert "wireless" not in indexed.connection_types
+
+    # 同时排除无线与有线后无已核验候选，必须坦诚返回空候选，绝不违背排除规则
+    impossible = recommender.recommend(
+        PresalesRecommendQuery(
+            category="鼠标",
+            excluded_connections=["wireless", "wired"],
+        )
+    )
+    assert impossible.action == "no_match_relaxed"
+    assert impossible.candidates == []
+    assert any("无线连接" in u and "有线连接" in u for u in impossible.unmet_constraints)
+
+
+def test_p1_4_and_p1_7_comma_contrast_clauses_preserve_wanted_brand_and_connection(recommender):
+    # 1) 连接方式逗号转折：“不要无线，有线就行” 绝不能把有线一并排除
+    conn_contrast_1 = recommender.recommend(
+        PresalesRecommendQuery(query_text="我想买个鼠标，不要无线，有线就行，预算100块。")
+    )
+    assert conn_contrast_1.action == "recommend"
+    assert conn_contrast_1.applied_constraints["connections"] == ["wired"]
+    assert conn_contrast_1.applied_constraints["excluded_connections"] == ["wireless"]
+    assert conn_contrast_1.candidates
+    for item in conn_contrast_1.candidates:
+        indexed = recommender.get_indexed(item.product_id)
+        assert indexed is not None
+        assert "wired" in indexed.connection_types
+        assert "wireless" not in indexed.connection_types
+
+    # 2) 连接方式后置否定逗号转折：“我要有线，无线不要”
+    conn_contrast_2 = parse_presales_constraints(
+        PresalesRecommendQuery(query_text="我要有线，无线不要，给我挑个鼠标"),
+        known_brands=recommender._known_brands,
+    )
+    assert conn_contrast_2.connections == ("wired",)
+    assert conn_contrast_2.excluded_connections == ("wireless",)
+
+    # 3) 品牌逗号转折：“不要罗技，雷蛇就行” / “不要罗技，索尼的可以”
+    brand_contrast_1 = parse_presales_constraints(
+        PresalesRecommendQuery(query_text="我想买个游戏鼠标，不要罗技，雷蛇就行"),
+        known_brands=recommender._known_brands,
+    )
+    assert brand_contrast_1.excluded_brand_keys == ("logitech",)
+    assert brand_contrast_1.brand_key == "razer"
+    razer_res = recommender.recommend(
+        PresalesRecommendQuery(query_text="我想买个游戏鼠标，不要罗技，雷蛇就行")
+    )
+    assert razer_res.action == "recommend"
+    assert razer_res.candidates
+    assert all(item.brand == "Razer" for item in razer_res.candidates)
+
+    brand_contrast_2 = parse_presales_constraints(
+        PresalesRecommendQuery(query_text="想买个降噪耳机，不要罗技，索尼的可以"),
+        known_brands=recommender._known_brands,
+    )
+    assert brand_contrast_2.excluded_brand_keys == ("logitech",)
+    assert brand_contrast_2.brand_key == "sony"
+
+    # 4) 品牌后置否定逗号转折：“我要雷蛇，罗技不要”
+    brand_contrast_3 = parse_presales_constraints(
+        PresalesRecommendQuery(query_text="我要雷蛇，罗技不要，推荐个鼠标"),
+        known_brands=recommender._known_brands,
+    )
+    assert brand_contrast_3.excluded_brand_keys == ("logitech",)
+    assert brand_contrast_3.brand_key == "razer"
+
+    # 5) 纯逗号品牌排除清单（句末/标点收尾）仍可同时排除多个品牌
+    comma_list_ex = parse_presales_constraints(
+        PresalesRecommendQuery(query_text="给我推荐个无线鼠标，不要罗技，雷蛇"),
+        known_brands=recommender._known_brands,
+    )
+    assert set(comma_list_ex.excluded_brand_keys) == {"logitech", "razer"}
+    assert comma_list_ex.brand_key is None
+
+    comma_list_mid = parse_presales_constraints(
+        PresalesRecommendQuery(query_text="不要罗技，雷蛇，预算300以内的无线鼠标"),
+        known_brands=recommender._known_brands,
+    )
+    assert set(comma_list_mid.excluded_brand_keys) == {"logitech", "razer"}
+    assert comma_list_mid.brand_key is None

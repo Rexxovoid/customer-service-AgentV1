@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -76,11 +76,102 @@ def load_catalog(path: Path) -> list[dict] | None:
         return None
 
 
+def _build_product_card(tool_name: str, data: dict) -> dict | None:
+    """从单个成功的 query_products / recommend_products 结果提取白名单商品卡片。"""
+    if tool_name == "query_products":
+        raw_products = data.get("products")
+        if not isinstance(raw_products, list) or not raw_products:
+            return None
+        products = [
+            {k: p.get(k) for k in ("id", "name", "brand", "model", "category_name")}
+            for p in raw_products[:5]
+            if isinstance(p, dict) and p.get("id")
+        ]
+        if not products:
+            return None
+        return {
+            "type": "products",
+            "needs_clarification": bool(data.get("needs_clarification")),
+            "total_matches": data.get("total_matches"),
+            "notice": data.get("notice"),
+            "products": products,
+        }
+    if tool_name == "recommend_products":
+        raw_candidates = data.get("candidates")
+        if not isinstance(raw_candidates, list) or not raw_candidates:
+            return None
+        products = [
+            {
+                "id": p.get("product_id"),
+                "name": p.get("name"),
+                "brand": p.get("brand"),
+                "model": p.get("model"),
+                "category_name": p.get("category_name"),
+            }
+            for p in raw_candidates[:5]
+            if isinstance(p, dict) and p.get("product_id")
+        ]
+        if not products:
+            return None
+        total_matches = data.get("total_strict_matches")
+        return {
+            "type": "products",
+            "needs_clarification": False,
+            "total_matches": (
+                total_matches
+                if isinstance(total_matches, int)
+                and not isinstance(total_matches, bool)
+                and total_matches > 0
+                else len(products)
+            ),
+            "notice": data.get("price_and_stock_notice"),
+            "products": products,
+        }
+    return None
+
+
+def _dedupe_product_cards(raw_cards: list[dict]) -> list[dict]:
+    """跨卡片严格按 product_id 去重并限制最多输出 MAX_PRODUCT_CARDS 张商品卡片。"""
+    result: list[dict] = []
+    seen_product_ids: set[str] = set()
+    for card in raw_cards:
+        if len(result) >= MAX_PRODUCT_CARDS:
+            break
+        unique_products: list[dict] = []
+        removed = 0
+        for product in card["products"]:
+            pid = product.get("id")
+            if not pid or pid in seen_product_ids:
+                removed += 1
+                continue
+            seen_product_ids.add(pid)
+            unique_products.append(product)
+        if not unique_products:
+            continue
+        total_matches = card["total_matches"]
+        if (
+            removed > 0
+            and isinstance(total_matches, int)
+            and not isinstance(total_matches, bool)
+        ):
+            total_matches = max(len(unique_products), total_matches - removed)
+        result.append(
+            {
+                **card,
+                "total_matches": total_matches,
+                "products": unique_products,
+            }
+        )
+    return result
+
+
 def turn_cards(messages, message_id: str) -> list[dict]:
     """从本轮成功的订单/商品工具artifact提取页面卡片字段。
 
     只读取当前HumanMessage之后、工具ok=True的结构化结果，不解析模型正文；
     订单归属已由query_order校验，失败或无权订单不出卡片。字段白名单，不含user_id。
+    若单轮内多步调用了商品查询/推荐工具，仅保留最后一次成功的商品工具批次并严格按 product_id 去重，
+    防止已被纠偏覆盖的旧工具候选或重复商品泄漏到页面卡片。
     """
     start = next(
         (
@@ -92,8 +183,25 @@ def turn_cards(messages, message_id: str) -> list[dict]:
     )
     if start is None:
         return []
-    cards, seen = [], set()
+
+    order_cards: list[dict] = []
+    seen_orders: set[str] = set()
+    call_to_batch: dict[str, int] = {}
+    batch_seq = 0
+    has_ai_batches = False
+    # 每条记录：(batch_id, card_or_none, applied_category_name)
+    product_events: list[tuple[int, dict | None, str | None]] = []
+
     for message in messages[start + 1 :]:
+        if isinstance(message, AIMessage):
+            tool_calls = getattr(message, "tool_calls", None) or []
+            if tool_calls:
+                has_ai_batches = True
+                for call in tool_calls:
+                    if isinstance(call, dict) and call.get("id"):
+                        call_to_batch[call["id"]] = batch_seq
+                batch_seq += 1
+            continue
         if not isinstance(message, ToolMessage) or message.status == "error":
             continue
         artifact = message.artifact if isinstance(message.artifact, dict) else {}
@@ -101,10 +209,11 @@ def turn_cards(messages, message_id: str) -> list[dict]:
         if not isinstance(data, dict):
             continue
         if message.name == "query_order" and data.get("order_id"):
-            key = ("order", data["order_id"])
-            if key in seen or sum(c["type"] == "order" for c in cards) >= MAX_ORDER_CARDS:
+            order_id = data["order_id"]
+            if order_id in seen_orders or len(order_cards) >= MAX_ORDER_CARDS:
                 continue
-            cards.append(
+            seen_orders.add(order_id)
+            order_cards.append(
                 {
                     "type": "order",
                     **{
@@ -127,61 +236,51 @@ def turn_cards(messages, message_id: str) -> list[dict]:
                     ],
                 }
             )
-        elif message.name == "query_products" and data.get("products"):
-            products = [
-                {k: p.get(k) for k in ("id", "name", "brand", "model", "category_name")}
-                for p in data["products"][:5]
-                if isinstance(p, dict)
-            ]
-            key = ("products", tuple(p["id"] for p in products))
-            if key in seen or sum(c["type"] == "products" for c in cards) >= MAX_PRODUCT_CARDS:
-                continue
-            cards.append(
-                {
-                    "type": "products",
-                    "needs_clarification": bool(data.get("needs_clarification")),
-                    "total_matches": data.get("total_matches"),
-                    "notice": data.get("notice"),
-                    "products": products,
-                }
+        elif message.name in {"query_products", "recommend_products"}:
+            card = _build_product_card(message.name, data)
+            applied = data.get("applied_constraints")
+            applied_cat = (
+                applied.get("category_name")
+                if isinstance(applied, dict) and isinstance(applied.get("category_name"), str)
+                else None
             )
-        elif message.name == "recommend_products" and isinstance(data.get("candidates"), list):
-            products = [
-                {
-                    "id": p.get("product_id"),
-                    "name": p.get("name"),
-                    "brand": p.get("brand"),
-                    "model": p.get("model"),
-                    "category_name": p.get("category_name"),
-                }
-                for p in data["candidates"][:5]
-                if isinstance(p, dict) and p.get("product_id")
-            ]
-            if not products:
-                continue
-            key = ("products", tuple(p["id"] for p in products))
-            if key in seen or sum(c["type"] == "products" for c in cards) >= MAX_PRODUCT_CARDS:
-                continue
-            total_matches = data.get("total_strict_matches")
-            cards.append(
-                {
-                    "type": "products",
-                    "needs_clarification": False,
-                    "total_matches": (
-                        total_matches
-                        if isinstance(total_matches, int)
-                        and not isinstance(total_matches, bool)
-                        and total_matches > 0
-                        else len(products)
-                    ),
-                    "notice": data.get("price_and_stock_notice"),
-                    "products": products,
-                }
-            )
-        else:
+            if has_ai_batches:
+                call_batch = call_to_batch.get(message.tool_call_id)
+                if call_batch is None:
+                    call_batch = batch_seq
+                    batch_seq += 1
+            else:
+                call_batch = len(product_events)
+            product_events.append((call_batch, card, applied_cat))
+
+    if not product_events:
+        return order_cards
+
+    if has_ai_batches:
+        # 多轮工具调用中，后一次成功的商品工具批次覆盖前序批次（即使最新批次合法返回 0 候选）。
+        latest_batch = max(batch_id for batch_id, _, _ in product_events)
+        active_cards = [
+            card for batch_id, card, _ in product_events if batch_id == latest_batch and card
+        ]
+        return order_cards + _dedupe_product_cards(active_cards)
+
+    # 无 AIMessage 上下文（如单测直接传 ToolMessage 列表）时：同品类后发覆盖前发。
+    kept: list[tuple[frozenset[str], dict]] = []
+    for _, card, applied_cat in product_events:
+        if card is None:
+            if applied_cat:
+                kept = [(cats, c) for cats, c in kept if applied_cat not in cats]
+            else:
+                kept = []
             continue
-        seen.add(key)
-    return cards
+        cat_sig = frozenset(
+            p["category_name"] for p in card["products"] if p.get("category_name")
+        )
+        if cat_sig:
+            kept = [(cats, c) for cats, c in kept if cats != cat_sig]
+        kept.append((cat_sig, card))
+    selected_cards = [c for _, c in kept[-MAX_PRODUCT_CARDS:]]
+    return order_cards + _dedupe_product_cards(selected_cards)
 
 
 class ChatRequest(BaseModel):

@@ -29,11 +29,11 @@ from orderagent.schemas.product_schema import (
     PresalesRecommendQuery,
     RecommendedProductItem,
     StoredProduct,
+    format_historical_price_fields,
 )
 
 CategoryLiteral = Literal["mice", "keyboards", "headphones"]
 
-HISTORICAL_PRICE_NOTICE = "2016年历史参考价，非当前售价"
 BUDGET_CONVERSION_NOTE_TEMPLATE = (
     "已按固定参考汇率 1 USD ≈ {rate:g} CNY 将人民币预算近似换算为美元历史参考价区间"
     "（仅用于2016年历史参考价筛选，非实时汇率及当前售价）。"
@@ -678,7 +678,10 @@ class ParsedPresalesConstraints:
     unsupported_category: str | None = None
     brand_key: str | None = None
     brand_display: str | None = None
+    excluded_brand_keys: tuple[str, ...] = ()
+    excluded_brand_displays: tuple[str, ...] = ()
     connections: tuple[str, ...] = ()
+    excluded_connections: tuple[str, ...] = ()
     features: tuple[str, ...] = ()
     spec_traits: tuple[str, ...] = ()
     raw_unmatched_use_cases: tuple[str, ...] = ()
@@ -695,7 +698,9 @@ class ParsedPresalesConstraints:
     def has_verifiable_preferences(self) -> bool:
         return bool(
             self.brand_key
+            or self.excluded_brand_keys
             or self.connections
+            or self.excluded_connections
             or self.features
             or self.min_budget_usd is not None
             or self.max_budget_usd is not None
@@ -916,6 +921,192 @@ def _parse_category(
     return None, None
 
 
+_NOISY_BRAND_ALIASES = frozenset({"blue", "boss", "jam", "cad", "tt"})
+
+_NEG_PREFIX_RE_PART = (
+    r"(?:"
+    r"(?:别|不要|不用|不想|不愿)(?:再)?(?:给我|帮我|向我)?(?:推荐|推|买|选|看|考虑|用)?|"
+    r"(?<!是)不是|"
+    r"不(?:推荐|考虑|想买|想要|喜欢|需要|要|看|选|买|用)|"
+    r"排除|避开|除了|去掉|剔除|屏蔽|拒绝|非(?!常)|"
+    r"(?<![a-z0-9])(?:exclude|excluding|except|without|avoid|not|no)(?![a-z0-9])|"
+    r"(?<![a-z0-9])non-"
+    r")"
+)
+_NEG_LIST_SEP_STRICT_RE_PART = r"\s*(?:、|/|和|与|跟|或者|或|以及|及|\band\b|\bor\b)\s*"
+_NEG_POST_TRIGGER_RE_PART = (
+    r"(?:除外|不要|不需要|别给我推荐|别推荐|别推|不推荐|不考虑|不想买|不喜欢|排除|不行|"
+    r"(?<![a-z0-9])pass(?![a-z0-9]))"
+    r"(?=$|[，,。！？!?;；\s]|了|哈|呀|啊|哦|呢)"
+)
+
+
+def _alias_regex_piece(alias: str) -> str:
+    if alias == "apple":
+        return r"(?<![a-z0-9])apple(?![a-z0-9])(?!\s*mac)"
+    if alias == "苹果":
+        return r"苹果(?!电脑)"
+    if re.search(r"[\u4e00-\u9fff]", alias):
+        return re.escape(alias)
+    return rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])"
+
+
+def _build_brand_candidates(
+    known_brands: Mapping[str, str] | None = None,
+) -> list[tuple[str, str, str]]:
+    candidates: list[tuple[str, str, str]] = [
+        (alias, key, display)
+        for alias, (key, display) in BRAND_ALIAS_LOOKUP.items()
+        if alias not in _NOISY_BRAND_ALIASES
+    ]
+    if known_brands:
+        for key, display in known_brands.items():
+            if key not in BRAND_ALIAS_LOOKUP and key not in _NOISY_BRAND_ALIASES and len(key) >= 3:
+                candidates.append((key, key, display))
+    candidates.sort(key=lambda item: (-len(item[0]), item[0]))
+    return candidates
+
+
+def _mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    chars = list(text)
+    for start, end in spans:
+        for idx in range(start, end):
+            chars[idx] = " "
+    return "".join(chars)
+
+
+def _extract_negated_brands(
+    text: str,
+    known_brands: Mapping[str, str] | None = None,
+) -> tuple[list[tuple[str, str]], str]:
+    """在正向品牌识别前先抽取中文/英文品牌排除短语并掩码，防止“不要罗技”被反转。"""
+    if not text:
+        return [], text
+    candidates = _build_brand_candidates(known_brands)
+    if not candidates:
+        return [], text
+
+    alias_to_pair: dict[str, tuple[str, str]] = {}
+    pieces: list[str] = []
+    for alias, key, display in candidates:
+        alias_cf = alias.casefold()
+        if alias_cf not in alias_to_pair:
+            alias_to_pair[alias_cf] = (key, display)
+            pieces.append(_alias_regex_piece(alias_cf))
+
+    brand_unit = rf"(?:{'|'.join(pieces)})"
+    brand_unit_re = re.compile(brand_unit, re.I)
+    strict_brand_list = rf"{brand_unit}(?:{_NEG_LIST_SEP_STRICT_RE_PART}{brand_unit})*"
+    comma_brand_list = rf"{strict_brand_list}(?:\s*[，,]\s*{strict_brand_list})+"
+
+    # 逗号串联多品牌仅在逗号列表以句末/标点/全否定收尾时生效，避免吞掉“不要罗技，雷蛇就行”等转折句。
+    prefix_re = re.compile(
+        rf"{_NEG_PREFIX_RE_PART}\s*(?:"
+        rf"(?P<brands_comma>{comma_brand_list})"
+        r"(?:牌子?|品牌)?(?:以外|之外|除外)?(?:的|了)?"
+        r"(?=$|[，,。！？!?;；]|都?(?:不要|不考虑|不行|排除|除外))|"
+        rf"(?P<brands_strict>{strict_brand_list})"
+        r"(?:牌子?|品牌)?(?:以外|之外|除外)?(?:的|了)?"
+        r")",
+        re.I,
+    )
+    post_re = re.compile(
+        rf"(?P<brands>{strict_brand_list})(?:的|牌子?|品牌)?\s*{_NEG_POST_TRIGGER_RE_PART}",
+        re.I,
+    )
+
+    excluded: list[tuple[str, str]] = []
+    seen_keys: set[str] = set()
+    spans: list[tuple[int, int]] = []
+
+    def collect_brands(chunk: str) -> None:
+        for bm in brand_unit_re.finditer(chunk):
+            pair = alias_to_pair.get(bm.group(0).casefold())
+            if pair and pair[0] not in seen_keys:
+                seen_keys.add(pair[0])
+                excluded.append(pair)
+
+    for match in prefix_re.finditer(text):
+        collect_brands(match.group("brands_comma") or match.group("brands_strict"))
+        spans.append(match.span())
+
+    masked = _mask_spans(text, spans)
+    post_spans: list[tuple[int, int]] = []
+    for match in post_re.finditer(masked):
+        collect_brands(match.group("brands"))
+        post_spans.append(match.span())
+
+    return excluded, _mask_spans(masked, post_spans)
+
+
+def _build_connection_negation_patterns() -> tuple[
+    re.Pattern[str], re.Pattern[str], re.Pattern[str], dict[str, str]
+]:
+    entries: list[tuple[str, str]] = []
+    for conn_key, aliases in CONNECTION_ALIASES.items():
+        for alias in aliases:
+            entries.append((alias.casefold(), conn_key))
+    entries.sort(key=lambda item: (-len(item[0]), item[0]))
+
+    alias_to_conn: dict[str, str] = {}
+    pieces: list[str] = []
+    for alias_cf, conn_key in entries:
+        if alias_cf not in alias_to_conn:
+            alias_to_conn[alias_cf] = conn_key
+            pieces.append(_alias_regex_piece(alias_cf))
+
+    conn_unit = rf"(?:{'|'.join(pieces)})"
+    conn_unit_re = re.compile(conn_unit, re.I)
+    conn_list = rf"{conn_unit}(?:{_NEG_LIST_SEP_STRICT_RE_PART}{conn_unit})*"
+
+    prefix_re = re.compile(
+        rf"{_NEG_PREFIX_RE_PART}\s*(?P<conns>{conn_list})"
+        r"(?:连接|方式|模式|接口)?(?:以外|之外|除外)?(?:的|了)?",
+        re.I,
+    )
+    post_re = re.compile(
+        rf"(?P<conns>{conn_list})(?:连接|方式|模式|接口)?(?:的)?\s*{_NEG_POST_TRIGGER_RE_PART}",
+        re.I,
+    )
+    return prefix_re, post_re, conn_unit_re, alias_to_conn
+
+
+(
+    _RE_CONN_NEG_PREFIX,
+    _RE_CONN_NEG_POST,
+    _RE_CONN_UNIT,
+    _CONN_ALIAS_TO_KEY,
+) = _build_connection_negation_patterns()
+
+
+def _extract_negated_connections(text: str) -> tuple[list[str], str]:
+    """在正向连接方式识别前先抽取否定连接方式短语并掩码，防止“不要无线”被当成无线需求。"""
+    if not text:
+        return [], text
+    excluded: list[str] = []
+    spans: list[tuple[int, int]] = []
+
+    def collect_conns(chunk: str) -> None:
+        for cm in _RE_CONN_UNIT.finditer(chunk):
+            conn_key = _CONN_ALIAS_TO_KEY.get(cm.group(0).casefold())
+            if conn_key:
+                _append_unique(excluded, conn_key)
+
+    for match in _RE_CONN_NEG_PREFIX.finditer(text):
+        collect_conns(match.group("conns"))
+        spans.append(match.span())
+
+    masked = _mask_spans(text, spans)
+    post_spans: list[tuple[int, int]] = []
+    for match in _RE_CONN_NEG_POST.finditer(masked):
+        collect_conns(match.group("conns"))
+        post_spans.append(match.span())
+
+    return excluded, _mask_spans(masked, post_spans)
+
+
 def _parse_brand(
     explicit_brand: str | None,
     query_text: str | None,
@@ -929,18 +1120,11 @@ def _parse_brand(
         return None, None
     lowered = query_text.casefold()
     # 先匹配预置中英文品牌表（按长度降序避免短词抢占）
-    candidates: list[tuple[str, str, str]] = [
-        (alias, key, display) for alias, (key, display) in BRAND_ALIAS_LOOKUP.items()
-    ]
-    if known_brands:
-        for key, display in known_brands.items():
-            if key not in BRAND_ALIAS_LOOKUP and len(key) >= 3:
-                candidates.append((key, key, display))
-    candidates.sort(key=lambda item: -len(item[0]))
+    candidates = _build_brand_candidates(known_brands)
     for alias, key, display in candidates:
-        if alias in {"blue", "boss", "jam", "cad", "tt"}:
-            continue
         if alias == "apple" and re.search(r"苹果电脑|apple\s*mac", lowered):
+            continue
+        if alias == "苹果" and "苹果电脑" in lowered:
             continue
         if _contains_term(lowered, alias):
             return key, display
@@ -1041,21 +1225,115 @@ def parse_presales_constraints(
 ) -> ParsedPresalesConstraints:
     """将结构化入参与口语化文本统一解析为确定性售前约束对象。"""
     category, unsupported_category = _parse_category(query.category, query.query_text)
-    brand_key, brand_display = _parse_brand(query.brand, query.query_text, known_brands)
+
+    excluded_brand_keys: list[str] = []
+    excluded_brand_displays: list[str] = []
+    text_excluded_brand_keys: set[str] = set()
+
+    def add_excluded_brand(key: str, display: str, *, from_text: bool = False) -> None:
+        if key and key not in excluded_brand_keys:
+            excluded_brand_keys.append(key)
+            excluded_brand_displays.append(display)
+        if from_text and key:
+            text_excluded_brand_keys.add(key)
+
+    # 1. 先解析显式 excluded_brands 列表（兼容单个别名或顿号/逗号分隔）
+    for raw_ex_brand in query.excluded_brands:
+        neg_from_item, remainder = _extract_negated_brands(raw_ex_brand, known_brands)
+        if neg_from_item:
+            for key, display in neg_from_item:
+                add_excluded_brand(key, display)
+            raw_clean = remainder.strip()
+        else:
+            raw_clean = raw_ex_brand.strip()
+        if not raw_clean:
+            continue
+        if raw_clean.casefold() in BRAND_ALIAS_LOOKUP or canonicalize_brand_key(raw_clean) in (
+            known_brands or {}
+        ):
+            key, display = resolve_brand_alias(raw_clean, known_brands)
+            add_excluded_brand(key, display)
+        else:
+            parts = [
+                p.strip()
+                for p in re.split(r"[、，,/]|和|与|跟|或者|或|以及", raw_clean)
+                if p.strip()
+            ]
+            for part in parts:
+                key, display = resolve_brand_alias(part, known_brands)
+                add_excluded_brand(key, display)
+
+    # 2. 若模型误把否定品牌写进 query.brand（如 brand="不要罗技"），先剥离进 excluded_brands
+    explicit_brand = query.brand
+    if explicit_brand:
+        neg_in_brand, brand_rem = _extract_negated_brands(explicit_brand, known_brands)
+        if neg_in_brand:
+            for key, display in neg_in_brand:
+                add_excluded_brand(key, display, from_text=True)
+            explicit_brand = brand_rem.strip() or None
+
+    # 3. 在正向品牌抽取前，先从 query_text 抽取并掩码所有否定品牌短语
+    brand_masked_query_text = query.query_text
+    if query.query_text:
+        neg_from_text, brand_masked_query_text = _extract_negated_brands(
+            query.query_text, known_brands
+        )
+        for key, display in neg_from_text:
+            add_excluded_brand(key, display, from_text=True)
+
+    brand_key, brand_display = _parse_brand(explicit_brand, brand_masked_query_text, known_brands)
+    # 若 query_text 明确否定了某品牌，但调用方仍误将其填入正向 brand，以用户原文否定为准
+    if brand_key and brand_key in text_excluded_brand_keys:
+        brand_key, brand_display = None, None
 
     connections: list[str] = []
+    excluded_connections: list[str] = []
+    text_excluded_connections: set[str] = set()
     features: list[str] = []
     spec_traits: list[str] = []
     raw_unmatched_use_cases: list[str] = []
 
-    def absorb_text(text: str, *, record_unmatched: bool = False) -> None:
+    def add_excluded_connection(conn_key: str, *, from_text: bool = False) -> None:
+        _append_unique(excluded_connections, conn_key)
+        if from_text:
+            text_excluded_connections.add(conn_key)
+
+    # 先解析显式 excluded_connections 列表
+    for raw_ex_conn in query.excluded_connections:
+        conn_clean = re.sub(
+            r"无线充电|wireless\s+charging", " ", raw_ex_conn.casefold(), flags=re.I
+        )
+        neg_conns, rem_conn = _extract_negated_connections(conn_clean)
+        for conn_key in neg_conns:
+            add_excluded_connection(conn_key)
+        for conn_key, aliases in CONNECTION_ALIASES.items():
+            if any(_contains_term(rem_conn, alias) for alias in aliases):
+                add_excluded_connection(conn_key)
+
+    def absorb_text(
+        text: str, *, record_unmatched: bool = False, from_query_text: bool = False
+    ) -> None:
         lowered = text.casefold()
         matched_any = False
 
-        # 先剥离"无线充电"等复合词，避免被误识别为普通"无线连接"
+        # 若 use_cases 等字段中混入品牌排除表达，一并纳入 excluded_brands
+        if record_unmatched:
+            neg_brands, _ = _extract_negated_brands(text, known_brands)
+            if neg_brands:
+                for key, display in neg_brands:
+                    add_excluded_brand(key, display, from_text=True)
+                matched_any = True
+
+        # 先剥离"无线充电"等复合词，再抽取否定连接方式并掩码，最后抽取正向连接方式
         conn_text = re.sub(r"无线充电|wireless\s+charging", " ", lowered, flags=re.I)
+        neg_conns, positive_conn_text = _extract_negated_connections(conn_text)
+        if neg_conns:
+            for conn_key in neg_conns:
+                add_excluded_connection(conn_key, from_text=True)
+            matched_any = True
+
         for conn_key, aliases in CONNECTION_ALIASES.items():
-            if any(_contains_term(conn_text, alias) for alias in aliases):
+            if any(_contains_term(positive_conn_text, alias) for alias in aliases):
                 _append_unique(connections, conn_key)
                 matched_any = True
 
@@ -1077,13 +1355,23 @@ def parse_presales_constraints(
 
         if record_unmatched and not matched_any:
             _append_unique(raw_unmatched_use_cases, text.strip())
+        elif from_query_text:
+            pass
 
     if query.connection:
         absorb_text(query.connection, record_unmatched=True)
     for uc in query.use_cases:
         absorb_text(uc, record_unmatched=True)
     if query.query_text:
-        absorb_text(query.query_text, record_unmatched=False)
+        absorb_text(query.query_text, record_unmatched=False, from_query_text=True)
+
+    # 若原文已明确否定某连接方式（如“别给我推荐无线的”），剔除误入正向列表的同连接方式
+    if text_excluded_connections:
+        connections = [c for c in connections if c not in text_excluded_connections]
+
+    # 若在 use_cases 中补充发现了品牌否定且与正向 brand 冲突，同样以否定为准
+    if brand_key and brand_key in text_excluded_brand_keys:
+        brand_key, brand_display = None, None
 
     # 如果同时出现 bluetooth 和 wireless，以 bluetooth 为更严格要求（所有蓝牙项都带有 wireless）
     if "bluetooth" in connections and "wireless" in connections:
@@ -1116,12 +1404,13 @@ def parse_presales_constraints(
     if min_usd is None and max_usd is None and query.query_text:
         min_usd, max_usd, used_cny, budget_note = _parse_budget_from_text(query.query_text)
 
-    # 型号提示：在 query_text 中检测具体商品ID或典型型号码（兼容相邻中文字符，排除系统/货币/接口词）
+    # 型号提示：在 query_text（掩码否定品牌后）中检测具体商品ID或典型型号码
     model_hint: str | None = None
-    if query.query_text and not query.compare_models:
+    model_scan_text = brand_masked_query_text or ""
+    if model_scan_text and not query.compare_models:
         id_match = re.search(
             r"(?<![a-z0-9])(?:HP|MS|KB)-P-\d{4}(?![a-z0-9])",
-            query.query_text,
+            model_scan_text,
             re.I,
         )
         if id_match:
@@ -1129,7 +1418,7 @@ def parse_presales_constraints(
         else:
             for code_match in re.finditer(
                 r"(?<![a-z0-9])[a-z]{1,6}[-]?\d{2,4}[a-z0-9]{0,3}(?![a-z0-9])",
-                query.query_text,
+                model_scan_text,
                 re.I,
             ):
                 token = code_match.group(0)
@@ -1156,8 +1445,12 @@ def parse_presales_constraints(
         applied["unsupported_category"] = unsupported_category
     if brand_display:
         applied["brand"] = brand_display
+    if excluded_brand_displays:
+        applied["excluded_brands"] = list(excluded_brand_displays)
     if connections:
         applied["connections"] = list(connections)
+    if excluded_connections:
+        applied["excluded_connections"] = list(excluded_connections)
     if features:
         applied["features"] = list(features)
     if spec_traits:
@@ -1176,7 +1469,10 @@ def parse_presales_constraints(
         unsupported_category=unsupported_category,
         brand_key=brand_key,
         brand_display=brand_display,
+        excluded_brand_keys=tuple(excluded_brand_keys),
+        excluded_brand_displays=tuple(excluded_brand_displays),
         connections=tuple(connections),
+        excluded_connections=tuple(excluded_connections),
         features=tuple(features),
         spec_traits=tuple(spec_traits),
         raw_unmatched_use_cases=tuple(raw_unmatched_use_cases),
@@ -1237,7 +1533,9 @@ def decide_presales_action(
         "resolved_category": constraints.category,
         "unsupported_category": constraints.unsupported_category,
         "resolved_brand": constraints.brand_display,
+        "excluded_brands": list(constraints.excluded_brand_displays),
         "resolved_connections": list(constraints.connections),
+        "excluded_connections": list(constraints.excluded_connections),
         "resolved_features": list(constraints.features),
         "unrecorded_requested_traits": [
             *constraints.spec_traits,
@@ -1317,15 +1615,10 @@ def decide_presales_action(
 def _format_historical_price(
     price_usd: float | None, *, show_cny_approx: bool = False
 ) -> tuple[str, float | None]:
-    if price_usd is None:
-        return "2016年历史参考价未记载（当前售价及库存未知）", None
-    cny_approx = round(price_usd * CNY_TO_USD_REFERENCE_RATE, 2)
-    if show_cny_approx:
-        return (
-            f"{price_usd:.2f} USD（约合人民币 {cny_approx:.0f} 元；{HISTORICAL_PRICE_NOTICE}）",
-            cny_approx,
-        )
-    return f"{price_usd:.2f} USD（{HISTORICAL_PRICE_NOTICE}）", cny_approx
+    _, cny_approx, display = format_historical_price_fields(
+        price_usd, show_cny_approx=show_cny_approx
+    )
+    return display, cny_approx
 
 
 def _build_known_specs_summary(item: IndexedProduct) -> str:
@@ -1518,9 +1811,25 @@ class ProductRecommender:
         candidates.sort(key=lambda row: (row[0], row[1], row[2]))
         return candidates[0][3]
 
+    def _violates_hard_exclusions(
+        self, item: IndexedProduct, constraints: ParsedPresalesConstraints
+    ) -> bool:
+        """品牌与连接方式排除属于硬约束，严格筛选与放宽兜底均不得违反。"""
+        if constraints.excluded_brand_keys and item.brand_key in constraints.excluded_brand_keys:
+            return True
+        if constraints.excluded_connections:
+            # 历史目录未记载连接方式时无法确认满足排除条件，不得将未标注款混入结果。
+            if not item.connection_types:
+                return True
+            if any(conn in item.connection_types for conn in constraints.excluded_connections):
+                return True
+        return False
+
     def _matches_strict(
         self, item: IndexedProduct, constraints: ParsedPresalesConstraints
     ) -> bool:
+        if self._violates_hard_exclusions(item, constraints):
+            return False
         if constraints.category and item.product.category != constraints.category:
             return False
         if constraints.brand_key and item.brand_key != constraints.brand_key:
@@ -1651,10 +1960,17 @@ class ProductRecommender:
 
         if constraints.brand_key and item.brand_key == constraints.brand_key:
             reasons.append(f"符合品牌要求：{item.product.brand}")
+        if constraints.excluded_brand_displays:
+            reasons.append(f"已排除品牌：{'、'.join(constraints.excluded_brand_displays)}")
 
         for conn in constraints.connections:
             if conn in item.connection_types:
                 add_reason_with_evidence(f"支持{CONNECTION_LABELS[conn]}", conn)
+        if constraints.excluded_connections:
+            excluded_conn_labels = "、".join(
+                CONNECTION_LABELS[c] for c in constraints.excluded_connections
+            )
+            reasons.append(f"已排除连接方式：{excluded_conn_labels}")
 
         for feat in constraints.features:
             if feat in item.features:
@@ -1762,12 +2078,43 @@ class ProductRecommender:
             for item in self._indexed
             if constraints.category is None or item.product.category == constraints.category
         ]
+        eligible_pool = [
+            item for item in cat_pool if not self._violates_hard_exclusions(item, constraints)
+        ]
         cat_label = (
             CATEGORY_DISPLAY_NAMES[constraints.category] if constraints.category else "商品"
         )
 
+        if constraints.brand_key and constraints.brand_key in constraints.excluded_brand_keys:
+            unmet.append(
+                f"品牌条件冲突：同时要求并排除了「{constraints.brand_display}」，已严格执行排除规则"
+            )
+        conflict_conns = [
+            CONNECTION_LABELS[c]
+            for c in constraints.connections
+            if c in constraints.excluded_connections
+        ]
+        if conflict_conns:
+            unmet.append(
+                f"连接方式条件冲突：同时要求并排除了「{'、'.join(conflict_conns)}」，已严格执行排除规则"
+            )
+
+        if cat_pool and not eligible_pool:
+            ex_parts: list[str] = []
+            if constraints.excluded_brand_displays:
+                ex_parts.append(f"品牌「{'、'.join(constraints.excluded_brand_displays)}」")
+            if constraints.excluded_connections:
+                ex_parts.append(
+                    "连接方式「"
+                    + "、".join(CONNECTION_LABELS[c] for c in constraints.excluded_connections)
+                    + "」"
+                )
+            ex_desc = "和".join(ex_parts) if ex_parts else "指定排除项"
+            unmet.append(f"在严格排除{ex_desc}后，历史目录中已无可选的{cat_label}")
+            return unmet
+
         if constraints.brand_key:
-            brand_hits = [i for i in cat_pool if i.brand_key == constraints.brand_key]
+            brand_hits = [i for i in eligible_pool if i.brand_key == constraints.brand_key]
             if not brand_hits:
                 all_brand_hits = [
                     i for i in self._indexed if i.brand_key == constraints.brand_key
@@ -1780,25 +2127,27 @@ class ProductRecommender:
                     )
 
         for conn in constraints.connections:
-            if not any(conn in i.connection_types for i in cat_pool):
+            if not any(conn in i.connection_types for i in eligible_pool):
                 unmet.append(f"历史目录中的{cat_label}均未记载「{CONNECTION_LABELS[conn]}」证据")
 
         for feat in constraints.features:
-            if not any(feat in i.features for i in cat_pool):
+            if not any(feat in i.features for i in eligible_pool):
                 unmet.append(f"历史目录中的{cat_label}均未记载「{FEATURE_LABELS[feat]}」证据")
 
         if not constraints.has_verifiable_preferences:
             for spec in constraints.spec_traits:
                 label, _, _ = SPEC_TRAIT_META[spec]
-                if not any(spec in i.spec_traits for i in cat_pool):
+                if not any(spec in i.spec_traits for i in eligible_pool):
                     unmet.append(
                         f"历史目录中的{cat_label}均未记载「{label}」相关参数，无法确认是否满足"
                     )
             for raw_req in constraints.raw_unmatched_use_cases:
-                if not any(_match_raw_requirement(i, raw_req) is not None for i in cat_pool):
+                if not any(_match_raw_requirement(i, raw_req) is not None for i in eligible_pool):
                     unmet.append(f"历史目录中的{cat_label}均未记载「{raw_req}」相关证据")
 
-        priced = [i.historical_price_usd for i in cat_pool if i.historical_price_usd is not None]
+        priced = [
+            i.historical_price_usd for i in eligible_pool if i.historical_price_usd is not None
+        ]
         if priced:
             min_avail, max_avail = min(priced), max(priced)
             if constraints.max_budget_usd is not None and constraints.max_budget_usd < min_avail:
@@ -1816,8 +2165,15 @@ class ProductRecommender:
             parts: list[str] = []
             if constraints.brand_display:
                 parts.append(f"品牌={constraints.brand_display}")
+            if constraints.excluded_brand_displays:
+                parts.append(f"排除品牌={'、'.join(constraints.excluded_brand_displays)}")
             for conn in constraints.connections:
                 parts.append(f"连接={CONNECTION_LABELS[conn]}")
+            if constraints.excluded_connections:
+                parts.append(
+                    "排除连接="
+                    + "、".join(CONNECTION_LABELS[c] for c in constraints.excluded_connections)
+                )
             for feat in constraints.features:
                 parts.append(f"特性={FEATURE_LABELS[feat]}")
             if constraints.min_budget_usd is not None or constraints.max_budget_usd is not None:
@@ -2117,13 +2473,28 @@ class ProductRecommender:
                 budget_conversion_note=constraints.budget_note,
             )
 
-        # 3. 无严格匹配 -> 透明放宽（no_match_relaxed），绝不编造参数
+        # 3. 无严格匹配 -> 透明放宽（no_match_relaxed），绝不编造参数且绝不违背排除硬约束
         unmet_constraints = self._diagnose_unmet_constraints(constraints)
         relaxed_pool = [
             item
             for item in self._indexed
-            if constraints.category is None or item.product.category == constraints.category
+            if (constraints.category is None or item.product.category == constraints.category)
+            and not self._violates_hard_exclusions(item, constraints)
         ]
+        if not relaxed_pool:
+            summary = (
+                "严格遵守您的排除条件后，2016年历史目录中没有可推荐的候选商品；"
+                "已列出未满足的具体约束，未推荐您明确排除的品牌或连接方式。"
+            )
+            return PresalesRecommendationResult(
+                action="no_match_relaxed",
+                summary=summary,
+                candidates=[],
+                unmet_constraints=unmet_constraints,
+                applied_constraints=constraints.applied_constraints_dict,
+                total_strict_matches=0,
+                budget_conversion_note=constraints.budget_note,
+            )
         scored_relaxed = [
             (*self._score_candidate(item, constraints), item.product.id, item)
             for item in relaxed_pool
