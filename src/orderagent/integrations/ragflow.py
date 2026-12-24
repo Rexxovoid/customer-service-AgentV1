@@ -34,7 +34,7 @@ from orderagent.schemas.support_schema import (
     LastAdviceFeedback,
     SupportKnowledge,
 )
-from orderagent.settings import PROJECT_ROOT, ConfigurationError
+from orderagent.settings import LOCAL_HTTP_GATEWAY_HOSTS, PROJECT_ROOT, ConfigurationError
 from orderagent.support_symptoms import (
     SAFETY_RISK_TERMS,
     adapt_experience_reply,
@@ -694,9 +694,14 @@ class RagflowKnowledge:
         return None
 
     def __init__(self, settings, model):
-        if model is not None and urlsplit(settings.api_base_url).hostname != "api.deepseek.com":
+        verified_hosts = {"api.deepseek.com", *LOCAL_HTTP_GATEWAY_HOSTS}
+        if (
+            model is not None
+            and (urlsplit(settings.api_base_url).hostname or "").lower() not in verified_hosts
+        ):
             raise ConfigurationError(
-                "规则选择低推理配置仅验证了DeepSeek官方服务；其他服务需先验证参数支持，不静默忽略。"
+                "规则选择低推理配置仅验证了DeepSeek官方服务及本地/容器网关；"
+                "其他服务需先验证参数支持，不静默忽略。"
             )
         self.client = TimeoutRAGFlow(
             settings.ragflow_api_key.get_secret_value(),

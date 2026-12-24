@@ -859,6 +859,36 @@ def test_keyless_web_startup_health_check_and_chat_guard(tmp_path, monkeypatch):
         assert bad_health.json()["storage"] == "error"
 
 
+def test_web_allows_docker_internal_hosts_and_plain_http_gateway_config(tmp_path):
+    """容器内网 Host（orderagent / host.docker.internal）与明文 HTTP 网关可正常初始化与健康检查。"""
+    from pydantic import SecretStr
+
+    settings = Settings(
+        base_url="http://llmgateway:9000/v1",
+        api_key=SecretStr("gw-orderagent-demo"),
+        model_name="deepseek-v4-flash",
+        after_sales_db_path=tmp_path / "after_sales.sqlite3",
+        evolution_interval_seconds=0,
+    )
+    accounts = AccountStore(tmp_path / "accounts.sqlite3")
+    app = create_web_app(settings, accounts=accounts)
+    with TestClient(app, base_url="http://orderagent:8000") as client:
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        assert health.json()["status"] == "ok"
+        assert health.json()["model_configured"] is True
+        assert client.get("/api/catalog").status_code == 200
+        # host.docker.internal 同样放行，外部未知 Host 仍被 400 拒绝。
+        assert (
+            client.get("/api/health", headers={"Host": "host.docker.internal:8000"}).status_code
+            == 200
+        )
+        assert client.get("/api/health", headers={"Host": "evil.example"}).status_code == 400
+        # 未传 log_dir 时请求日志自动隔离到 after_sales_db_path 同级 logs 目录。
+        assert client.get("/api/session").status_code == 200
+        assert list((tmp_path / "logs" / "requests").glob("*.json"))
+
+
 def test_optional_docker_compose_and_nginx_security_invariants():
     """静态核对可选 Docker Compose 与 Nginx 配置边界，不触发容器命令。"""
     import yaml

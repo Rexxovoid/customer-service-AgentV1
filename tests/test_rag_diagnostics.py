@@ -356,6 +356,25 @@ def test_unverified_provider_is_not_silently_given_low_effort():
         RagflowKnowledge(settings, create_deepseek_model(settings))
 
 
+@pytest.mark.parametrize(
+    "gateway_url",
+    [
+        "http://127.0.0.1:9000/v1",
+        "http://llmgateway:9000/v1",
+    ],
+)
+def test_ragflow_knowledge_allows_local_and_docker_http_gateway(gateway_url):
+    settings = Settings(
+        api_key=SecretStr("gw-orderagent-demo"),
+        base_url=gateway_url,
+        ragflow_api_url="http://127.0.0.1:9380",
+        ragflow_api_key=SecretStr("ragflow-test-key"),
+    )
+    repo = RagflowKnowledge(settings, create_deepseek_model(settings))
+    assert repo.selector is not None
+    assert repo.fast_selector is not None
+
+
 def test_native_raw_response_metrics_are_recorded_without_private_reasoning():
     from langchain_core.messages import AIMessage
 

@@ -27,7 +27,7 @@ from orderagent.integrations.handoff import MockHumanChatGateway
 from orderagent.observability import get_observability
 from orderagent.repositories.chat_repository import ChatConflict, ChatRepository
 from orderagent.repositories.issue_repository import IssueRepository
-from orderagent.settings import PROJECT_ROOT, Settings
+from orderagent.settings import Settings
 from orderagent.web_routes import (
     ADMIN_COOKIE_NAME,
     COOKIE_NAME,
@@ -71,6 +71,7 @@ from orderagent.web_routes.shop import (
 )
 
 STATIC_DIR = Path(__file__).with_name("static")
+DEFAULT_TRUSTED_HOSTS = ("127.0.0.1", "localhost", "[::1]", "orderagent", "host.docker.internal")
 
 __all__ = [
     "ADMIN_COOKIE_NAME",
@@ -156,7 +157,9 @@ def create_web_app(
     observability = get_observability(settings)
     shop = LoginArea("user", COOKIE_NAME, "/")
     admin = LoginArea("admin", ADMIN_COOKIE_NAME, "/api/admin")
-    log_dir = Path(log_dir) if log_dir is not None else PROJECT_ROOT / "runtime" / "logs"
+    log_dir = (
+        Path(log_dir) if log_dir is not None else settings.after_sales_db_path.parent / "logs"
+    )
     ctx = WebRuntime(
         settings=settings,
         static_dir=STATIC_DIR,
@@ -218,7 +221,7 @@ def create_web_app(
         redoc_url=None,
         openapi_url=None,
     )
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(DEFAULT_TRUSTED_HOSTS))
 
     @app.exception_handler(LookupError)
     async def missing_conversation(request, exc):

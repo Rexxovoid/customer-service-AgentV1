@@ -7,6 +7,10 @@ from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+# 允许以明文 HTTP 直连的本机及 Docker 内网网关主机（其余公网主机仍严格要求 HTTPS）。
+LOCAL_HTTP_GATEWAY_HOSTS = frozenset(
+    {"127.0.0.1", "localhost", "::1", "host.docker.internal", "llmgateway"}
+)
 
 
 class ConfigurationError(ValueError):
@@ -82,10 +86,24 @@ class Settings(BaseModel):
     @field_validator("base_url")
     @classmethod
     def validate_base_url(cls, value: str) -> str:
-        """校验无凭据的HTTPS地址，并去除末尾斜杠。"""
+        """校验无凭据的 HTTPS 地址，或本机/容器内网网关明文 HTTP 地址，并去除末尾斜杠。"""
         parsed = urlsplit(value)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-            raise ValueError("DEEP_BASE_URL 必须是不含凭据的 HTTPS 地址。")
+        hostname = (parsed.hostname or "").lower()
+        if not hostname or parsed.username or parsed.password:
+            raise ValueError(
+                "DEEP_BASE_URL 必须是不含凭据的 HTTPS 地址（或本机/容器网关 HTTP 地址）。"
+            )
+        # 触发端口合法性校验（非法或越界端口直接抛 ValueError）。
+        _ = parsed.port
+        if parsed.scheme == "https":
+            pass
+        elif parsed.scheme == "http" and hostname in LOCAL_HTTP_GATEWAY_HOSTS:
+            pass
+        else:
+            raise ValueError(
+                "DEEP_BASE_URL 仅允许公网 HTTPS，或本机/容器网关明文 HTTP"
+                "（127.0.0.1 / localhost / ::1 / host.docker.internal / llmgateway）。"
+            )
         if parsed.query or parsed.fragment:
             raise ValueError("DEEP_BASE_URL 不应包含查询参数或片段。")
         return value.rstrip("/")
@@ -121,7 +139,20 @@ class Settings(BaseModel):
     def load(cls, env_file: Path | None = None) -> "Settings":
         """读取.env和系统环境变量，解析路径并校验配置，系统环境变量优先。"""
         # 只读取配置，不将.env内容写入进程环境变量。
-        file_values = dotenv_values(env_file or PROJECT_ROOT / ".env", encoding="utf-8-sig")
+        # 支持 ORDERAGENT_ENV_FILE=none（或指定路径）在本地联调/冒烟时隔离根目录 .env。
+        if env_file is not None:
+            file_values = dotenv_values(env_file, encoding="utf-8-sig")
+        else:
+            override_env = os.environ.get("ORDERAGENT_ENV_FILE")
+            if override_env is not None:
+                cleaned = override_env.strip()
+                file_values = (
+                    {}
+                    if cleaned.lower() in {"", "none"}
+                    else dotenv_values(Path(cleaned), encoding="utf-8-sig")
+                )
+            else:
+                file_values = dotenv_values(PROJECT_ROOT / ".env", encoding="utf-8-sig")
 
         def value(name: str, default: str = "") -> str:
             """按系统环境、.env、默认值的优先级读取指定配置项。"""
