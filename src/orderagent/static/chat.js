@@ -33,6 +33,9 @@ const searchAliases = {"罗技": "logitech", "雷蛇": "razer", "海盗船": "co
 let csrf = "";
 let busy = true;
 let authenticated = false;
+let sessionHydrated = false;
+let sessionReadyPromise = null;
+let connectSeq = 0;
 let conversation = null;
 let writable = false;
 let historyOffset = 0;
@@ -40,6 +43,10 @@ let historySeq = 0;
 let storedMessages = [];
 let waitTimer = null;
 let pendingChat = null;
+let openChatHydrationPromise = null;
+let pendingOpenChatIntent = null;
+let loginTriggerWaitPromise = null;
+let loginFocusTimer = null;
 let lastFocusBeforeModal = null;
 let lastFocusBeforeDrawer = null;
 let drawerFocusTimer = null;
@@ -735,6 +742,10 @@ function openModal(id) {
 }
 
 function closeModal(id) {
+  if (id === "#login-panel") {
+    window.clearTimeout(loginFocusTimer);
+    loginFocusTimer = null;
+  }
   const wasOpen = !$(id).hidden;
   $(id).hidden = true;
   const locked = !$("#product-modal").hidden || !$("#login-panel").hidden || document.body.classList.contains("chat-open");
@@ -775,19 +786,39 @@ function openProduct(product) {
 
 // ---------- 登录状态 ----------
 function renderAuth(session) {
-  authenticated = session.authenticated;
+  authenticated = Boolean(session.authenticated);
   $("#login-trigger").hidden = authenticated;
   $("#user-menu").hidden = !authenticated;
   $("#history-toggle").disabled = !authenticated;
   $("#profile-name").textContent = authenticated ? session.username : "用户";
   $("#avatar").textContent = authenticated ? (session.username || "U").replace(/^demo_/, "").slice(0, 1).toUpperCase() : "U";
+  if (authenticated && !$("#login-panel").hidden) {
+    closeModal("#login-panel");
+  }
 }
 
 function openLogin(reason) {
+  if (authenticated) return;
   $("#login-reason").textContent = reason || "登录后即可联系店铺客服、查询你的订单。";
   $("#login-error").textContent = "";
+  const wasHidden = $("#login-panel").hidden;
   openModal("#login-panel");
-  window.setTimeout(() => $("#username").focus(), 50);
+  if (wasHidden) {
+    window.clearTimeout(loginFocusTimer);
+    loginFocusTimer = window.setTimeout(() => {
+      loginFocusTimer = null;
+      if (!$("#login-panel").hidden) $("#username").focus();
+    }, 50);
+  }
+}
+
+async function ensureSessionHydrated() {
+  while (sessionReadyPromise) {
+    await sessionReadyPromise;
+  }
+  if (sessionHydrated) return true;
+  await connect({fulfillPendingChat: false});
+  return sessionHydrated;
 }
 
 // ---------- 客服抽屉 ----------
@@ -869,15 +900,46 @@ function fillPrompt(text) {
 }
 
 /*
- * 打开店铺客服：未登录先登录；同店铺且当前会话可写则继续，
+ * 打开店铺客服：若首屏会话状态仍在恢复则先等待恢复完成（并合并并发点击），
+ * 未登录先登录；同店铺且当前会话可写则继续，
  * 否则调用既有 /api/reset 开新咨询（历史与人工服务保留）。
  */
 async function openChat({brand = PLATFORM, product = null, keep = false} = {}) {
+  const intent = {brand, product, keep};
+  if (openChatHydrationPromise || !sessionHydrated || (!authenticated && sessionReadyPromise)) {
+    pendingOpenChatIntent = intent;
+    if (!openChatHydrationPromise) {
+      openChatHydrationPromise = (async () => {
+        let hydrated = false;
+        let nextIntent = null;
+        try {
+          hydrated = await ensureSessionHydrated();
+          nextIntent = pendingOpenChatIntent;
+        } finally {
+          pendingOpenChatIntent = null;
+          openChatHydrationPromise = null;
+        }
+        if (!nextIntent) return;
+        await proceedOpenChat(nextIntent, hydrated);
+      })();
+    }
+    return openChatHydrationPromise;
+  }
+  return proceedOpenChat(intent, sessionHydrated);
+}
+
+async function proceedOpenChat({brand = PLATFORM, product = null, keep = false} = {}, hydrated = sessionHydrated) {
   if (!authenticated) {
+    if (!hydrated) {
+      closeModal("#product-modal");
+      setDrawer(true);
+      return;
+    }
     pendingChat = {brand, product, keep};
     openLogin(brand ? `登录后即可联系 ${storeName(brand)} 的客服。` : "登录后即可联系客服、查询你的订单。");
     return;
   }
+  pendingChat = null;
   closeModal("#product-modal");
   setDrawer(true);
   if (keep) return;
@@ -898,11 +960,11 @@ async function openChat({brand = PLATFORM, product = null, keep = false} = {}) {
     await request("/api/reset", {});
     activeStore = brand;
     contextProduct = product;
-    connected = await connect({newStore: brand});
+    connected = await connect({newStore: brand, fulfillPendingChat: false});
   } catch (error) {
     const message = formatUserErrorMessage(error);
     if (error.status === 401) {
-      connected = await connect();
+      connected = await connect({fulfillPendingChat: false});
       if (connected) showNotice(message);
     } else {
       showNotice(message, true);
@@ -995,15 +1057,18 @@ function addMessage(role, text, options = {}) {
   return article;
 }
 
-async function connect({newStore} = {}) {
+async function performConnect({newStore} = {}) {
+  const seq = ++connectSeq;
   setBusy(true);
   showNotice("");
   try {
     const session = await request("/api/session");
+    if (seq !== connectSeq) return true;
     csrf = session.csrf_token;
     renderAuth(session);
     messages.replaceChildren();
     if (!authenticated) {
+      sessionHydrated = true;
       historySeq += 1;
       conversation = null;
       writable = false;
@@ -1028,15 +1093,34 @@ async function connect({newStore} = {}) {
     }
     renderConversation(session);
     await loadHistory(true);
+    if (seq !== connectSeq) return true;
+    sessionHydrated = true;
     setBusy(false);
     return true;
   } catch (error) {
+    if (seq !== connectSeq) return false;
     const message = formatUserErrorMessage(error, NETWORK_ERROR_MESSAGE);
     showNotice(message, true);
     const drawerOpen = document.body.classList.contains("chat-open");
     toast(drawerOpen ? message : "暂时无法连接客服服务，打开客服窗口可重新连接。");
     return false;
   }
+}
+
+function connect({newStore, fulfillPendingChat = true} = {}) {
+  let hydration;
+  hydration = performConnect({newStore}).finally(() => {
+    if (sessionReadyPromise === hydration) sessionReadyPromise = null;
+  });
+  sessionReadyPromise = hydration;
+  return hydration.then(async connected => {
+    if (connected && fulfillPendingChat && authenticated && pendingChat && !openChatHydrationPromise) {
+      const next = pendingChat;
+      pendingChat = null;
+      await openChat(next);
+    }
+    return connected;
+  });
 }
 
 function renderConversation(snapshot) {
@@ -1194,7 +1278,17 @@ document.querySelectorAll(".modal [data-close]").forEach(node => {
 });
 
 // ---------- 事件绑定：账号 ----------
-$("#login-trigger").addEventListener("click", () => openLogin());
+$("#login-trigger").addEventListener("click", async () => {
+  if (loginTriggerWaitPromise) return;
+  if (!sessionHydrated || sessionReadyPromise) {
+    loginTriggerWaitPromise = ensureSessionHydrated().finally(() => {
+      loginTriggerWaitPromise = null;
+    });
+    await loginTriggerWaitPromise;
+  }
+  if (authenticated || !$("#login-panel").hidden) return;
+  openLogin();
+});
 $("#user-chip").addEventListener("click", event => {
   event.stopPropagation();
   const dropdown = $("#user-dropdown");
@@ -1213,7 +1307,7 @@ $("#login-form").addEventListener("submit", async event => {
   try {
     await request("/api/login", {username: $("#username").value, password: $("#password").value});
     $("#password").value = "";
-    await connect();
+    await connect({fulfillPendingChat: false});
     closeModal("#login-panel");
     toast(`欢迎回来，${$("#profile-name").textContent}`);
     if (pendingChat) {
@@ -1223,7 +1317,7 @@ $("#login-form").addEventListener("submit", async event => {
     }
   } catch (error) {
     $("#login-error").textContent = formatUserErrorMessage(error);
-    if (error.status === 401 || error.status === 403) await connect();
+    if (error.status === 401 || error.status === 403) await connect({fulfillPendingChat: false});
   } finally {
     button.disabled = false;
     button.textContent = "登录";
@@ -1239,13 +1333,15 @@ $("#forget-memory").addEventListener("click", async () => {
   try {
     await request("/api/memory/forget", {confirm: "forget_my_memory"});
     authenticated = false;
+    pendingChat = null;
+    pendingOpenChatIntent = null;
     activeStore = PLATFORM;
     contextProduct = null;
     setDrawer(false);
-    connected = await connect();
+    connected = await connect({fulfillPendingChat: false});
     if (connected) toast("长期记忆已清除，请重新登录。");
   } catch (error) {
-    if (error.status === 401) connected = await connect();
+    if (error.status === 401) connected = await connect({fulfillPendingChat: false});
     toast(formatUserErrorMessage(error));
   } finally {
     if (connected) setBusy(!authenticated);
@@ -1261,13 +1357,15 @@ $("#logout").addEventListener("click", async () => {
   try {
     await request("/api/logout", {});
     authenticated = false;
+    pendingChat = null;
+    pendingOpenChatIntent = null;
     activeStore = PLATFORM;
     contextProduct = null;
     setDrawer(false);
-    connected = await connect();
+    connected = await connect({fulfillPendingChat: false});
     if (connected) toast("已退出登录");
   } catch (error) {
-    if (error.status === 401) connected = await connect();
+    if (error.status === 401) connected = await connect({fulfillPendingChat: false});
     toast(formatUserErrorMessage(error));
   } finally {
     if (connected) setBusy(!authenticated);
@@ -1470,7 +1568,7 @@ document.addEventListener("keydown", event => {
   else if (!$("#login-panel").hidden) { pendingChat = null; closeModal("#login-panel"); }
   else if (!$("#product-modal").hidden) closeModal("#product-modal");
   else if (!$("#history-panel").hidden) setHistoryPanel(false);
-  else setDrawer(false);
+  else { pendingOpenChatIntent = null; setDrawer(false); }
 });
 
 renderStoreHeader();
