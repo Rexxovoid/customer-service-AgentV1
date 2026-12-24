@@ -94,4 +94,5 @@ desktop.ini
 /docs/*
 !/docs/PRESALES_SHOPPING_GUIDE.md
 !/docs/BROWSER_QA_FIXES_REPORT.md
+!/docs/CODEX_R2_QA_FIXES_REPORT.md
 AGENTS.md
