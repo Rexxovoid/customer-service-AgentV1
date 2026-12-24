@@ -87,10 +87,10 @@ flowchart LR
 - **现象与复现率**：用例 **E14** 发送 *“订单 DEMO-HP-O-0004 我要退货，请直接转人工客服。”*，实机 Chrome 测试 **2/3 失败**（`E14-2-1`、`E14-3-1`），客服未转人工，反而回复 *“办理退货还需补充：退货原因”*。
 - **根因剖析**：既有 `match_explicit_handoff_request` 刻意拒绝对包含订单号（`DEMO-HP-O-0004`）或退货词（`我要退货`）的句子走快路由，导致该请求回退至主模型，而主模型多次优先调用 `handle_return(reason="", request_human=False)` 从而进入退货缺项补问。
 - **修复方案与涉及代码**：
-  1. `src/orderagent/middleware/tool_policy.py`（`_match_priority_explicit_handoff` 与 `wrap_model_call`）：新增**代码强制的明确转人工高优先级路径**——在具备可信 `ToolContext` 与 `thread_id` 且开启 `SUPPORT_DETERMINISTIC_ROUTING` 时，识别明确独立转人工分句（如“请直接转人工客服”“直接转人工”“转人工客服”“我要找人工”）以及**退货/订单上下文 + 明确转人工**表达（兼容标点与空格分隔），自动判定 `topic="return"`（存在退货意图）或 `"quality"`，经官方 `ModelResponse` 立即直达既有 `handoff_to_human(reason="用户明确要求人工", topic=topic, request_human=True)`；同时通过 `_PRIORITY_HANDOFF_NEGATION_RE`、`_PRIORITY_HANDOFF_BLOCK_RE`、`_PRIORITY_HANDOFF_PII_RE` 严密拦截否定（“先不转人工”“不要转人工”）、假设/条件（“如果不行再转人工”“退不了再转人工”）、引号转述、疑问/反问、不确定性及含凭据文本。
+  1. `src/orderagent/middleware/tool_policy.py`（`_match_priority_explicit_handoff` 与 `wrap_model_call`）：新增**代码强制的明确转人工高优先级路径**——运行于 `_deterministic_quality_response` 之前、**不受 `SUPPORT_DETERMINISTIC_ROUTING` 开关限制**（与 `deterministic_return_confirmation` 同级，只要具备可信 `ToolContext` 与 `thread_id`、`handoff_to_human` 在当前允许工具集中且无未完成 `next_tools` 前置依赖即无条件生效），识别明确独立转人工分句（如“请直接转人工客服”“直接转人工”“转人工客服”“我要找人工”）以及**退货/订单上下文 + 明确转人工**表达（兼容标点与空格分隔），自动判定 `topic="return"`（存在退货意图）或 `"quality"`，经官方 `ModelResponse` 立即直达既有 `handoff_to_human(reason="用户明确要求人工", topic=topic, request_human=True)`；同时通过 `_PRIORITY_HANDOFF_NEGATION_RE`、`_PRIORITY_HANDOFF_BLOCK_RE`、`_PRIORITY_HANDOFF_PII_RE` 严密拦截否定（“先不转人工”“不要转人工”）、假设/条件（“如果不行再转人工”“退不了再转人工”）、引号转述、疑问/反问、不确定性及含凭据文本。原有的首轮补充直达 `match_explicit_handoff_request` 仍受 `SUPPORT_DETERMINISTIC_ROUTING` 控制。
   2. `src/orderagent/tools/support_tools.py`（`handoff_to_human`）：当首轮 `topic="return"` 且 `return_order_id`/`return_reason` 均为空时，将最新用户原文保留到 `support_issue`，避免记录空的 `"退货订单=；原因="`。
   3. `src/orderagent/prompts/order_prompt.yaml`：同步明确“即使同句含订单号或退货意图，明确要求直接转人工时也优先调用 `handoff_to_human(request_human=true)`，不先反问退货原因”。
-- **约束层级**：明确直达规则与反误触守卫为**代码强制**（确保 E14 3/3 确定性转人工）；关闭 `SUPPORT_DETERMINISTIC_ROUTING` 或复杂隐晦人工诉求时回退主模型，属**提示词约束**。
+- **约束层级**：明确高优先级直达规则与反误触守卫为**代码强制**（不依赖 `SUPPORT_DETERMINISTIC_ROUTING`，确保 E14 在开关开启或关闭时均 3/3 确定性转人工）；未命中该路径的复杂隐晦人工诉求（或关闭 `SUPPORT_DETERMINISTIC_ROUTING` 时仅由 `match_explicit_handoff_request` 覆盖的补充表达）回退主模型，属**提示词约束**。
 
 ---
 
