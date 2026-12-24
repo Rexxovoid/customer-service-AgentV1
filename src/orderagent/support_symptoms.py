@@ -84,33 +84,80 @@ _SAFETY_NEGATED_STEMS: tuple[str, ...] = (
     "触电",
 )
 _SENTENCE_BREAK_CLASS = r"[，,。！？!?;；\n]+"
-_CLAUSE_SPLIT_RE = re.compile(rf"{_SENTENCE_BREAK_CLASS}|但是|不过|可是|而是|反而|但")
+_CLAUSE_SPLIT_RE = re.compile(rf"{_SENTENCE_BREAK_CLASS}|但是|不过|可是|而是|反而|然而|但")
 _SAFETY_TERM_PATTERN = "|".join(
     sorted((re.escape(term) for term in SAFETY_RISK_TERMS), key=len, reverse=True)
 )
 _CHARGING_HEAT_FRAGMENT = (
     r"(?:充电|电池|充电盒|充电仓)"
-    r"(?:(?!不|没|无|未)[^，,。！？!?;；]){0,6}发热"
+    r"(?:(?!不|没|无|未|并非)[^，,。！？!?;；]){0,6}发热"
 )
 _SAFETY_RISK_RE = re.compile(rf"(?:{_SAFETY_TERM_PATTERN}|{_CHARGING_HEAT_FRAGMENT})")
 _SAFETY_NEGATION_PREFIX_TERMS: tuple[str, ...] = (
-    "不",
-    "没",
+    "并没有",
+    "谈不上",
+    "从没有",
+    "不存在",
     "没有",
-    "无",
-    "未",
     "并未",
     "并不",
     "并无",
+    "并没",
     "不算",
-    "谈不上",
     "绝无",
     "并非",
+    "均未",
+    "均无",
+    "从未",
+    "从没",
+    "暂未",
+    "暂无",
+    "毫无",
+    "未曾",
+    "不",
+    "没",
+    "无",
+    "未",
 )
-_NEGATION_PREFIX_RE = re.compile(
+# 口语里常无连词并列否定的短安全词（如“没遇到发热进水/发烫鼓包/冒烟焦味”）；
+# 不含“很烫/特别烫/充电发热”等程度或场景谓词，避免误吞无逗号转折句（如“没进水很烫”）。
+_BARE_SAFETY_CHAIN_TERMS: tuple[str, ...] = (
+    "发热发烫",
+    "发热",
+    "发烫",
+    "过热",
+    "烫手",
+    "鼓包",
+    "冒烟",
+    "烧糊",
+    "焦糊",
+    "焦味",
+    "糊味",
+    "烧焦",
+    "烧坏",
+    "异味",
+    "漏液",
+    "进水",
+    "起火",
+    "触电",
+    "漏电",
+    "烫",
+)
+_BARE_SAFETY_CHAIN_SET: frozenset[str] = frozenset(_BARE_SAFETY_CHAIN_TERMS)
+_NEGATION_STEM_PAT = (
     rf"(?:{_join_terms(_SAFETY_NEGATION_PREFIX_TERMS)})"
-    r"(?:怎么|太|会|见|有|出现|存在|发现)?"
-    rf"(?:(?:{_SAFETY_TERM_PATTERN}|发热|烫)[、和及与或])?$"
+    r"(?:(?:怎么|太|会|也|都|还|再)?(?:遇到|碰到|出现|存在|发现|发生|产生|感觉到?|觉得|感到|闻到|看到|见|有)过?|"
+    r"(?:怎么|太|会|什么|任何))?"
+    r"(?:任何|什么|明显|异常|严重)?"
+)
+_NEGATION_CONJ_PAT = r"(?:[、和及与或]|或者|以及)"
+_NEGATED_CONJ_ITEM_PAT = rf"(?:{_SAFETY_TERM_PATTERN}|发热|烫|受潮|沾水|进液)"
+_NEGATED_BARE_ITEM_PAT = rf"(?:{_join_terms(_BARE_SAFETY_CHAIN_TERMS)}|受潮|沾水|进液)"
+_NEGATION_PREFIX_RE = re.compile(
+    rf"{_NEGATION_STEM_PAT}(?:{_NEGATED_CONJ_ITEM_PAT}{_NEGATION_CONJ_PAT}){{0,4}}$"
+)
+_NEGATION_ADJACENT_PREFIX_RE = re.compile(
+    rf"{_NEGATION_STEM_PAT}(?:{_NEGATED_BARE_ITEM_PAT}{_NEGATION_CONJ_PAT}?){{0,4}}$"
 )
 _THERMAL_CHARGING_RE = re.compile(
     rf"{_join_terms(_THERMAL_SAFETY_TERMS)}|{_CHARGING_HEAT_FRAGMENT}"
@@ -118,7 +165,7 @@ _THERMAL_CHARGING_RE = re.compile(
 
 
 def _has_positive_pattern(text: str, pattern: re.Pattern[str]) -> bool:
-    """按分句识别未被否定词修饰的风险或发热词，避免将“不发烫/无异味”误判为风险。"""
+    """按分句识别未被否定词修饰的风险或发热词，避免将“不发烫/无异味/没遇到发热进水”误判为风险。"""
     low = (text or "").casefold()
     if not low:
         return False
@@ -126,8 +173,13 @@ def _has_positive_pattern(text: str, pattern: re.Pattern[str]) -> bool:
         if not clause:
             continue
         for match in pattern.finditer(clause):
-            prefix = clause[max(0, match.start() - 12) : match.start()].rstrip()
+            prefix = clause[: match.start()].rstrip()
             if _NEGATION_PREFIX_RE.search(prefix):
+                continue
+            if (
+                match.group(0) in _BARE_SAFETY_CHAIN_SET
+                and _NEGATION_ADJACENT_PREFIX_RE.search(prefix)
+            ):
                 continue
             return True
     return False
