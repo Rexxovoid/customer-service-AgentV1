@@ -19,6 +19,8 @@ class PresalesRecommendTool:
         "禁止传user_id或其他额外字段。"
         "用户说不要/别推荐/排除某品牌或连接方式（如不要罗技、别推荐无线的）时，"
         "必须填入excluded_brands/excluded_connections，绝不能填入brand或connection。"
+        "用户明确要求“主动降噪/ANC”或排除“被动隔音”时，use_cases必须填入“主动降噪”"
+        "（禁止简写为“降噪”）并原样保留query_text，避免混入仅被动隔音款式。"
         "严格遵循返回action：clarify时先按clarifying_question单轮澄清再筛选；"
         "recommend时仅依据matched_reasons、evidence_quotes和known_specs_summary推荐；"
         "耳机佩戴方式须严格遵循候选中的form_factor与form_factor_display，"

@@ -283,8 +283,9 @@ class PresalesRecommendQuery(BaseModel):
         default_factory=list,
         max_length=10,
         description=(
-            "使用场景或功能需求列表，如办公、游戏、降噪、便携、机械、背光、带麦、"
+            "使用场景或功能需求列表，如办公、游戏、主动降噪、降噪、便携、机械、背光、带麦、"
             "入耳、头戴、防水、静音、高DPI、长续航等。"
+            "注意：用户要求“主动降噪/ANC”或排除“被动隔音”时必须填“主动降噪”，不得简写为“降噪”。"
         ),
     )
     min_budget_usd: float | None = Field(
@@ -314,7 +315,10 @@ class PresalesRecommendQuery(BaseModel):
     query_text: str | None = Field(
         default=None,
         max_length=300,
-        description="用户口语化选品诉求或补充关键词，用于补充识别品类、品牌、场景、预算和未记载需求。",
+        description=(
+            "用户原始口语化选品诉求或补充关键词（建议原样传入以保留“主动降噪”“不要被动隔音”"
+            "“不要某品牌”等精确限制），用于补充识别品类、品牌、场景、预算和未记载需求。"
+        ),
     )
     compare_models: list[str] = Field(
         default_factory=list,

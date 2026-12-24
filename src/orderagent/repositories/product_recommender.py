@@ -204,8 +204,50 @@ FEATURE_LABELS: dict[str, str] = {
 }
 
 FEATURE_QUERY_ALIASES: dict[str, tuple[str, ...]] = {
-    "active_noise_cancelling": ("主动降噪", "anc", "active noise cancel"),
-    "noise_cancelling": ("降噪", "隔音", "消噪", "noise cancel", "sound isolating"),
+    "active_noise_cancelling": (
+        "主动降噪",
+        "主动消噪",
+        "anc",
+        "active_noise_cancelling",
+        "active_noise_canceling",
+        "active_noise_cancellation",
+        "active noise cancelling",
+        "active noise canceling",
+        "active noise cancellation",
+        "active-noise-cancelling",
+        "active-noise-canceling",
+        "active-noise-cancellation",
+        "active noise cancel",
+        "adaptive noise canceling",
+        "adaptive noise cancelling",
+        "acoustic noise cancelling",
+        "acoustic noise canceling",
+        "digital noise canceling",
+        "digital noise cancelling",
+    ),
+    "noise_cancelling": (
+        "降噪",
+        "隔音",
+        "消噪",
+        "noise_cancelling",
+        "noise_canceling",
+        "noise_cancellation",
+        "noise cancelling",
+        "noise canceling",
+        "noise cancellation",
+        "noise-cancelling",
+        "noise-canceling",
+        "noise-cancellation",
+        "noise cancel",
+        "sound isolating",
+        "sound-isolating",
+        "sound_isolating",
+        "sound isolation",
+        "noise isolating",
+        "noise-isolating",
+        "noise_isolating",
+        "noise isolation",
+    ),
     "gaming": (
         "打游戏",
         "游戏",
@@ -306,10 +348,29 @@ FEATURE_QUERY_ALIASES: dict[str, tuple[str, ...]] = {
         "microphone",
         "headset",
     ),
-    "in_ear": ("入耳", "入耳式", "耳塞", "豆豆耳机", "in-ear", "in ear", "earbud"),
-    "over_ear": ("头戴", "头戴式", "包耳", "大耳", "罩耳", "over-ear", "over ear", "over-the-ear"),
-    "on_ear": ("贴耳", "压耳", "压耳式", "on-ear", "on ear"),
-    "mac_compatible": ("mac", "macbook", "苹果电脑", "os x", "ipad", "iphone", "ios"),
+    "in_ear": ("入耳", "入耳式", "耳塞", "豆豆耳机", "in-ear", "in ear", "in_ear", "earbud"),
+    "over_ear": (
+        "头戴",
+        "头戴式",
+        "包耳",
+        "大耳",
+        "罩耳",
+        "over-ear",
+        "over ear",
+        "over_ear",
+        "over-the-ear",
+    ),
+    "on_ear": ("贴耳", "压耳", "压耳式", "on-ear", "on ear", "on_ear"),
+    "mac_compatible": (
+        "mac",
+        "macbook",
+        "苹果电脑",
+        "os x",
+        "ipad",
+        "iphone",
+        "ios",
+        "mac_compatible",
+    ),
 }
 
 # 经常被用户口语询问、但2016年历史目录中大量商品未记载的参数/特性。
@@ -533,7 +594,7 @@ _RE_USD_MAX = re.compile(
     re.I,
 )
 _RE_USD_MIN = re.compile(
-    rf"(?:至少|高于|大于|超过|over|above|>=)\s*"
+    rf"(?:至少|(?<!不)(?:高于|大于|超过)|over|above|>=)\s*"
     rf"(?:\$\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*{_USD_UNIT})|"
     rf"(?:\$\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*{_USD_UNIT})\s*(?:以上|起)",
     re.I,
@@ -556,17 +617,137 @@ _RE_CNY_APPROX = re.compile(
 )
 _RE_CNY_MIN = re.compile(
     r"(\d+(?:\.\d+)?)\s*(?:块钱|块|元|人民币|rmb|cny)\s*(?:以上|起)|"
-    r"(?:至少|高于|超过)\s*(\d+(?:\.\d+)?)\s*(?:块钱|块|元|人民币|rmb|cny)",
+    r"(?:至少|(?<!不)(?:高于|大于|超过))\s*(\d+(?:\.\d+)?)\s*(?:块钱|块|元|人民币|rmb|cny)",
     re.I,
 )
 _RE_CNY_MAX = re.compile(
     r"(?:不超过|最多|低于|小于|<=)\s*(\d+(?:\.\d+)?)\s*(?:块钱|块|元|人民币|rmb|cny)?"
     r"(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz|键|小时|年|款|个|只|台|把|副|对))|"
-    r"(\d+(?:\.\d+)?)\s*(?:块钱|块|元|人民币|rmb|cny)\s*(?:以内|以下|封顶|左右以内)?|"
-    r"预算\s*(\d+(?:\.\d+)?)\s*(?:以内|以下|封顶)?(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz))|"
-    r"(\d+(?:\.\d+)?)\s*(?:以内|以下)(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz|克|g|ms|小时))",
+    r"(\d+(?:\.\d+)?)\s*(?:块钱|块|元|人民币|rmb|cny)\s*(?:以内|以下|内|封顶|左右以内)?|"
+    r"预算\s*(\d+(?:\.\d+)?)\s*(?:以内|以下|内|封顶)?(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz))|"
+    r"(\d+(?:\.\d+)?)\s*(?:以内|以下|内)"
+    r"(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz|克|g|ms|小时|天|日|月|年|周|米|英尺|款|个|只|台|把|副|对))",
     re.I,
 )
+
+_RE_EXCLUDE_PASSIVE_NC = re.compile(
+    r"(?:不要|别推荐|别给我推荐|别推|不推荐|不想买|不想要|不用|排除|避开|去掉|剔除|拒绝|非|不是)"
+    r"(?:只(?:有|是)|仅(?:有|是)?|纯|单纯)?"
+    r"(?:被动(?:降噪|隔音|消噪)|(?:物理|单纯|纯)隔音|仅隔音"
+    r"|passive[\s_-]*noise[\s_-]*cancel(?:l)?(?:ing|ation)|passive[\s_-]*isolat(?:ing|ion)"
+    r"|sound[\s_-]*isolat(?:ing|ion))|"
+    r"(?:只(?:有|是)|仅)(?:被动(?:降噪|隔音|消噪)|隔音)的?(?:不要|别推荐|不行|排除|不算)|"
+    r"(?<![a-z0-9])(?:no|not|without|exclude|excluding|avoid)\s+(?:only\s+)?"
+    r"(?:passive[\s_-]*(?:noise[\s_-]*cancel(?:l)?(?:ing|ation)|isolat(?:ing|ion))"
+    r"|sound[\s_-]*isolat(?:ing|ion))(?![a-z0-9])",
+    re.I,
+)
+
+_RE_NEGATED_ACTIVE_NC = re.compile(
+    r"(?:不要|别推荐|别给我推荐|不需要|不想买|排除|非|不是|没有|无)"
+    r"(?:带|支持|具备)?(?:主动降噪|主动消噪|anc|active[\s_-]*noise[\s_-]*cancel)|"
+    r"(?<![a-z0-9])(?:no|not|without|exclude|avoid)\s+"
+    r"(?:anc|active[\s_-]*noise[\s_-]*cancel(?:l)?(?:ing|ation))(?![a-z0-9])",
+    re.I,
+)
+
+_CN_NUM_DIGITS: dict[str, int] = {
+    "零": 0,
+    "〇": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
+_CN_NUM_UNITS: dict[str, int] = {"十": 10, "百": 100, "千": 1000, "万": 10000}
+_RE_CN_BUDGET_NUM = re.compile(
+    r"([零〇一二两三四五六七八九十百千万]+)"
+    r"(?=(?:\s*(?:块钱|块|元|人民币|rmb|cny|美元|美金|刀|usd|以内|以下|内|以上|起|左右|上下|封顶))"
+    r"|(?:\s*(?:到|至|-|~)\s*[零〇一二两三四五六七八九十百千万\d]+\s*"
+    r"(?:块钱|块|元|人民币|rmb|cny|美元|美金|刀|usd|以内|以下|内)))",
+    re.I,
+)
+_RE_CN_BUDGET_PREFIX_NUM = re.compile(
+    r"(预算\s*)([零〇一二两三四五六七八九十百千万]+)(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz))",
+    re.I,
+)
+
+
+def _parse_chinese_int(token: str) -> int | None:
+    """将常见口语中文整数（如一千、五百、两百五、一千五百）转为阿拉伯整数；模糊区间如三四百返回None。"""
+    if not any(ch in _CN_NUM_UNITS for ch in token):
+        return None
+    total = 0
+    current: int | None = None
+    last_unit: int | None = None
+    for ch in token:
+        if ch in _CN_NUM_DIGITS:
+            digit = _CN_NUM_DIGITS[ch]
+            if digit == 0:
+                if current is not None:
+                    return None
+                last_unit = None
+                continue
+            if current is not None:
+                return None
+            current = digit
+        elif ch in _CN_NUM_UNITS:
+            unit = _CN_NUM_UNITS[ch]
+            if current is None:
+                if unit == 10 and total == 0:
+                    current = 1
+                else:
+                    return None
+            total += current * unit
+            current = None
+            last_unit = unit
+        else:
+            return None
+    if current is not None:
+        if (
+            last_unit in (100, 1000, 10000)
+            and len(token) >= 2
+            and token[-2] in _CN_NUM_UNITS
+        ):
+            total += current * (last_unit // 10)
+        else:
+            total += current
+    return total if total > 0 else None
+
+
+def _normalize_chinese_budget_numbers(text: str) -> str:
+    """仅将紧邻预算/币种词的明确中文数字（如“一千块以内”“预算三百块以内”）归一化为阿拉伯数字。"""
+
+    def replace_num(match: re.Match[str]) -> str:
+        val = _parse_chinese_int(match.group(1))
+        return str(val) if val is not None else match.group(0)
+
+    def replace_prefixed(match: re.Match[str]) -> str:
+        val = _parse_chinese_int(match.group(2))
+        return f"{match.group(1)}{val}" if val is not None else match.group(0)
+
+    normalized = _RE_CN_BUDGET_NUM.sub(replace_num, text)
+    return _RE_CN_BUDGET_PREFIX_NUM.sub(replace_prefixed, normalized)
+
+
+def query_requires_active_noise_cancelling(text: str | None) -> bool:
+    """判断用户原话是否明确要求主动降噪/ANC或明确排除仅被动隔音（单一真源，供引擎与卡片校验共享）。"""
+    if not text or not text.strip():
+        return False
+    lowered = text.casefold()
+    if _RE_EXCLUDE_PASSIVE_NC.search(lowered):
+        return True
+    cleaned = _RE_NEGATED_ACTIVE_NC.sub(" ", lowered)
+    return any(
+        _contains_term(cleaned, alias)
+        for alias in FEATURE_QUERY_ALIASES["active_noise_cancelling"]
+    )
 
 _RE_COMPARE_INTENT = re.compile(
     r"对比|比较|区别|差异|哪个好|哪款好|哪个合适|哪款合适|哪个更适合|\bvs\b|versus",
@@ -983,6 +1164,9 @@ def _mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
     return "".join(chars)
 
 
+_RE_PRODUCT_ID_TOKEN = re.compile(r"(?<![a-z0-9])(?:HP|MS|KB)-P-\d{4}(?![a-z0-9])", re.I)
+
+
 def _extract_negated_brands(
     text: str,
     known_brands: Mapping[str, str] | None = None,
@@ -990,6 +1174,8 @@ def _extract_negated_brands(
     """在正向品牌识别前先抽取中文/英文品牌排除短语并掩码，防止“不要罗技”被反转。"""
     if not text:
         return [], text
+    # 屏蔽商品ID（如 HP-P-0192）防止前缀 HP 被误识别为惠普品牌
+    scan_text = _RE_PRODUCT_ID_TOKEN.sub(lambda m: " " * len(m.group(0)), text)
     candidates = _build_brand_candidates(known_brands)
     if not candidates:
         return [], text
@@ -1034,17 +1220,17 @@ def _extract_negated_brands(
                 seen_keys.add(pair[0])
                 excluded.append(pair)
 
-    for match in prefix_re.finditer(text):
+    for match in prefix_re.finditer(scan_text):
         collect_brands(match.group("brands_comma") or match.group("brands_strict"))
         spans.append(match.span())
 
-    masked = _mask_spans(text, spans)
+    masked_scan = _mask_spans(scan_text, spans)
     post_spans: list[tuple[int, int]] = []
-    for match in post_re.finditer(masked):
+    for match in post_re.finditer(masked_scan):
         collect_brands(match.group("brands"))
         post_spans.append(match.span())
 
-    return excluded, _mask_spans(masked, post_spans)
+    return excluded, _mask_spans(text, [*spans, *post_spans])
 
 
 def _build_connection_negation_patterns() -> tuple[
@@ -1124,7 +1310,8 @@ def _parse_brand(
 
     if not query_text:
         return None, None
-    lowered = query_text.casefold()
+    # 屏蔽商品ID（如 HP-P-0192）防止其中的 HP 前缀误命中惠普品牌
+    lowered = _RE_PRODUCT_ID_TOKEN.sub(" ", query_text).casefold()
     # 先匹配预置中英文品牌表（按长度降序避免短词抢占）
     candidates = _build_brand_candidates(known_brands)
     for alias, key, display in candidates:
@@ -1141,6 +1328,7 @@ def _parse_budget_from_text(
     query_text: str,
 ) -> tuple[float | None, float | None, bool, str | None]:
     """从口语化 query_text 提取 USD 或 CNY 预算区间，返回 (min_usd, max_usd, used_cny, note)。"""
+    query_text = _normalize_chinese_budget_numbers(query_text)
     # 1. 优先识别显式美元表达
     m = _RE_USD_RANGE.search(query_text)
     if m:
@@ -1343,9 +1531,17 @@ def parse_presales_constraints(
                 _append_unique(connections, conn_key)
                 matched_any = True
 
+        # 先识别并掩码“不要被动隔音/排除被动降噪”等排他表达，并直接升级为主动降噪硬要求
+        feat_text = lowered
+        if _RE_EXCLUDE_PASSIVE_NC.search(feat_text):
+            feat_text = _RE_EXCLUDE_PASSIVE_NC.sub(" ", feat_text)
+            _append_unique(features, "active_noise_cancelling")
+            _append_unique(features, "noise_cancelling")
+            matched_any = True
+
         # 先检查主动降噪再检查通用降噪
         for feat_key, aliases in FEATURE_QUERY_ALIASES.items():
-            if any(_contains_term(lowered, alias) for alias in aliases):
+            if any(_contains_term(feat_text, alias) for alias in aliases):
                 _append_unique(features, feat_key)
                 if feat_key == "active_noise_cancelling":
                     _append_unique(features, "noise_cancelling")
@@ -1985,7 +2181,9 @@ class ProductRecommender:
                 if feat == "noise_cancelling" and "active_noise_cancelling" in item.features:
                     add_reason_with_evidence("具备主动降噪", "active_noise_cancelling")
                 elif feat == "noise_cancelling":
-                    add_reason_with_evidence("具备隔音/被动降噪设计", "noise_cancelling")
+                    add_reason_with_evidence(
+                        "具备隔音/被动降噪设计（非主动降噪）", "noise_cancelling"
+                    )
                 else:
                     add_reason_with_evidence(f"符合{FEATURE_LABELS[feat]}", feat)
 

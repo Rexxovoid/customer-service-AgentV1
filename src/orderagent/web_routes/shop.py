@@ -2,8 +2,10 @@
 
 import json
 import logging
+import re
 import time
 from contextlib import ExitStack
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -18,6 +20,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from orderagent.evaluation.runner import Collector
 from orderagent.integrations.handoff import HandoffResponse
 from orderagent.repositories.chat_repository import ChatConflict
+from orderagent.repositories.product_recommender import (
+    CANONICAL_BRAND_ALIASES,
+    canonicalize_brand_key,
+    query_requires_active_noise_cancelling,
+)
 from orderagent.web_routes import (
     COOKIE_NAME,
     BrowserSession,
@@ -41,6 +48,597 @@ from orderagent.web_routes.diagnostics import (
 MAX_ORDER_CARDS = 3
 MAX_PRODUCT_CARDS = 2
 MAX_CATALOG_HIGHLIGHTS = 6
+
+_GENERIC_PRODUCT_CATEGORY_RE = re.compile(
+    r"\b(?:headphones?|headsets?|earbuds?|earphones?|mouse|mice|keyboards?)\b"
+    r"|\b(?:for|with)\b.*$",
+    re.I,
+)
+_GENERIC_STEM_NOISE_RE = re.compile(
+    r"\b(?:wireless|wired|bluetooth|usb|optical|laser|stereo|gaming|hands[- ]free|"
+    r"over[- ](?:the[- ])?ear|in[- ]ear|on[- ](?:the[- ])?ear|earbud(?:s)?|earphone(?:s)?|"
+    r"headphone(?:s)?|headset(?:s)?|mouse|mice|keyboard(?:s)?|bluetrack|portable|compact|"
+    r"mini|mobile|ergonomic|mechanical|backlit|rgb|illuminated|rechargeable|"
+    r"noise[- ]cancel(?:l)?(?:ing|ation)|high|performance|professional|studio|"
+    r"monitor(?:ing)?|communicator|adapter)\b|"
+    r"\b(?:for|with)\b.*$",
+    re.I,
+)
+_GENERIC_STEM_STOPWORDS = frozenset(
+    {
+        "pro",
+        "max",
+        "air",
+        "one",
+        "plus",
+        "black",
+        "white",
+        "gray",
+        "grey",
+        "blue",
+        "red",
+        "green",
+        "silver",
+        "gold",
+        "pink",
+        "purple",
+        "orange",
+        "yellow",
+        "clear",
+        "edition",
+        "series",
+        "audio",
+        "sound",
+        "bass",
+        "touch",
+        "comfort",
+        "classic",
+        "essential",
+    }
+)
+_GENERIC_BRAND_FIRST_WORD_STOPWORDS = frozenset(
+    {
+        "blue",
+        "seal",
+        "life",
+        "sound",
+        "audio",
+        "outdoor",
+        "silver",
+        "american",
+        "ultimate",
+        "monster",
+        "digital",
+        "creative",
+        "general",
+        "direct",
+        "modern",
+        "urban",
+        "mobile",
+        "active",
+        "power",
+        "smart",
+        "super",
+        "ultra",
+    }
+)
+_RE_POSITIVE_REC_CUE = re.compile(
+    r"(?:为您推荐|为你推荐|推荐您|推荐你|给您推荐|给你推荐|只推荐|推荐以下|重点看|建议选|可以考虑|符合(?:您|你)?(?:的)?要求)",
+    re.I,
+)
+_RE_EXCLUSION_HEADER = re.compile(
+    r"(?:不推荐|不予推荐|不做推荐|暂不推荐|未推荐|不建议|不列入推荐|未列入推荐|"
+    r"已排除|排除了?|剔除了?|不符合|不满足|以下.*不.*推荐)",
+    re.I,
+)
+_RE_PREFIX_EXCLUSION = re.compile(
+    r"(?:不推荐|不予推荐|不做推荐|暂不推荐|未推荐|不建议(?:购买|选择|入手|考虑|推荐)?|"
+    r"不列入推荐|未列入推荐|不纳入推荐|未纳入推荐|排除(?:了)?|已排除|先排除|"
+    r"剔除(?:了)?|去掉(?:了)?|过滤掉(?:了)?|筛掉(?:了)?|筛除(?:了)?|"
+    r"(?<![a-z])(?:not\s+recommend(?:ed|ing)?|exclud(?:ed|ing|e))(?![a-z]))"
+    r"[\s：:以下如下这那该款只个副把台0-9、，,和与及或以及/（）()的]*(?:一款|型号|耳机|鼠标|键盘)?[\s是为你]*$",
+    re.I,
+)
+_RE_POST_EXCLUSION_STRONG = re.compile(
+    r"(?:不推荐|不予推荐|不做推荐|暂不推荐|未推荐|不建议)"
+    r"(?:该款|这款|此款|它|其|该型号|该耳机|该鼠标|该键盘|购买|选择|入手|考虑|使用|作为推荐)?"
+    r"(?=\s*(?:$|[，,。！？!?;；）)\r\n]))|"
+    r"(?:不列入推荐|未列入推荐|不纳入推荐|未纳入推荐|不作推荐|不作为推荐|不计入推荐|不算在推荐|不适合推荐)|"
+    r"(?:已|予以|先|直接|因此|所以|故|将(?:其|该款|这款|它)|把(?:它|该款|这款))?"
+    r"(?:排除|剔除|过滤掉|筛掉|筛除)(?:了)?(?:该款|这款|此款|它|其|该型号|该耳机|该鼠标|该键盘)?"
+    r"(?=\s*(?:$|[，,。！？!?;；）)\r\n]))|"
+    r"排除在[^\n，,。！？!?;；]{0,12}外|"
+    r"(?:不符合|不满足)(?:您|你|用户)?(?:的)?(?:[“「\"][^”」\"]{0,24}[”」\"])?(?:的)?"
+    r"(?:必须)?(?:主动降噪|降噪|预算|有线|无线|蓝牙|头戴|入耳|机械|品牌|筛选|全部)?(?:的)?"
+    r"(?:要求|条件|需求|标准|限制)|"
+    r"(?<![a-z])(?:not\s+recommended|excluded\s+from|does\s+not\s+meet|doesn['’]t\s+meet)(?![a-z])",
+    re.I,
+)
+_RE_POST_EXCLUSION_NON_RELAXED = re.compile(
+    r"(?<!并非)(?<!不是)(?:不是|并非|非|不算|不属于|不支持|没有|无|不具备|缺少)主动降噪|"
+    r"(?<!不是)(?<!并非)(?<!非)(?:属于|仅为|仅是|只是|只有|只标注了?|只写了?)(?:[“「\"])?"
+    r"(?:被动(?:隔音|降噪)|隔音\s*/\s*sound\s*isolat|sound\s*isolat)|"
+    r"被动(?:隔音|降噪)(?:而非|而不是|[，,]非|[，,]不是)主动降噪|"
+    r"(?<![a-z])not\s+active\s+noise[\s-]*cancel",
+    re.I,
+)
+_RE_SUMMARY_LINE_START = re.compile(
+    r"^\s*(?:提示|注意|说明|提醒|总结|综上|补充|备注|需要说明|以上|这几款|这两款|这\d+款|"
+    r"如果|您如果|你如果|需要的话|想戴|偏入耳|⚠️)",
+    re.I,
+)
+
+
+@dataclass(frozen=True)
+class _ProductCardEvent:
+    """内部商品卡片事件，保留供本轮卡片一致性校验使用的只读元信息，不输出给前端。"""
+
+    batch_id: int
+    card: dict | None
+    applied_category_name: str | None
+    action: str | None
+    applied_features: tuple[str, ...]
+    candidate_reasons: dict[str, tuple[str, ...]]
+
+
+def _message_text(message) -> str:
+    """统一读取官方 LangChain 消息文本，兼容字符串与内容块列表。"""
+    text = getattr(message, "text", None)
+    if isinstance(text, str):
+        return text
+    content = getattr(message, "content", None)
+    return content if isinstance(content, str) else ""
+
+
+def _compile_phrase_pattern(
+    phrase: str, *, allow_compact_cn: bool = False
+) -> re.Pattern[str] | None:
+    cleaned = re.sub(r"\s+", " ", phrase).strip()
+    if not cleaned:
+        return None
+    parts = [re.escape(seg) for seg in re.split(r"[\s-]+", cleaned) if seg]
+    if not parts:
+        return None
+    joiner = r"[\s-]*" if allow_compact_cn else r"[\s-]+"
+    body = joiner.join(parts)
+    prefix = r"(?<![a-z0-9])" if re.match(r"[a-z0-9]", cleaned[0], re.I) else ""
+    suffix = r"(?![a-z0-9])" if re.match(r"[a-z0-9]", cleaned[-1], re.I) else ""
+    return re.compile(f"{prefix}{body}{suffix}", re.I)
+
+
+def _extract_name_stems(name: str) -> tuple[str, str, str]:
+    """从 '<Brand> - <Title> [- <Color>]' 提取 (middle, middle_no_cat, stem)。"""
+    parts = [re.sub(r"[™®©]", "", seg).strip() for seg in name.split(" - ") if seg.strip()]
+    middle = parts[1] if len(parts) >= 2 else (parts[0] if parts else "")
+    middle_no_cat = re.sub(r"\s+", " ", _GENERIC_PRODUCT_CATEGORY_RE.sub(" ", middle)).strip(" -")
+    stem = re.sub(r"\s+", " ", _GENERIC_STEM_NOISE_RE.sub(" ", middle)).strip(" -")
+    return middle, middle_no_cat, stem
+
+
+def _build_product_matchers(
+    products: list[dict],
+) -> tuple[dict[str, list[tuple[int, re.Pattern[str]]]], dict[str, set[str]]]:
+    """为卡片内每款商品构造分层正则（tier 3=精确ID/型号/全名，2=品牌+型号干，1=卡内唯一品牌）。"""
+    brand_keys = [
+        canonicalize_brand_key(re.sub(r"[™®©]", "", str(p.get("brand") or "")).strip())
+        for p in products
+    ]
+    brand_counts: dict[str, int] = {}
+    first_word_counts: dict[str, int] = {}
+    model_counts: dict[str, int] = {}
+    for p, bkey in zip(products, brand_keys, strict=False):
+        if bkey:
+            brand_counts[bkey] = brand_counts.get(bkey, 0) + 1
+            first = bkey.split()[0]
+            first_word_counts[first] = first_word_counts.get(first, 0) + 1
+        mdl = str(p.get("model") or "").strip().casefold()
+        if mdl:
+            model_counts[mdl] = model_counts.get(mdl, 0) + 1
+
+    matchers: dict[str, list[tuple[int, re.Pattern[str]]]] = {}
+    unique_exact_tokens: dict[str, set[str]] = {}
+
+    for p, bkey in zip(products, brand_keys, strict=False):
+        pid = str(p.get("id") or "").strip()
+        if not pid:
+            continue
+        model = str(p.get("model") or "").strip()
+        clean_brand = re.sub(r"[™®©]", "", str(p.get("brand") or "")).strip()
+        name = re.sub(r"[™®©]", "", str(p.get("name") or "")).strip()
+        middle, middle_no_cat, stem = _extract_name_stems(name)
+
+        patterns: list[tuple[int, re.Pattern[str]]] = []
+        seen_regex: set[str] = set()
+        exact_set: set[str] = {pid.casefold()}
+
+        def add_pat(tier: int, pat: re.Pattern[str] | None) -> None:
+            if pat is not None and pat.pattern not in seen_regex:
+                seen_regex.add(pat.pattern)
+                patterns.append((tier, pat))
+
+        brand_aliases: list[str] = []
+        if clean_brand:
+            brand_aliases.append(clean_brand)
+        if bkey in CANONICAL_BRAND_ALIASES:
+            for alias in CANONICAL_BRAND_ALIASES[bkey][1]:
+                if len(alias) >= 2 and alias.casefold() not in _GENERIC_BRAND_FIRST_WORD_STOPWORDS:
+                    if alias not in brand_aliases:
+                        brand_aliases.append(alias)
+
+        # Tier 3: 精确商品 ID、品牌+型号、裸型号（含空格变体如 PS202NC <-> PS 202 NC）与完整商品名
+        add_pat(3, _compile_phrase_pattern(pid))
+        if model and len(model) >= 2 and not (model.isdigit() and len(model) <= 3):
+            model_pat_check = _compile_phrase_pattern(model)
+            shared_with_other_name = any(
+                str(other.get("id") or "").strip() != pid
+                and model_pat_check is not None
+                and bool(model_pat_check.search(str(other.get("name") or "")))
+                for other in products
+            )
+            model_tier = 2 if shared_with_other_name else 3
+            if model_counts.get(model.casefold(), 0) == 1 and not shared_with_other_name:
+                exact_set.add(model.casefold())
+            prefix = r"(?<![a-z0-9])" if re.match(r"[a-z0-9]", model[0], re.I) else ""
+            suffix = r"(?![a-z0-9])" if re.match(r"[a-z0-9]", model[-1], re.I) else ""
+            add_pat(model_tier, re.compile(f"{prefix}{re.escape(model)}{suffix}", re.I))
+            for b_alias in brand_aliases:
+                is_cn = bool(re.search(r"[\u4e00-\u9fff]", b_alias))
+                b_prefix = r"(?<![a-z0-9])" if re.match(r"[a-z0-9]", b_alias[0], re.I) else ""
+                joiner = r"[\s-]*" if is_cn else r"[\s-]+"
+                b_parts = joiner.join(re.escape(s) for s in re.split(r"[\s-]+", b_alias) if s)
+                if b_parts:
+                    add_pat(
+                        model_tier,
+                        re.compile(f"{b_prefix}{b_parts}{joiner}{re.escape(model)}{suffix}", re.I),
+                    )
+            if (
+                len(model) >= 4
+                and re.search(r"[a-z]", model, re.I)
+                and re.search(r"\d", model)
+                and " " not in model
+            ):
+                spaced = re.sub(
+                    r"(?<=[a-z])(?=\d)|(?<=\d)(?=[a-z])",
+                    r"\\s*",
+                    re.escape(model),
+                    flags=re.I,
+                )
+                add_pat(model_tier, re.compile(f"{prefix}{spaced}{suffix}", re.I))
+        if name:
+            add_pat(3, _compile_phrase_pattern(name))
+
+        # Tier 2: 品牌（含常见中文别名）+ 型号干/商品主体，以及具备辨识度的独立型号干
+
+        for b_alias in brand_aliases:
+            is_cn = bool(re.search(r"[\u4e00-\u9fff]", b_alias))
+            if stem:
+                add_pat(2, _compile_phrase_pattern(f"{b_alias} {stem}", allow_compact_cn=is_cn))
+            if middle_no_cat and middle_no_cat.casefold() != stem.casefold():
+                add_pat(
+                    2,
+                    _compile_phrase_pattern(
+                        f"{b_alias} {middle_no_cat}", allow_compact_cn=is_cn
+                    ),
+                )
+            if middle and middle.casefold() not in {stem.casefold(), middle_no_cat.casefold()}:
+                add_pat(2, _compile_phrase_pattern(f"{b_alias} {middle}", allow_compact_cn=is_cn))
+
+        if (
+            stem
+            and len(stem) >= 3
+            and re.search(r"[a-z]", stem, re.I)
+            and stem.casefold() not in _GENERIC_STEM_STOPWORDS
+        ):
+            add_pat(2, _compile_phrase_pattern(stem))
+
+        # Tier 1: 卡内唯一品牌回退（仅当该品牌在本卡片中只对应唯一商品时启用）
+        if bkey and brand_counts.get(bkey) == 1:
+            if (
+                len(clean_brand) >= 2
+                and clean_brand.casefold() not in _GENERIC_BRAND_FIRST_WORD_STOPWORDS
+            ):
+                add_pat(1, _compile_phrase_pattern(clean_brand))
+            words = clean_brand.split()
+            if (
+                len(words) >= 2
+                and len(words[0]) >= 4
+                and words[0].casefold() not in _GENERIC_BRAND_FIRST_WORD_STOPWORDS
+                and first_word_counts.get(words[0].casefold(), 0) == 1
+            ):
+                add_pat(1, _compile_phrase_pattern(words[0]))
+            if bkey in CANONICAL_BRAND_ALIASES:
+                for alias in CANONICAL_BRAND_ALIASES[bkey][1]:
+                    if re.search(r"[\u4e00-\u9fff]", alias) and len(alias) >= 2:
+                        add_pat(1, _compile_phrase_pattern(alias))
+
+        matchers[pid] = patterns
+        unique_exact_tokens[pid] = exact_set
+
+    return matchers, unique_exact_tokens
+
+
+def _locate_card_mentions(
+    products: list[dict], answer_text: str
+) -> list[tuple[int, int, int, str]]:
+    """在最终助手正文中定位所有候选商品的提及位置，按精确度消歧重叠片段。"""
+    matchers, unique_exact_tokens = _build_product_matchers(products)
+    raw_hits: list[tuple[int, int, int, str]] = []
+    for pid, pats in matchers.items():
+        for tier, pat in pats:
+            for match in pat.finditer(answer_text):
+                raw_hits.append((match.start(), match.end(), tier, pid))
+
+    if not raw_hits:
+        return []
+
+    # 1) 同商品重叠片段保留高优先级/更长片段
+    by_pid: dict[str, list[tuple[int, int, int, str]]] = {}
+    for hit in raw_hits:
+        by_pid.setdefault(hit[3], []).append(hit)
+
+    dedup_hits: list[tuple[int, int, int, str]] = []
+    for pid_hits in by_pid.values():
+        pid_hits.sort(key=lambda h: (-h[2], -(h[1] - h[0]), h[0]))
+        kept_for_pid: list[tuple[int, int, int, str]] = []
+        for s, e, tier, pid in pid_hits:
+            if any(not (e <= ks or s >= ke) for ks, ke, _, _ in kept_for_pid):
+                continue
+            kept_for_pid.append((s, e, tier, pid))
+        dedup_hits.extend(kept_for_pid)
+
+    # 2) 跨商品重叠时保留更高 tier 或严格包含短词的更长精确匹配
+    dedup_hits.sort(key=lambda h: (-h[2], -(h[1] - h[0]), h[0]))
+    resolved: list[tuple[int, int, int, str]] = []
+    for s, e, tier, pid in dedup_hits:
+        blocked = any(
+            rpid != pid
+            and not (e <= rs or s >= re_)
+            and (
+                rtier > tier
+                or (rtier == tier and rs <= s and re_ >= e and (re_ - rs) > (e - s))
+            )
+            for rs, re_, rtier, rpid in resolved
+        )
+        if not blocked:
+            resolved.append((s, e, tier, pid))
+
+    # 3) 邻近同品牌唯一型号消歧：如“Logitech M525（黑色，910-002696）”中紧邻出现 A 的
+    # 唯一 ID/型号（910-002696）且与低优先级同系列命中（M525）之间无产品分隔词时，
+    # 不把该处误归因给同品牌其他型号 B（不同品牌或分句并列商品互不影响）。
+    brand_by_pid = {
+        str(p.get("id") or ""): canonicalize_brand_key(
+            re.sub(r"[™®©]", "", str(p.get("brand") or "")).strip()
+        )
+        for p in products
+        if p.get("id")
+    }
+    unique_t3_hits = [
+        (s, e, pid)
+        for s, e, tier, pid in resolved
+        if tier == 3
+        and any(
+            tok in answer_text[s:e].strip().casefold()
+            for tok in unique_exact_tokens.get(pid, set())
+        )
+    ]
+
+    def _same_product_ref_gap(gap_text: str) -> bool:
+        sep_re = r"[。！？!?;；、]|和|与|及|以及|或者|或|\band\b|\bor\b"
+        return (
+            len(gap_text) <= 24
+            and "\n" not in gap_text
+            and not re.search(sep_re, gap_text, re.I)
+        )
+
+    final_hits: list[tuple[int, int, int, str]] = []
+    for s, e, tier, pid in resolved:
+        if tier < 3:
+            bkey = brand_by_pid.get(pid, "")
+            suppressed = False
+            for os_, oe, opid in unique_t3_hits:
+                if opid == pid or (bkey and brand_by_pid.get(opid, "") != bkey):
+                    continue
+                if os_ >= e and _same_product_ref_gap(answer_text[e:os_]):
+                    suppressed = True
+                    break
+                if s >= oe and _same_product_ref_gap(answer_text[oe:s]):
+                    suppressed = True
+                    break
+            if suppressed:
+                continue
+        final_hits.append((s, e, tier, pid))
+
+    final_hits.sort(key=lambda h: (h[0], -h[2], -(h[1] - h[0])))
+    return final_hits
+
+
+def _is_mention_excluded(
+    mention: tuple[int, int, int, str],
+    all_mentions: list[tuple[int, int, int, str]],
+    answer_text: str,
+    *,
+    is_relaxed_action: bool,
+) -> bool:
+    """判断正文中某次商品提及是否处于明确排除/不推荐/不满足条件的语境中。"""
+    start, end, _, pid = mention
+
+    # 1) 检查上一非空行是否为独立排除小标题（如“以下款式不符合要求，不推荐：”）
+    line_start = answer_text.rfind("\n", 0, start) + 1
+    if line_start > 0:
+        prev_block = answer_text[: line_start - 1]
+        prev_line_start = prev_block.rfind("\n") + 1
+        prev_line = prev_block[prev_line_start:].strip()
+        if prev_line and prev_line.endswith(("：", ":")):
+            prev_has_mention = any(
+                prev_line_start <= ms < line_start - 1 for ms, _, _, _ in all_mentions
+            )
+            if not prev_has_mention and _RE_EXCLUSION_HEADER.search(prev_line):
+                return True
+
+    # 2) 检查同句前缀排除（如“不推荐 Outdoor Tech Orcas”“排除了 A 和 B”）
+    sent_start = max(
+        answer_text.rfind(sep, 0, start) + 1
+        for sep in ("。", "！", "？", "!", "?", "；", ";", "\n")
+    )
+    pre_raw = answer_text[sent_start:start]
+    # 若句内已切换到正向推荐（如“已排除罗技，为您推荐 Insignia”），只看正向词之后的前缀
+    pos_matches = list(_RE_POSITIVE_REC_CUE.finditer(pre_raw))
+    if pos_matches:
+        pre_offset = sent_start + pos_matches[-1].end()
+        pre_raw = answer_text[pre_offset:start]
+    else:
+        pre_offset = sent_start
+
+    # 剥离前缀中同句出现的其他候选商品片段，使“排除了 A 和 B”能同时识别 B
+    pre_chars = list(pre_raw)
+    for ms, me, _, _ in all_mentions:
+        if ms >= pre_offset and me <= start:
+            for idx in range(ms - pre_offset, me - pre_offset):
+                pre_chars[idx] = " "
+    pre_cleaned = "".join(pre_chars)
+    if _RE_PREFIX_EXCLUSION.search(pre_cleaned):
+        return True
+    # 若商品型号/ID位于未闭合括号内（如“不推荐这款（黑色，910-002696）”），同步检查左括号前的前缀
+    open_paren = max(pre_cleaned.rfind("（"), pre_cleaned.rfind("("))
+    close_paren = max(pre_cleaned.rfind("）"), pre_cleaned.rfind(")"))
+    if open_paren > close_paren and _RE_PREFIX_EXCLUSION.search(pre_cleaned[:open_paren]):
+        return True
+
+    # 3) 检查同商品作用域内的后置排除/不满足条件描述（截止至下一个不同商品、空行或总结段落）
+    next_other_start = len(answer_text)
+    for ms, _, _, mpid in all_mentions:
+        if ms >= end and mpid != pid:
+            next_other_start = ms
+            break
+
+    post_slice = answer_text[end:next_other_start]
+    if next_other_start < len(answer_text):
+        # 跨行时截断到下一个商品所在行之前，避免下一行的前缀排除词污染当前商品
+        last_nl = post_slice.rfind("\n")
+        if last_nl != -1:
+            post_slice = post_slice[:last_nl]
+        else:
+            # 同行时剥离末尾属于下一个商品的前缀排除分句（如“。此外排除了 ”“，不推荐 ”）
+            tail_sep = max(
+                post_slice.rfind(sep) for sep in ("。", "！", "？", "!", "?", "；", ";", "，", ",")
+            )
+            tail = post_slice[tail_sep + 1 :] if tail_sep != -1 else post_slice
+            if _RE_PREFIX_EXCLUSION.search(tail):
+                post_slice = post_slice[: tail_sep + 1] if tail_sep != -1 else ""
+    # 截断到空行、通用总结行或下一段排除小标题之前，避免误污染最后一款商品
+    blank_match = re.search(r"\r?\n\s*\r?\n", post_slice)
+    if blank_match:
+        post_slice = post_slice[: blank_match.start()]
+    lines = post_slice.splitlines(keepends=True)
+    scoped_parts: list[str] = []
+    for idx, seg in enumerate(lines):
+        if idx > 0:
+            stripped = seg.strip()
+            if _RE_SUMMARY_LINE_START.match(seg):
+                break
+            if stripped.endswith(("：", ":")) and _RE_EXCLUSION_HEADER.search(stripped):
+                break
+        scoped_parts.append(seg)
+    scoped_post = "".join(scoped_parts)
+
+    if _RE_POST_EXCLUSION_STRONG.search(scoped_post):
+        return True
+    if not is_relaxed_action and _RE_POST_EXCLUSION_NON_RELAXED.search(scoped_post):
+        return True
+    return False
+
+
+def _filter_card_for_user_anc_constraint(
+    event: _ProductCardEvent, *, user_wants_anc: bool
+) -> dict | None:
+    """兜底校验：用户明确要求主动降噪但工具误按泛“降噪”检索时，剔除仅被动隔音候选。"""
+    card = event.card
+    if card is None:
+        return None
+    if (
+        not user_wants_anc
+        or event.action != "recommend"
+        or "active_noise_cancelling" in event.applied_features
+        or "noise_cancelling" not in event.applied_features
+        or not event.candidate_reasons
+    ):
+        return card
+    kept = [
+        product
+        for product in card["products"]
+        if any(
+            "主动降噪" in reason and "非主动降噪" not in reason
+            for reason in event.candidate_reasons.get(str(product.get("id") or ""), ())
+        )
+    ]
+    if len(kept) == len(card["products"]):
+        return card
+    if not kept:
+        return None
+    return {
+        **card,
+        "total_matches": len(kept),
+        "products": kept,
+    }
+
+
+def _align_card_with_answer(
+    card: dict,
+    answer_text: str,
+    *,
+    is_relaxed_action: bool,
+    all_batch_mentions: list[tuple[int, int, int, str]] | None = None,
+) -> dict | None:
+    """将商品卡片与最终助手正文对齐：剔除正文明确排除的商品，优先保留正文实际推荐子集。"""
+    products = card.get("products") or []
+    if not products or not answer_text.strip():
+        return card
+
+    card_pids = {str(p.get("id") or "") for p in products if p.get("id")}
+    if all_batch_mentions is not None:
+        mentions = [m for m in all_batch_mentions if m[3] in card_pids]
+        boundary_mentions = all_batch_mentions
+    else:
+        mentions = _locate_card_mentions(products, answer_text)
+        boundary_mentions = mentions
+
+    if not mentions:
+        # 正文未提及具体型号时安全回退到最新工具批次
+        return card
+
+    mentioned_pids: set[str] = set()
+    excluded_pids: set[str] = set()
+    for mention in mentions:
+        pid = mention[3]
+        mentioned_pids.add(pid)
+        if _is_mention_excluded(
+            mention,
+            boundary_mentions,
+            answer_text,
+            is_relaxed_action=is_relaxed_action,
+        ):
+            excluded_pids.add(pid)
+
+    recommended_pids = mentioned_pids - excluded_pids
+    if recommended_pids:
+        if card.get("needs_clarification"):
+            kept = [p for p in products if str(p.get("id") or "") not in excluded_pids]
+        else:
+            kept = [p for p in products if str(p.get("id") or "") in recommended_pids]
+    elif excluded_pids:
+        kept = [p for p in products if str(p.get("id") or "") not in excluded_pids]
+    else:
+        return card
+
+    if not kept:
+        return None
+    if len(kept) == len(products):
+        return card
+    return {
+        **card,
+        "total_matches": len(kept),
+        "products": kept,
+    }
 
 
 def load_catalog(path: Path) -> list[dict] | None:
@@ -166,12 +764,13 @@ def _dedupe_product_cards(raw_cards: list[dict]) -> list[dict]:
 
 
 def turn_cards(messages, message_id: str) -> list[dict]:
-    """从本轮成功的订单/商品工具artifact提取页面卡片字段。
+    """从本轮成功的订单/商品工具artifact提取页面卡片字段，并与最终回复正文保持一致。
 
-    只读取当前HumanMessage之后、工具ok=True的结构化结果，不解析模型正文；
+    只读取当前HumanMessage之后、工具ok=True的结构化结果作为卡片唯一数据来源；
     订单归属已由query_order校验，失败或无权订单不出卡片。字段白名单，不含user_id。
-    若单轮内多步调用了商品查询/推荐工具，仅保留最后一次成功的商品工具批次并严格按 product_id 去重，
-    防止已被纠偏覆盖的旧工具候选或重复商品泄漏到页面卡片。
+    若单轮内多步调用了商品查询/推荐工具，仅保留最后一次成功的商品工具批次并严格按 product_id 去重；
+    同时结合本轮用户主动降噪硬要求与最终助手正文，剔除正文明确排除或未入选推荐的候选，
+    正文未点名具体型号时安全回退到最新工具批次。
     """
     start = next(
         (
@@ -184,13 +783,14 @@ def turn_cards(messages, message_id: str) -> list[dict]:
     if start is None:
         return []
 
+    user_wants_anc = query_requires_active_noise_cancelling(_message_text(messages[start]))
     order_cards: list[dict] = []
     seen_orders: set[str] = set()
     call_to_batch: dict[str, int] = {}
     batch_seq = 0
     has_ai_batches = False
-    # 每条记录：(batch_id, card_or_none, applied_category_name)
-    product_events: list[tuple[int, dict | None, str | None]] = []
+    product_events: list[_ProductCardEvent] = []
+    final_ai_text = ""
 
     for message in messages[start + 1 :]:
         if isinstance(message, AIMessage):
@@ -201,6 +801,10 @@ def turn_cards(messages, message_id: str) -> list[dict]:
                     if isinstance(call, dict) and call.get("id"):
                         call_to_batch[call["id"]] = batch_seq
                 batch_seq += 1
+            else:
+                text = _message_text(message).strip()
+                if text:
+                    final_ai_text = text
             continue
         if not isinstance(message, ToolMessage) or message.status == "error":
             continue
@@ -244,6 +848,21 @@ def turn_cards(messages, message_id: str) -> list[dict]:
                 if isinstance(applied, dict) and isinstance(applied.get("category_name"), str)
                 else None
             )
+            applied_features = (
+                tuple(str(f) for f in applied.get("features") if isinstance(f, str))
+                if isinstance(applied, dict) and isinstance(applied.get("features"), list)
+                else ()
+            )
+            action = data.get("action") if isinstance(data.get("action"), str) else None
+            candidate_reasons: dict[str, tuple[str, ...]] = {}
+            if message.name == "recommend_products" and isinstance(data.get("candidates"), list):
+                for cand in data["candidates"][:5]:
+                    if isinstance(cand, dict) and cand.get("product_id"):
+                        reasons = cand.get("matched_reasons")
+                        if isinstance(reasons, list):
+                            candidate_reasons[str(cand["product_id"])] = tuple(
+                                str(r) for r in reasons if isinstance(r, str)
+                            )
             if has_ai_batches:
                 call_batch = call_to_batch.get(message.tool_call_id)
                 if call_batch is None:
@@ -251,36 +870,75 @@ def turn_cards(messages, message_id: str) -> list[dict]:
                     batch_seq += 1
             else:
                 call_batch = len(product_events)
-            product_events.append((call_batch, card, applied_cat))
+            product_events.append(
+                _ProductCardEvent(
+                    batch_id=call_batch,
+                    card=card,
+                    applied_category_name=applied_cat,
+                    action=action,
+                    applied_features=applied_features,
+                    candidate_reasons=candidate_reasons,
+                )
+            )
 
     if not product_events:
         return order_cards
 
     if has_ai_batches:
         # 多轮工具调用中，后一次成功的商品工具批次覆盖前序批次（即使最新批次合法返回 0 候选）。
-        latest_batch = max(batch_id for batch_id, _, _ in product_events)
-        active_cards = [
-            card for batch_id, card, _ in product_events if batch_id == latest_batch and card
-        ]
-        return order_cards + _dedupe_product_cards(active_cards)
+        latest_batch = max(ev.batch_id for ev in product_events)
+        selected_events = [ev for ev in product_events if ev.batch_id == latest_batch and ev.card]
+    else:
+        # 无 AIMessage 上下文（如单测直接传 ToolMessage 列表）时：同品类后发覆盖前发。
+        kept: list[tuple[frozenset[str], _ProductCardEvent]] = []
+        for ev in product_events:
+            if ev.card is None:
+                if ev.applied_category_name:
+                    kept = [
+                        (cats, item) for cats, item in kept if ev.applied_category_name not in cats
+                    ]
+                else:
+                    kept = []
+                continue
+            cat_sig = frozenset(
+                p["category_name"] for p in ev.card["products"] if p.get("category_name")
+            )
+            if cat_sig:
+                kept = [(cats, item) for cats, item in kept if cats != cat_sig]
+            kept.append((cat_sig, ev))
+        selected_events = [item for _, item in kept[-MAX_PRODUCT_CARDS:]]
 
-    # 无 AIMessage 上下文（如单测直接传 ToolMessage 列表）时：同品类后发覆盖前发。
-    kept: list[tuple[frozenset[str], dict]] = []
-    for _, card, applied_cat in product_events:
-        if card is None:
-            if applied_cat:
-                kept = [(cats, c) for cats, c in kept if applied_cat not in cats]
-            else:
-                kept = []
-            continue
-        cat_sig = frozenset(
-            p["category_name"] for p in card["products"] if p.get("category_name")
-        )
-        if cat_sig:
-            kept = [(cats, c) for cats, c in kept if cats != cat_sig]
-        kept.append((cat_sig, card))
-    selected_cards = [c for _, c in kept[-MAX_PRODUCT_CARDS:]]
-    return order_cards + _dedupe_product_cards(selected_cards)
+    pre_aligned: list[tuple[_ProductCardEvent, dict]] = []
+    for ev in selected_events:
+        card = _filter_card_for_user_anc_constraint(ev, user_wants_anc=user_wants_anc)
+        if card is not None:
+            pre_aligned.append((ev, card))
+
+    all_batch_mentions: list[tuple[int, int, int, str]] | None = None
+    if final_ai_text and len(pre_aligned) > 1:
+        combined_products: list[dict] = []
+        seen_combined: set[str] = set()
+        for _, card in pre_aligned:
+            for p in card.get("products") or []:
+                pid = str(p.get("id") or "")
+                if pid and pid not in seen_combined:
+                    seen_combined.add(pid)
+                    combined_products.append(p)
+        all_batch_mentions = _locate_card_mentions(combined_products, final_ai_text)
+
+    aligned_cards: list[dict] = []
+    for ev, card in pre_aligned:
+        if final_ai_text:
+            card = _align_card_with_answer(
+                card,
+                final_ai_text,
+                is_relaxed_action=(ev.action == "no_match_relaxed"),
+                all_batch_mentions=all_batch_mentions,
+            )
+        if card is not None:
+            aligned_cards.append(card)
+
+    return order_cards + _dedupe_product_cards(aligned_cards)
 
 
 class ChatRequest(BaseModel):
