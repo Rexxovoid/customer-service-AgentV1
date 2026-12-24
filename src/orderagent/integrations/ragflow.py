@@ -4,6 +4,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from difflib import unified_diff
+from hashlib import sha256
 from threading import Lock, local
 from typing import Literal
 from urllib.parse import urlsplit
@@ -576,6 +577,7 @@ class RagflowKnowledge:
     experiences = None
     # 类默认值 0 保留旧夹具逐次核验契约；实例化时按 Settings 启用短时有界复用。
     binding_cache_ttl_seconds = 0.0
+    selection_cache_ttl_seconds = 0.0
 
     # 按独立安全风险类别分组校验：目标原文中出现的每一类安全警告，经验正文及用户短话术均须保留。
     _TARGET_WARNING_GROUPS = (
@@ -709,8 +711,17 @@ class RagflowKnowledge:
         self.binding_cache_ttl_seconds = float(
             getattr(settings, "ragflow_binding_cache_ttl_seconds", 0.0)
         )
+        # 仅在 Settings 启用短 TTL 时开启内容寻址退货选规缓存（仍每次实时核验绑定与检索）；
+        # 类默认 0 保证 object.__new__ 单元测试夹具逐次执行不缓存。
+        self.selection_cache_ttl_seconds = (
+            min(max(self.binding_cache_ttl_seconds * 2.0, 30.0), 60.0)
+            if self.binding_cache_ttl_seconds > 0
+            else 0.0
+        )
         self._binding_lock = Lock()
         self._binding_cache = None
+        self._selection_cache_lock = Lock()
+        self._selection_cache: dict[str, tuple[float, SupportKnowledge]] = {}
         self.selection_budget = settings.ragflow_selection_max_tokens
         self.selection_effort = settings.ragflow_selection_reasoning_effort
         self.evidence_debug = settings.ragflow_evidence_debug
@@ -849,7 +860,64 @@ class RagflowKnowledge:
         else:
             self._binding_cache = None
 
-    def _resolve_binding(self, *, quality: bool) -> tuple[str, bool]:
+    def _clear_selection_cache(self) -> None:
+        lock = getattr(self, "_selection_cache_lock", None)
+        if lock is not None:
+            with lock:
+                cache = getattr(self, "_selection_cache", None)
+                if cache is not None:
+                    cache.clear()
+        else:
+            cache = getattr(self, "_selection_cache", None)
+            if cache is not None:
+                cache.clear()
+
+    def _get_cached_selection(self, cache_key: str) -> SupportKnowledge | None:
+        ttl = float(getattr(self, "selection_cache_ttl_seconds", 0.0) or 0.0)
+        if ttl <= 0:
+            return None
+        cache = getattr(self, "_selection_cache", None)
+        if not cache:
+            return None
+        now = time.monotonic()
+        lock = getattr(self, "_selection_cache_lock", None)
+        if lock is not None:
+            with lock:
+                entry = cache.get(cache_key)
+                if entry is not None and entry[0] > now:
+                    return entry[1].model_copy(deep=True)
+                if entry is not None:
+                    cache.pop(cache_key, None)
+        else:
+            entry = cache.get(cache_key)
+            if entry is not None and entry[0] > now:
+                return entry[1].model_copy(deep=True)
+            if entry is not None:
+                cache.pop(cache_key, None)
+        return None
+
+    def _put_cached_selection(self, cache_key: str, knowledge: SupportKnowledge) -> None:
+        ttl = float(getattr(self, "selection_cache_ttl_seconds", 0.0) or 0.0)
+        if ttl <= 0:
+            return
+        cache = getattr(self, "_selection_cache", None)
+        if cache is None:
+            return
+        expires = time.monotonic() + ttl
+        lock = getattr(self, "_selection_cache_lock", None)
+        if lock is not None:
+            with lock:
+                if len(cache) >= 64:
+                    oldest = next(iter(cache))
+                    cache.pop(oldest, None)
+                cache[cache_key] = (expires, knowledge.model_copy(deep=True))
+        else:
+            if len(cache) >= 64:
+                oldest = next(iter(cache))
+                cache.pop(oldest, None)
+            cache[cache_key] = (expires, knowledge.model_copy(deep=True))
+
+    def _resolve_binding(self, *, quality: bool, concurrent: bool = False) -> tuple[str, bool]:
         """校验数据集与助手唯一绑定；仅普通质量查询允许按短 TTL 复用已校验绑定 ID。"""
         ttl = float(getattr(self, "binding_cache_ttl_seconds", 0.0) or 0.0)
         cache_key = (id(self.client), self.dataset_name, self.assistant_name)
@@ -863,8 +931,8 @@ class RagflowKnowledge:
                 cached = getattr(self, "_binding_cache", None)
             if cached is not None and cached[0] == cache_key and cached[2] > now:
                 return cached[1], True
-        # 两个独立的只读 SDK 调用可重叠等待；退货与纯检索路径始终实时串行核验。
-        if quality:
+        # 两个独立的只读 SDK 调用在实时核验时可重叠等待以减半往返耗时；纯检索路径保持串行。
+        if quality or concurrent:
             def _fetch_chats():
                 try:
                     return self.client.list_chats(name=self.assistant_name)
@@ -907,16 +975,17 @@ class RagflowKnowledge:
         vector_weight = (
             vector_weight if vector_weight is not None else getattr(self, "vector_weight", 0.5)
         )
-        quality = (
-            not retrieval_only
-            and query.task == "quality"
-            and not query.issue.startswith("退货规则与适用条件")
+        is_return_task = query.task in {"return", "return_policy"} or query.issue.startswith(
+            "退货规则与适用条件"
         )
+        quality = not retrieval_only and query.task == "quality" and not is_return_task
         self._diagnostic({"stage": "retrieval_started"})
         binding_started = time.perf_counter()
         retrieval_started = None
         try:
-            dataset_id, binding_cached = self._resolve_binding(quality=quality)
+            dataset_id, binding_cached = self._resolve_binding(
+                quality=quality, concurrent=not retrieval_only
+            )
             self._diagnostic(
                 {
                     "stage": "binding_metrics",
@@ -929,14 +998,22 @@ class RagflowKnowledge:
             safe_issue = redact_contact_or_pii(query.issue)
             safe_env = redact_contact_or_pii(query.environment)
             safe_desc = redact_contact_or_pii(query.search_description)
-            retrieval_question = (
-                f"{dict(headphones='耳机', mice='鼠标', keyboards='键盘')[query.category]} "
-                f"{safe_issue} {safe_env} {safe_desc}"
-            )
+            cat_zh = dict(headphones="耳机", mice="鼠标", keyboards="键盘")[query.category]
+            # 退货申请检索去掉英文目录名（避免命中 _01_商品事实问答 挤占规则位），
+            # 并附售后规则锚词以稳定召回 R01/R02/R06；query.environment 仍保留给选规模型。
+            if query.task == "return" and not retrieval_only:
+                parts = [cat_zh, safe_issue]
+                if safe_desc and safe_desc not in safe_issue:
+                    parts.append(safe_desc)
+                parts.append("退货规则 质量问题与无理由区分 七日无理由")
+                retrieval_question = " ".join(part for part in parts if part).strip()
+            else:
+                retrieval_question = f"{cat_zh} {safe_issue} {safe_env} {safe_desc}"
+            retrieve_page_size = 12 if (is_return_task and not retrieval_only) else 5
             chunks = self.client.retrieve(
                 dataset_ids=[dataset_id],
                 question=retrieval_question,
-                page_size=5,
+                page_size=retrieve_page_size,
                 top_k=64,
                 similarity_threshold=0.3,
                 **(
@@ -946,6 +1023,7 @@ class RagflowKnowledge:
             retrieval_seconds = time.perf_counter() - retrieval_started
         except Exception as exc:
             self._clear_binding_cache()
+            self._clear_selection_cache()
             self._diagnostic(
                 {
                     "stage": "binding_metrics"
@@ -961,20 +1039,54 @@ class RagflowKnowledge:
             )
             exc.add_note("rag_stage=retrieval")
             raise
+        raw_window = chunks[:retrieve_page_size]
         evidence = {
             str(item.id): {"content": item.content[:6000], "document": item.document_name}
-            for item in chunks[:5]
+            for item in raw_window
             if item.content
         }
-        # 仅在明确命名的项目文档上过滤；未知来源保留，防止丢失跨规则例外。
-        if query.task in {"return", "return_policy"} or query.issue.startswith(
-            "退货规则与适用条件"
-        ):
+        # 仅在明确命名的项目非规则文档上过滤；未知来源保留，防止丢失跨规则例外。
+        if is_return_task:
             evidence = {
                 key: value
                 for key, value in evidence.items()
                 if "_02_故障条件问答" not in value["document"]
+                and "_01_商品事实问答" not in value["document"]
             }
+            # 若知识库在线但本轮高分召回全被故障排查/商品档案占满，做一次干净政策锚词补检。
+            if not retrieval_only and raw_window and not evidence:
+                fallback_question = (
+                    f"{cat_zh} 退货规则 无理由退货适用范围 质量问题与无理由区分 七日期间与通知"
+                )
+                try:
+                    fallback_started = time.perf_counter()
+                    fallback_chunks = self.client.retrieve(
+                        dataset_ids=[dataset_id],
+                        question=fallback_question,
+                        page_size=10,
+                        top_k=64,
+                        similarity_threshold=0.3,
+                        **(
+                            {"vector_similarity_weight": vector_weight}
+                            if vector_weight is not None
+                            else {}
+                        ),
+                    )
+                    retrieval_seconds += time.perf_counter() - fallback_started
+                    for item in fallback_chunks[:10]:
+                        if (
+                            item.content
+                            and "_02_故障条件问答" not in item.document_name
+                            and "_01_商品事实问答" not in item.document_name
+                        ):
+                            evidence[str(item.id)] = {
+                                "content": item.content[:6000],
+                                "document": item.document_name,
+                            }
+                except Exception:
+                    pass
+            if len(evidence) > 5:
+                evidence = dict(list(evidence.items())[:5])
         self._diagnostic(
             {
                 "stage": "retrieved",
@@ -988,7 +1100,7 @@ class RagflowKnowledge:
                         "similarity": getattr(item, "similarity", None),
                         "content": item.content[:6000],
                     }
-                    for item in chunks[:5]
+                    for item in raw_window[:5]
                     if item.content
                 ],
                 "filtered_candidate_ids": list(evidence),
@@ -1000,7 +1112,7 @@ class RagflowKnowledge:
                 "seconds": retrieval_seconds,
                 "completed": True,
                 "raw_candidate_count": len(chunks),
-                "nonempty_candidate_count": sum(bool(item.content) for item in chunks[:5]),
+                "nonempty_candidate_count": sum(bool(item.content) for item in raw_window),
                 "filtered_candidate_count": len(evidence),
                 "candidate_limit": 5,
                 "top_k": 64,
@@ -1141,19 +1253,51 @@ class RagflowKnowledge:
             )
         else:
             selector_query.pop("last_displayed_advice", None)
+        system_prompt_text = load_prompt("rag_selection_prompt")
+        human_payload_text = json.dumps(
+            {
+                "query": selector_query,
+                "evidence": numbered_evidence,
+            },
+            ensure_ascii=False,
+        )
         messages = [
-            ("system", load_prompt("rag_selection_prompt")),
-            (
-                "human",
-                json.dumps(
-                    {
-                        "query": selector_query,
-                        "evidence": numbered_evidence,
-                    },
-                    ensure_ascii=False,
-                ),
-            ),
+            ("system", system_prompt_text),
+            ("human", human_payload_text),
         ]
+        selection_cache_key = (
+            sha256(
+                json.dumps(
+                    [
+                        system_prompt_text,
+                        human_payload_text,
+                        id(selector),
+                        getattr(self, "selection_budget", None),
+                        None if fast else getattr(self, "selection_effort", None),
+                        "disabled" if fast else "enabled",
+                    ],
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest()
+            if is_return_task and not getattr(self, "evidence_debug", False)
+            else ""
+        )
+        if selection_cache_key:
+            cached_knowledge = self._get_cached_selection(selection_cache_key)
+            if cached_knowledge is not None:
+                effort = None if fast else getattr(self, "selection_effort", None)
+                self._diagnostic(
+                    {
+                        "stage": "selection_metrics",
+                        "seconds": 0.0,
+                        "usage": None,
+                        "reasoning_effort": effort,
+                        "selection_thinking": "disabled" if fast else "enabled",
+                        "cached": True,
+                    }
+                )
+                return cached_knowledge
         capture = {
             "record_id": f"evidence-{uuid4().hex}.json",
             "created_at_unix": time.time(),
@@ -1300,6 +1444,7 @@ class RagflowKnowledge:
                     capture["response_availability"] = "unavailable_from_exception"
             self._diagnostic({"stage": "selection_exception", "_local_capture": capture})
             self._selection_metrics(capture, error_code=capture["error_code"])
+            self._clear_selection_cache()
             exc.add_note("rag_stage=selection")
             raise
         capture.update(
@@ -1614,7 +1759,7 @@ class RagflowKnowledge:
                     "selection_unconfirmed_steps": list(selector_unconfirmed),
                 }
             )
-        return SupportKnowledge(
+        knowledge = SupportKnowledge(
             id=selection.chunk_id,
             category=query.category,
             question=query.issue,
@@ -1635,6 +1780,9 @@ class RagflowKnowledge:
             selection_feedback=selector_feedback,
             selection_unconfirmed_steps=list(selector_unconfirmed),
         )
+        if selection_cache_key:
+            self._put_cached_selection(selection_cache_key, knowledge)
+        return knowledge
 
     def _selection_metrics(self, capture, **extra):
         """规则选择耗时/用量摘要；异常路径额外附error_code。"""
