@@ -9,6 +9,7 @@ from orderagent.schemas.product_schema import (
     ProductQuery,
     StoredProduct,
     format_historical_price_fields,
+    resolve_headphone_form_factor,
 )
 
 _PRICE_QUERY_STOP_RE = re.compile(
@@ -18,7 +19,7 @@ _PRICE_QUERY_STOP_RE = re.compile(
 
 
 def _format_product_payload(row: StoredProduct) -> dict:
-    """保留既有 StoredProduct 序列化边界，并显式附带2016年历史参考价展示字段。"""
+    """保留既有 StoredProduct 序列化边界，并显式附带历史参考价与耳机佩戴方式字段。"""
     payload = row.model_dump(mode="json")
     price_usd, price_cny_approx, price_display = format_historical_price_fields(
         row.historical_price
@@ -26,6 +27,13 @@ def _format_product_payload(row: StoredProduct) -> dict:
     payload["historical_price_usd"] = price_usd
     payload["historical_price_cny_approx"] = price_cny_approx
     payload["historical_price_display"] = price_display
+    if row.category == "headphones":
+        form_factor, form_factor_display, form_factor_evidence = resolve_headphone_form_factor(
+            row
+        )
+        payload["form_factor"] = form_factor
+        payload["form_factor_display"] = form_factor_display
+        payload["form_factor_evidence"] = list(form_factor_evidence)
     return payload
 
 
@@ -41,6 +49,8 @@ class ProductQueryTool:
         "needs_clarification为true时先分别展示已有参数并请用户确认型号，禁止混合参数。"
         "根据description和evidence_groups解释性能，未记载的DPI、回报率或续航必须说明未知；"
         "空证据分组不表示不支持。"
+        "耳机佩戴方式须严格以返回的form_factor/form_factor_display及原目录依据为准，"
+        "禁止将入耳式/耳塞式（in_ear/earbud）误说为头戴式；未标注佩戴方式时须如实说明未记载。"
         "返回的historical_price_display与historical_price_usd仅为2016年历史参考价，"
         "回答价格时须明确注明为2016年历史参考价且非当前售价；当前售价和库存未知。"
         "查已购订单用query_order；实际故障排查用query_quality_support，"
@@ -78,6 +88,8 @@ class ProductQueryTool:
                 ),
                 "parameter_scope": (
                     "参数证据分组不完整，空分组不代表不支持；完整description也须核对。"
+                    "耳机佩戴方式以返回的form_factor/form_factor_display与原目录依据为准，"
+                    "入耳式/耳塞式不得误述为头戴式。"
                     "不能补全未记载的DPI、回报率、续航等数值，不能跨型号混合。"
                 ),
             },
