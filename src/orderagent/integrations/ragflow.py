@@ -197,14 +197,14 @@ class RuleSelection(BaseModel):
     customer_reply: str = Field(
         default="",
         max_length=1800,
-        description="仅quality且basic_troubleshooting时填写：基于excerpt整理的用户步骤及必要条件/安全提醒；禁止来源和内部流程文字",
+        description="quality且basic_troubleshooting、或return_policy且applicable时填写：基于excerpt整理的用户可见答复及必要条件/提醒；禁止来源、ID、synthetic、场景族和内部流程文字",
     )
     decision: (
         Literal["applicable", "missing_information", "not_applicable", "conflict", "unreliable"]
         | None
     ) = Field(
         default=None,
-        description="必须与handling一致：给出排查/退货入口填applicable；缺条件需追问时填missing_information且handling=clarify；其余不可用/冲突/不可靠选human",
+        description="必须与handling一致：给出排查/退货入口或政策解答填applicable；缺条件需追问时填missing_information且handling=clarify；其余不可用/冲突/不可靠选human",
     )
     # 方案 A：复用同次选规结构化输出承接语义判断（+0 次 LLM 调用；全部可选以兼容既有夹具）。
     last_advice_feedback: LastAdviceFeedback | None = Field(
@@ -226,11 +226,20 @@ class RuleSelection(BaseModel):
         description="与clarifying_question对应的缺失条件槽位",
     )
 
-    @field_validator("clarifying_slot", "last_advice_feedback", mode="before")
+    @field_validator("clarifying_slot", "last_advice_feedback", "decision", mode="before")
     @classmethod
     def _empty_str_to_none(cls, value):
         if isinstance(value, str) and not value.strip():
             return None
+        return value
+
+    @field_validator("chunk_id", mode="before")
+    @classmethod
+    def _normalize_chunk_id(cls, value):
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
         return value
 
     @field_validator("clarifying_question", "customer_reply", mode="before")
@@ -245,6 +254,15 @@ class RuleSelection(BaseModel):
     def _null_list_to_empty(cls, value):
         if value is None:
             return []
+        if isinstance(value, str):
+            stripped = value.strip()
+            return [stripped] if stripped else []
+        if isinstance(value, (list, tuple)):
+            return [
+                item.strip() if isinstance(item, str) else item
+                for item in value
+                if not (isinstance(item, str) and not item.strip())
+            ]
         return value
 
     @field_validator("unconfirmed_steps", mode="before")
@@ -252,12 +270,247 @@ class RuleSelection(BaseModel):
     def _normalize_unconfirmed_steps(cls, value):
         if value is None:
             return []
+        if isinstance(value, str):
+            stripped = value.strip()
+            return [stripped] if stripped else []
         if isinstance(value, (list, tuple)):
-            return list(value)[:3]
+            return [
+                item.strip() if isinstance(item, str) else item
+                for item in value
+                if not (isinstance(item, str) and not item.strip())
+            ][:3]
         return value
 
 
-_INTERNAL_REPLY_MARKERS = ("知识依据", "reference_text", "chunk_id")
+_INTERNAL_REPLY_MARKERS = (
+    "知识依据",
+    "reference_text",
+    "chunk_id",
+    "synthetic=",
+    "project_authored_",
+    "场景族=",
+    "数据性质",
+    "来源性质",
+    "项目处理方向",
+)
+_YAML_FRONTMATTER_RE = re.compile(r"\A---\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$)", re.DOTALL)
+_YAML_META_LINE_RE = re.compile(
+    r"^(?:title|category|knowledge_type|version|updated_on|review_status|"
+    r"record_type|data_origin|synthetic)\s*[:：]",
+    re.I,
+)
+_INTERNAL_META_FIELD_LINE_RE = re.compile(
+    r"^(?:[-*•]\s*)?(?:\*\*|__)?(?:数据性质|来源性质|数据来源|来源|规则与来源|规则依据|依据|"
+    r"项目处理方向|处理方向|处理边界|边界说明|边界|核验状态|审核状态|记录类型|场景族|时效与未知项)"
+    r"(?:\*\*|__)?\s*[:：](?:\*\*|__)?",
+    re.I,
+)
+_INTERNAL_PROVENANCE_LINE_RE = re.compile(
+    r"synthetic\s*=|project_authored_[a-z0-9_]*|source_grounded_summary|场景族\s*=|"
+    r"chunk_id|reference_text|data/(?:business_rules|support_knowledge|products)\.json|"
+    r"本册使用\d+个主题|这是一条条件式问答|用于本项目\s*RAG\s*开发的整理材料|"
+    r"问句与情境为模拟|不能把案例当作已执行操作",
+    re.I,
+)
+_INTERNAL_RECORD_HEADING_RE = re.compile(
+    r"^#{1,6}\s*(?:RAG-[A-Z]{2}-[A-Z]-\d+\b|.*售后规则场景问答).*", re.I
+)
+_RULE_CODE_HEADING_RE = re.compile(r"^#{1,6}\s*R\d{2}\s*[·•\-—:：]\s*(.+?)\s*$")
+_SCAFFOLD_FIELD_LINE_RE = re.compile(
+    r"^(?:\*\*|__)?(?:问题|问题与同义问法|品类与条件|适用条件|适用商品)"
+    r"(?:\*\*|__)?\s*[:：](?:\*\*|__)?\s*"
+)
+_ANSWER_FIELD_PREFIX_RE = re.compile(
+    r"^(?:\*\*|__)?(?:回答|规则摘要|资料中的基础答复)(?:\*\*|__)?\s*[:：](?:\*\*|__)?\s*"
+)
+_SCENARIO_BOILERPLATE_PREFIX_RE = re.compile(r"^先按本场景处理[:：]\s*")
+_INLINE_INTERNAL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"synthetic\s*=\s*(?:true|false)[；;，,\s]*", re.I),
+    re.compile(r"project_authored_[a-z0-9_]+[；;，,\s]*", re.I),
+    re.compile(r"source_grounded_summary[；;，,\s]*", re.I),
+    re.compile(r"场景族\s*=\s*[A-Za-z0-9/_-]+[；;，,\s]*", re.I),
+    re.compile(r"\bRAG-[A-Z]{2}-[A-Z]-\d+\b[·•\s]*", re.I),
+    re.compile(r"\[S\d+\s*[·•][^\]]+\]\(https?://[^)]+\)[；;，,\s]*"),
+    re.compile(r"核对日期[:：]\s*\d{4}-\d{2}-\d{2}[；;，,\s]*"),
+    re.compile(r"中国境内网络生活消费的模拟场景[；;，,。]?"),
+)
+_FORBIDDEN_POLICY_REPLY_RE = re.compile(
+    r"synthetic\s*=|project_authored_|source_grounded_summary|场景族\s*=|"
+    r"\bRAG-[A-Z]{2}-[A-Z]-\d+\b|知识依据|reference_text|chunk_id|"
+    r"数据性质|来源性质|项目处理方向|核对日期[:：]\s*\d{4}-\d{2}-\d{2}",
+    re.I,
+)
+
+
+def has_internal_policy_markers(
+    text: str, *, extra_markers: tuple[str, ...] = ()
+) -> bool:
+    """检查用户可见规则答复是否混入内部知识库元数据、记录编号或来源标记。"""
+    src = str(text or "")
+    if not src:
+        return False
+    if _FORBIDDEN_POLICY_REPLY_RE.search(src):
+        return True
+    return any(marker and marker in src for marker in extra_markers)
+
+
+_INLINE_FIELD_BREAK_RE = re.compile(
+    r"(?:(?<=[。！？!?;；])|(?<=\s))\s*"
+    r"(?=(?:\*\*|__)?(?:问题与同义问法|问题|品类与条件|适用条件|适用商品|回答|规则摘要|"
+    r"资料中的基础答复|项目处理方向|处理方向|规则与来源|规则依据|依据|来源性质|数据来源|来源|"
+    r"处理边界|边界说明|边界|数据性质|核验状态|审核状态|记录类型|场景族|时效与未知项)"
+    r"(?:\*\*|__)?\s*[:：](?:\*\*|__)?)"
+)
+
+
+def sanitize_policy_text(text: str) -> str:
+    """代码强制剥离知识库内部元数据、场景编号与审计头，保留面向用户的规则正文。"""
+    src = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not src:
+        return ""
+    src = _YAML_FRONTMATTER_RE.sub("", src).strip()
+    if not src:
+        return ""
+    src = _INLINE_FIELD_BREAK_RE.sub("\n", src)
+    raw_lines = [line.strip() for line in src.splitlines()]
+    tagged: list[tuple[str, str]] = []
+    for line in raw_lines:
+        if not line or re.fullmatch(r"[-=*_]{3,}", line):
+            continue
+        if _YAML_META_LINE_RE.match(line):
+            continue
+        if line.startswith(">") and _INTERNAL_PROVENANCE_LINE_RE.search(line):
+            continue
+        if _INTERNAL_RECORD_HEADING_RE.match(line):
+            continue
+        if _INTERNAL_META_FIELD_LINE_RE.match(line):
+            continue
+        if _INTERNAL_PROVENANCE_LINE_RE.search(line):
+            continue
+        rule_heading = _RULE_CODE_HEADING_RE.match(line)
+        if rule_heading:
+            tagged.append(("heading", rule_heading.group(1).strip()))
+            continue
+        if _ANSWER_FIELD_PREFIX_RE.match(line):
+            body = _ANSWER_FIELD_PREFIX_RE.sub("", line, count=1).strip()
+            body = _SCENARIO_BOILERPLATE_PREFIX_RE.sub("", body, count=1).strip()
+            if body:
+                tagged.append(("answer", body))
+            continue
+        if _SCAFFOLD_FIELD_LINE_RE.match(line):
+            scaffold = _SCAFFOLD_FIELD_LINE_RE.sub("", line, count=1).strip()
+            if scaffold:
+                tagged.append(("scaffold", scaffold))
+            continue
+        tagged.append(("body", line))
+
+    has_substantive = any(kind in {"answer", "body"} for kind, _ in tagged)
+    heading_count = sum(1 for kind, _ in tagged if kind == "heading")
+    cleaned_lines: list[str] = []
+    for kind, content in tagged:
+        if kind == "scaffold" and has_substantive:
+            continue
+        if kind == "heading":
+            if has_substantive and heading_count <= 1:
+                continue
+            content = f"{content}："
+        text_line = content
+        for pattern in _INLINE_INTERNAL_PATTERNS:
+            text_line = pattern.sub("", text_line)
+        text_line = re.sub(r"[ \t]{2,}", " ", text_line).strip(" ；;")
+        if text_line:
+            cleaned_lines.append(text_line)
+    return "\n".join(cleaned_lines).strip()
+
+
+def _extract_raw_text_content(raw_content) -> str:
+    """从 AIMessage.content（字符串或内容块列表）提取纯文本供受控 JSON 恢复。"""
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, list):
+        parts = [
+            str(block.get("text", ""))
+            for block in raw_content
+            if isinstance(block, dict) and block.get("type") == "text"
+        ]
+        return "\n".join(parts)
+    return ""
+
+
+def _extract_balanced_json_object(text: str) -> str | None:
+    """在带前后解释或 Markdown 代码围栏的原始回复中提取首个平衡 JSON 对象。"""
+    start = text.find("{")
+    while start != -1:
+        depth = 0
+        in_string = False
+        escaped = False
+        for index in range(start, len(text)):
+            ch = text[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+                continue
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start : index + 1]
+        start = text.find("{", start + 1)
+    return None
+
+
+def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
+    """仅对可确定解析的格式瑕疵（围栏/前后文、数字字符串段落、inapplicable缺省）做受控恢复。
+
+    不放宽 extra='forbid'、枚举校验、非数字字段类型或证据一致性校验。
+    """
+    text = _extract_raw_text_content(raw_content).strip()
+    if not text:
+        return None
+    parsed = None
+    candidates = [text]
+    fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S | re.I)
+    if fenced:
+        candidates.append(fenced.group(1).strip())
+    balanced = _extract_balanced_json_object(text)
+    if balanced:
+        candidates.append(balanced)
+    for candidate in candidates:
+        try:
+            obj = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            parsed = obj
+            break
+    if parsed is None:
+        return None
+    normalized = dict(parsed)
+    applicable = normalized.get("applicable")
+    if isinstance(applicable, str) and applicable.strip().lower() in {"true", "false"}:
+        normalized["applicable"] = applicable.strip().lower() == "true"
+    for field in ("paragraph_start", "paragraph_end"):
+        val = normalized.get(field)
+        if isinstance(val, str) and val.strip().isascii() and val.strip().isdigit():
+            normalized[field] = int(val.strip())
+    if normalized.get("applicable") is False:
+        if normalized.get("chunk_id") is None or "chunk_id" not in normalized:
+            normalized["chunk_id"] = ""
+        if normalized.get("paragraph_start") is None or "paragraph_start" not in normalized:
+            normalized["paragraph_start"] = 0
+        if normalized.get("paragraph_end") is None or "paragraph_end" not in normalized:
+            normalized["paragraph_end"] = 0
+    try:
+        return RuleSelection.model_validate(normalized)
+    except ValidationError:
+        return None
 
 
 def _sanitize_selector_unconfirmed_steps(
@@ -714,7 +967,9 @@ class RagflowKnowledge:
             if item.content
         }
         # 仅在明确命名的项目文档上过滤；未知来源保留，防止丢失跨规则例外。
-        if query.task == "return" or query.issue.startswith("退货规则与适用条件"):
+        if query.task in {"return", "return_policy"} or query.issue.startswith(
+            "退货规则与适用条件"
+        ):
             evidence = {
                 key: value
                 for key, value in evidence.items()
@@ -952,8 +1207,22 @@ class RagflowKnowledge:
                     {"stage": "selection_response_received", "_local_capture": capture}
                 )
                 if selection.get("parsing_error") is not None:
-                    raise selection["parsing_error"]
-                selection = selection["parsed"]
+                    recovered = _try_recover_raw_selection(raw.content)
+                    if recovered is not None:
+                        capture.update(
+                            response_availability="raw_and_structured",
+                            structured_result=recovered.model_dump(),
+                            raw_recovered=True,
+                        )
+                        selection = recovered
+                    else:
+                        if raw.response_metadata.get("finish_reason") == "length":
+                            raise ValueError("RAG_SELECTION_TRUNCATED") from selection[
+                                "parsing_error"
+                            ]
+                        raise selection["parsing_error"]
+                else:
+                    selection = selection["parsed"]
             selection = RuleSelection.model_validate(selection)
         except Exception as exc:
             if isinstance(exc, (OutputParserException, ValidationError)):
@@ -997,6 +1266,7 @@ class RagflowKnowledge:
                 exception_type=type(exc).__name__,
                 error_code="RAG_SELECTION_TRUNCATED"
                 if isinstance(exc, LengthFinishReasonError)
+                or (isinstance(exc, ValueError) and str(exc) == "RAG_SELECTION_TRUNCATED")
                 else "RAG_SELECTION_TIMEOUT"
                 if isinstance(exc, APITimeoutError)
                 else "RAG_SELECTION_AUTH_ERROR"
@@ -1147,10 +1417,20 @@ class RagflowKnowledge:
         )
         if chosen is None:
             failure_reasons.append("UNKNOWN_CHUNK")
+        sanitized_policy_excerpt = (
+            sanitize_policy_text(excerpt) if query.task == "return_policy" and excerpt else ""
+        )
         if chosen is not None and valid_range and not excerpt.strip():
             failure_reasons.append("EMPTY_EXCERPT")
         elif chosen is not None and valid_range and not normalized_match:
             failure_reasons.append("EXCERPT_NOT_IN_SOURCE")
+        elif (
+            query.task == "return_policy"
+            and chosen is not None
+            and valid_range
+            and not sanitized_policy_excerpt
+        ):
+            failure_reasons.append("EMPTY_POLICY_CONTENT")
         if len(excerpt) > 2500:
             failure_reasons.append("EXCERPT_TOO_LONG")
         if selection.handling == "clarify" and not selection.missing_information:
@@ -1220,21 +1500,32 @@ class RagflowKnowledge:
             )
             raise ValueError("RAG_EVIDENCE_INVALID")
         reply = selection.customer_reply.strip()
+        if query.task == "return_policy":
+            if reply and not has_internal_policy_markers(
+                reply, extra_markers=(selection.chunk_id, chosen["document"])
+            ):
+                reply = sanitize_policy_text(reply) or sanitized_policy_excerpt
+            else:
+                reply = sanitized_policy_excerpt
         if query.task == "quality" and selection.handling == "basic_troubleshooting":
             # 短话术已由管理员审核，避免二次改写引入额外操作或漏掉风险警告；
             # 仅对内置双分支默认话术在已知单侧时只给声道平衡一步，不改写管理员定制文案。
             if selected_experience and 0 < len(experience.customer_reply.strip()) <= 90:
                 reply = adapt_experience_reply(experience, query)
-            if not reply or any(
-                marker in reply
-                for marker in (
-                    selection.chunk_id,
-                    chosen["document"],
-                    "知识依据",
-                    "reference_text",
-                    "chunk_id",
+            if (
+                not reply
+                or has_internal_policy_markers(
+                    reply, extra_markers=(selection.chunk_id, chosen["document"])
                 )
-                if marker
+                or any(
+                    marker in reply
+                    for marker in (
+                        selection.chunk_id,
+                        chosen["document"],
+                        *_INTERNAL_REPLY_MARKERS,
+                    )
+                    if marker
+                )
             ):
                 capture.update(phase="reply_rejected", error_code="RAG_REPLY_INVALID")
                 self._diagnostic(
@@ -1328,7 +1619,9 @@ class RagflowKnowledge:
             category=query.category,
             question=query.issue,
             answer=excerpt,
-            customer_reply=selection.customer_reply.strip(),
+            customer_reply=(
+                reply if query.task == "return_policy" else selection.customer_reply.strip()
+            ),
             applicability="仅适用所引原文明确列出的条件；未知条件需核实",
             source={
                 "reference_text": f"RAGFlow / {chosen['document']} / {selection.chunk_id}",

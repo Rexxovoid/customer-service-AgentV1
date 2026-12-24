@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -12,7 +13,11 @@ from langchain_core.tools import BaseTool
 from langgraph.types import Command
 
 from orderagent.integrations.handoff import HandoffGateway
-from orderagent.integrations.ragflow import RAG_ERROR_MESSAGES, rag_error_code
+from orderagent.integrations.ragflow import (
+    RAG_ERROR_MESSAGES,
+    rag_error_code,
+    sanitize_policy_text,
+)
 from orderagent.integrations.returns import ReturnGateway
 from orderagent.repositories.after_sales_repository import AfterSalesRepository
 from orderagent.repositories.order_repository import OrderRepository
@@ -35,6 +40,48 @@ from orderagent.tools.session_policy import (
 from orderagent.tools.support_tools import support_reply, transfer_support
 
 CST = timezone(timedelta(hours=8))
+
+_REASON_REPLACE_HARD_BLOCK_RE = re.compile(
+    r"(?:不要|别|不用|不必|并非|不是)(?:把)?(?:这次|本次)?(?:退货|申请)?原因(?:改|换|变更|修改)|"
+    r"(?:他说|她说|别人说|有人说|朋友说|引用|举例)"
+)
+_REASON_REPLACE_QUOTE_CHAR_RE = re.compile(r"[“”‘’「」『』\"']")
+_EXPLICIT_REASON_REPLACE_RE = re.compile(
+    r"(?:(?:退货|申请)?原因|理由)?(?:改为|改成|换成|换为|变更为|修改为|更改为|改写成)|"
+    r"(?:修改|更改|变更|换一下|改一下)(?:这次|本次|该)?(?:申请|退货原因|原因)|"
+    r"(?:按|按照|用|以).{1,24}(?:这个原因|作为(?:新的?)?(?:退货)?原因|办理)"
+)
+
+
+def _resolve_reason_update_quote(latest_user: str, reason: str, reason_quote: str) -> str | None:
+    """校验本轮明确修改退货原因的原文依据，防止引用/否定误改，同时容忍模型省略中间字段。"""
+    src = (latest_user or "").strip()
+    new_reason = (reason or "").strip()
+    quote = (reason_quote or "").strip()
+    if not src or not new_reason or _REASON_REPLACE_HARD_BLOCK_RE.search(src):
+        return None
+    if quote and quote in src and new_reason in quote:
+        return quote
+    if new_reason not in src or _REASON_REPLACE_QUOTE_CHAR_RE.search(src):
+        return None
+    if quote and quote in src:
+        q_idx = src.find(quote)
+        r_idx = src.find(new_reason)
+        if q_idx != -1 and r_idx != -1:
+            start = min(q_idx, r_idx)
+            end = max(q_idx + len(quote), r_idx + len(new_reason))
+            span = src[start:end]
+            if _EXPLICIT_REASON_REPLACE_RE.search(span) or _EXPLICIT_REASON_REPLACE_RE.search(src):
+                return span[:500]
+    if not _EXPLICIT_REASON_REPLACE_RE.search(src):
+        return None
+    if quote:
+        segments = [
+            seg.strip() for seg in re.split(r"[：:，,。！？!?;；\s]+", quote) if seg.strip()
+        ]
+        if not segments or not any(seg in src for seg in segments):
+            return None
+    return src[:500]
 
 
 def _format_missing_questions(items: list[str]) -> str:
@@ -244,24 +291,24 @@ def create_return_tool(
         pending_reason = (
             False if switching or new_issue else state.get("return_reason_update_pending", False)
         )
+        reason_replaced_this_turn = False
         if args.reason_update == "keep" and args.reason_quote and args.reason_quote in latest_user:
             pending_reason = False
         if args.reason_update == "uncertain":
             pending_reason = True
         elif args.reason_update == "replace":
-            if (
-                latest
-                and args.reason
-                and args.reason_quote
-                and args.reason_quote in latest_user
-                and args.reason in args.reason_quote
-            ):
+            resolved_reason_quote = (
+                _resolve_reason_update_quote(latest_user, args.reason, args.reason_quote)
+                if latest
+                else None
+            )
+            if latest and resolved_reason_quote:
                 reason_event = {
                     "kind": "reason_update",
                     "order_id": current_order,
                     "before": state.get("return_reason", ""),
                     "after": args.reason,
-                    "quote": args.reason_quote,
+                    "quote": resolved_reason_quote,
                     "message_id": latest.id,
                     "source": "user_statement",
                     "verified": False,
@@ -276,10 +323,12 @@ def create_return_tool(
                 current_reason = args.reason
                 update["return_reason"] = current_reason
                 pending_reason = False
+                reason_replaced_this_turn = True
             else:
                 invalid_fact = True
                 pending_reason = True
                 fact_diagnostics.append({"field": "reason", "change": "unsupported_reason_update"})
+        new_pending_fields: set[str] = set()
         for fact in args.reported_facts:
             source = next(
                 (m for m in reversed(user_messages) if fact.quote and fact.quote in m.text), None
@@ -325,17 +374,23 @@ def create_return_tool(
             if fact.field == "symptom":
                 matches = [(k, v) for k, v in same_field if v.get("value") == raw_value]
                 if fact.relation == "correction":
-                    matches = [
-                        (k, v)
-                        for k, v in same_field
-                        if not fact.replaces_quote or v.get("quote") == fact.replaces_quote
-                    ]
-                    if source is not latest or len(matches) != 1:
-                        pending_information[fact.field] = {"reason": "correction_target_uncertain"}
-                        fact_diagnostics.append(
-                            {"field": "symptom", "change": "correction_target_uncertain"}
-                        )
-                        continue
+                    if not same_field and source is latest and not fact.replaces_quote:
+                        matches = []
+                    else:
+                        matches = [
+                            (k, v)
+                            for k, v in same_field
+                            if not fact.replaces_quote or v.get("quote") == fact.replaces_quote
+                        ]
+                        if source is not latest or len(matches) != 1:
+                            pending_information[fact.field] = {
+                                "reason": "correction_target_uncertain"
+                            }
+                            new_pending_fields.add(fact.field)
+                            fact_diagnostics.append(
+                                {"field": "symptom", "change": "correction_target_uncertain"}
+                            )
+                            continue
                 if matches:
                     fact_key = matches[0][0]
                 elif same_field:
@@ -343,6 +398,7 @@ def create_return_tool(
             previous_fact = facts.get(fact_key)
             if fact.relation == "uncertain":
                 pending_information[fact.field] = {"reason": "information_relation_uncertain"}
+                new_pending_fields.add(fact.field)
                 fact_diagnostics.append(
                     {"field": fact.field, "change": "information_relation_uncertain"}
                 )
@@ -420,6 +476,8 @@ def create_return_tool(
                     else "added",
                 }
             )
+        if reason_replaced_this_turn and "symptom" not in new_pending_fields:
+            pending_information.pop("symptom", None)
         statements = (
             [] if switching or new_issue else list(state.get("return_original_statements", []))
         )
@@ -571,13 +629,18 @@ def create_return_tool(
                 )
             if not policy_category:
                 return finish("请说明要咨询的商品品类；规则咨询不代表申请退货。", "guided")
+            policy_question_text = latest_user
+            if args.reason and args.reason not in latest_user:
+                policy_question_text = (
+                    f"{args.reason}；{latest_user}" if latest_user else args.reason
+                )
             try:
                 rule = (
                     rule_repository.find(
                         SupportQuery(
                             category=policy_category,
                             task="return_policy",
-                            issue=f"退货规则与适用条件：{args.reason or latest_user}"[:500],
+                            issue=f"退货规则与适用条件：{policy_question_text}"[:500],
                             original_statements=[latest_user],
                         )
                     )
@@ -591,9 +654,17 @@ def create_return_tool(
                 return handoff("退货规则咨询无法可靠处理")
             if rule is None:
                 return handoff("未找到适用退货规则")
+            policy_reply = (
+                sanitize_policy_text(rule.customer_reply)
+                if (rule.customer_reply or "").strip()
+                else ""
+            ) or sanitize_policy_text(rule.answer)
+            if not policy_reply:
+                update["return_error_code"] = "RAG_REPLY_INVALID"
+                return handoff("退货规则内容不可可靠展示")
             # 仅知识咨询，不写订单进度，不把guided当作已申请。
             return finish(
-                "退货规则说明（未申请退货）：" + rule.answer, "guided", rule_source=rule.source
+                "退货规则说明（未申请退货）：" + policy_reply, "guided", rule_source=rule.source
             )
         if not has_request:
             return finish(
