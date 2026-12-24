@@ -56,18 +56,55 @@ def seed(folder: Path, cases, target: EvolutionEngine) -> EvolutionEngine:
     return engine
 
 
+_DRAFT_COPY_FIELDS = (
+    "kind",
+    "category",
+    "target_knowledge_id",
+    "question",
+    "answer",
+    "customer_reply",
+    "applicability",
+    "aliases",
+    "required_context",
+    "incompatible_context",
+    "missing_information",
+    "evidence_summary",
+    "sample_count",
+)
+
+
+def _evaluate_isolated_draft(
+    rehearsal_store: EvolutionRepository,
+    fp: str,
+    draft: dict,
+    holdout: list[str],
+) -> dict:
+    """在全新隔离演练库中评估单组合成草案，不受目标库既有草案、已发布经验或权重影响。"""
+    _, isolated_proposal = rehearsal_store.upsert_proposal(
+        fingerprint="synthetic:" + fp,
+        **{key: draft[key] for key in _DRAFT_COPY_FIELDS},
+        metrics={**draft["metrics"], "synthetic": True, "holdout": holdout},
+    )
+    return rehearsal_store.review_proposal(isolated_proposal["id"], "preview")["comparison"]
+
+
 def rehearse(target: EvolutionEngine) -> dict:
     """回放固定案例，合成样本只留下有标记的草案和运行结果，不写入真实对话或权重。"""
     cases = load_cases()
     with TemporaryDirectory() as directory:
         rehearsal = seed(Path(directory) / "synthetic", cases, target)
         drafts = {p["fingerprint"]: p for p in rehearsal.evolution.list_proposals()}
+        isolated_results = {}
+        for case in cases:
+            fp = symptom_fingerprint(case["category"], case["label"])
+            draft = drafts.get(fp)
+            if draft:
+                isolated_results[fp] = _evaluate_isolated_draft(
+                    rehearsal.evolution, fp, draft, case["holdout"]
+                )
     store = target.evolution
     existing = {p["fingerprint"]: p for p in store.list_proposals()}
-    lookup = JsonSupportRepository(
-        [target.support_knowledge_path] if target.support_knowledge_path else [],
-        evolution_repository=store,
-    )
+    lookup = None
     created = updated = skipped = hits = total = passed = 0
     groups = []
     for case in cases:
@@ -76,66 +113,63 @@ def rehearse(target: EvolutionEngine) -> dict:
         holdout = case["holdout"]
         total += len(holdout)
         draft = drafts.get(fp)
-        if fp in existing or not draft:
-            # 有真实草案或已发布经验时只验证当前命中，不用模拟证据刷新其状态。
+        isolated = isolated_results.get(fp)
+        if fp in existing or not draft or isolated is None:
+            # 已有真实同主题草案/经验时不覆盖、不重复写入；留出指标仍在隔离演练库中评估，
+            # 并单独记录目标库当前已发布经验的实际命中数供参考。
             skipped += 1
-            matched = 0
-            for text in holdout:
-                row = lookup.find_experience(SupportQuery(category=category, issue=text))
-                matched += int(bool(row and row.id == existing.get(fp, {}).get("id")))
+            existing_item = existing.get(fp)
+            existing_matched = 0
+            if existing_item and existing_item.get("status") == "published":
+                if lookup is None:
+                    lookup = JsonSupportRepository(
+                        [target.support_knowledge_path] if target.support_knowledge_path else [],
+                        evolution_repository=store,
+                    )
+                for text in holdout:
+                    row = lookup.find_experience(SupportQuery(category=category, issue=text))
+                    existing_matched += int(bool(row and row.id == existing_item["id"]))
+            matched = isolated["holdout_hits"] if isolated is not None else 0
+            group_passed = bool(isolated["passed"]) if isolated is not None else False
             groups.append(
                 {
                     "category": category,
                     "label": label,
                     "matched": matched,
                     "total": len(holdout),
-                    "existing": fp in existing,
-                    "proposal_id": existing[fp]["id"] if fp in existing else None,
+                    "passed": group_passed,
+                    "existing": existing_item is not None,
+                    "existing_status": existing_item["status"] if existing_item else None,
+                    "existing_matched": existing_matched,
+                    "proposal_id": existing_item["id"] if existing_item else None,
                     "suggestion": {
                         "answer": draft["answer"],
                         "customer_reply": draft["customer_reply"],
                         "aliases": draft["aliases"],
                     }
-                    if draft and fp in existing
+                    if draft and existing_item is not None
                     else None,
                 }
             )
             hits += matched
+            passed += int(group_passed)
             continue
-        action, proposal = store.upsert_proposal(
+        action, _ = store.upsert_proposal(
             fingerprint="synthetic:" + fp,
-            **{
-                key: draft[key]
-                for key in (
-                    "kind",
-                    "category",
-                    "target_knowledge_id",
-                    "question",
-                    "answer",
-                    "customer_reply",
-                    "applicability",
-                    "aliases",
-                    "required_context",
-                    "incompatible_context",
-                    "missing_information",
-                    "evidence_summary",
-                    "sample_count",
-                )
-            },
+            **{key: draft[key] for key in _DRAFT_COPY_FIELDS},
             metrics={**draft["metrics"], "synthetic": True, "holdout": holdout},
         )
         created += action == "created"
         updated += action != "created"
-        result = store.review_proposal(proposal["id"], "preview")["comparison"]
-        hits += result["holdout_hits"]
-        passed += result["passed"]
+        hits += isolated["holdout_hits"]
+        passed += int(isolated["passed"])
         groups.append(
             {
                 "category": category,
                 "label": label,
-                "matched": result["holdout_hits"],
+                "matched": isolated["holdout_hits"],
                 "total": len(holdout),
-                "passed": result["passed"],
+                "passed": isolated["passed"],
             }
         )
     count = sum(len(group["samples"]) for group in cases)
