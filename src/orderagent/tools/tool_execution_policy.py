@@ -29,6 +29,207 @@ MEMORY_ATTEMPTS = frozenset(
         "needs_clarification",
     }
 )
+POLICY_REJECTION_CODES = frozenset(
+    {
+        "INVALID_ARGUMENTS",
+        "TOOL_ALREADY_COMPLETED",
+        "DUPLICATE_TOOL_CALL",
+        "TOOL_PARALLEL_CONFLICT",
+        "TOOL_DEPENDENCY_REQUIRED",
+        "TOOL_BATCH_REJECTED",
+        "UNKNOWN_TOOL",
+    }
+)
+# 对模型暴露的公共参数白名单；仅用于参数纠错提示，避免泄露 SupportQuery 等内部上下文字段。
+_TOOL_PUBLIC_FIELDS: dict[str, tuple[str, ...]] = {
+    "query_quality_support": (
+        "category",
+        "issue",
+        "environment",
+        "order_id",
+        "is_question",
+        "new_issue",
+    ),
+    "recall_issue_memory": ("issue_id",),
+    "record_issue_memory": (
+        "issue_id",
+        "text",
+        "quote",
+        "event_type",
+        "relation",
+        "association_quote",
+    ),
+    "handoff_to_human": ("reason", "topic", "request_human"),
+    "end_support_session": (),
+}
+
+
+def _invalid_arguments_message(tool_name: str, schema, fields: list[dict]) -> str:
+    """生成清晰、脱敏的参数修正提示，明确列出合法字段与类型要求以防模型重复试错。"""
+    allowed = _TOOL_PUBLIC_FIELDS.get(tool_name, tuple(schema.model_fields))
+    error_types = {item.get("type", "") for item in fields}
+    hints: list[str] = ["请修正字段格式；不要删除合法订单或来源。"]
+    if "extra_forbidden" in error_types:
+        if allowed:
+            hints.append(f"存在未声明参数，本工具仅允许字段：{', '.join(allowed)}。")
+        else:
+            hints.append("本工具不接受任何参数。")
+    if "string_type" in error_types:
+        hints.append('字符串字段请传文本，可选字段无值请留空""或省略，勿传 null。')
+    if "bool_type" in error_types:
+        hints.append("布尔字段请传 true 或 false。")
+    if "literal_error" in error_types:
+        if tool_name == "query_quality_support":
+            hints.append("category 仅支持 headphones、mice、keyboards。")
+        elif tool_name == "handoff_to_human":
+            hints.append("topic 仅支持 auto、quality、return。")
+    if "string_too_long" in error_types:
+        hints.append("部分文本字段超过长度上限（如 environment≤200字、issue≤500字），请精简。")
+    if "missing" in error_types:
+        hints.append("缺少必填字段，请补齐后重试。")
+    if tool_name == "query_quality_support" and "extra_forbidden" not in error_types:
+        hints.append(
+            f"允许字段：{', '.join(allowed)}；category 仅限 headphones/mice/keyboards，"
+            '可选字符串无值留空""或省略，勿传 issue_id 或 null。'
+        )
+    return "".join(hints)
+
+
+def turn_tool_state(state) -> dict:
+    """统计本轮工具执行与重复失败状态（仅读取当前 HumanMessage 之后消息，不跨轮复用）。"""
+    messages = state.get("messages") or []
+    index = next(
+        (i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], HumanMessage)), -1
+    )
+    rounds: list[tuple[AIMessage, list[tuple[dict, ToolMessage, dict]]]] = []
+    call_to_round: dict[str, tuple[int, dict]] = {}
+    has_mutating_execution = False
+    has_readonly_success = False
+    for message in messages[index + 1 :]:
+        if isinstance(message, AIMessage) and message.tool_calls:
+            round_idx = len(rounds)
+            rounds.append((message, []))
+            for call in message.tool_calls:
+                call_to_round[call["id"]] = (round_idx, call)
+        elif isinstance(message, ToolMessage) and message.tool_call_id in call_to_round:
+            round_idx, call = call_to_round[message.tool_call_id]
+            payload = tool_payload(message)
+            rounds[round_idx][1].append((call, message, payload))
+            err_code = (payload.get("error") or {}).get("code") or payload.get("code") or ""
+            if message.name in STATEFUL:
+                if err_code not in POLICY_REJECTION_CODES:
+                    has_mutating_execution = True
+            elif payload.get("ok") is True:
+                has_readonly_success = True
+
+    completed = [(ai, items) for ai, items in rounds if items]
+    tool_rounds = len(completed)
+    last_round_failed = False
+    last_round_tool = None
+    if completed:
+        _, last_items = completed[-1]
+        last_round_tool = last_items[-1][0]["name"]
+        last_round_failed = all(
+            msg.status == "error" or payload.get("ok") is False for _, msg, payload in last_items
+        )
+
+    # 统计尾连续同工具 INVALID_ARGUMENTS 次数。
+    consecutive_invalid_tool = None
+    consecutive_invalid_count = 0
+    for _, items in reversed(completed):
+        invalid_tools = [
+            call["name"]
+            for call, _, payload in items
+            if (payload.get("error") or {}).get("code") == "INVALID_ARGUMENTS"
+        ]
+        if not invalid_tools:
+            break
+        tool_name = invalid_tools[0]
+        if consecutive_invalid_tool is None:
+            consecutive_invalid_tool = tool_name
+            consecutive_invalid_count = 1
+        elif tool_name == consecutive_invalid_tool:
+            consecutive_invalid_count += 1
+        else:
+            break
+
+    # 统计本轮 recall_issue_memory 读取与重复无进展次数。
+    recall_total_rounds = 0
+    recall_succeeded = False
+    recall_redundant_rounds = 0
+    seen_recall_targets: set[str] = set()
+    for _, items in completed:
+        recall_items = [item for item in items if item[0]["name"] == "recall_issue_memory"]
+        if not recall_items:
+            continue
+        recall_total_rounds += 1
+        round_redundant = False
+        for call, _, payload in recall_items:
+            err_code = (payload.get("error") or {}).get("code") or ""
+            target_id = str((call.get("args") or {}).get("issue_id") or "").strip()
+            if err_code == "TOOL_ALREADY_COMPLETED" or target_id in seen_recall_targets:
+                round_redundant = True
+            if payload.get("ok") is True:
+                recall_succeeded = True
+                seen_recall_targets.add(target_id)
+                data = payload.get("data") or {}
+                if not target_id:
+                    issues = data.get("issues") or []
+                    if (
+                        len(issues) == 1
+                        and isinstance(issues[0], dict)
+                        and issues[0].get("id")
+                        and "events" in issues[0]
+                    ):
+                        seen_recall_targets.add(str(issues[0]["id"]).strip())
+        if round_redundant:
+            recall_redundant_rounds += 1
+
+    # 统计尾连续整轮被策略拒绝的轮数（允许前置依赖恢复，防无限循环撞递归上限）。
+    consecutive_rejected_rounds = 0
+    for _, items in reversed(completed):
+        if all(
+            ((payload.get("error") or {}).get("code") or "") in POLICY_REJECTION_CODES
+            for _, _, payload in items
+        ):
+            consecutive_rejected_rounds += 1
+        else:
+            break
+
+    suppress_recall_tool = recall_succeeded and (
+        recall_redundant_rounds >= 1 or recall_total_rounds >= 3
+    )
+    break_reason = None
+    break_tool = None
+    if consecutive_invalid_count >= 2 and consecutive_invalid_tool:
+        break_reason = "repeated_invalid_arguments"
+        break_tool = consecutive_invalid_tool
+    elif recall_redundant_rounds >= 2:
+        break_reason = "repeated_memory_recall"
+        break_tool = "recall_issue_memory"
+    elif consecutive_rejected_rounds >= 4:
+        break_reason = "repeated_tool_rejections"
+        break_tool = last_round_tool
+    elif tool_rounds >= 5 and last_round_failed:
+        break_reason = "recursion_guard"
+        break_tool = last_round_tool
+
+    return {
+        "has_mutating_execution": has_mutating_execution,
+        "has_readonly_success": has_readonly_success,
+        "tool_rounds": tool_rounds,
+        "last_round_failed": last_round_failed,
+        "last_round_tool": last_round_tool,
+        "consecutive_invalid_tool": consecutive_invalid_tool,
+        "consecutive_invalid_count": consecutive_invalid_count,
+        "recall_total_rounds": recall_total_rounds,
+        "recall_succeeded": recall_succeeded,
+        "recall_redundant_rounds": recall_redundant_rounds,
+        "consecutive_rejected_rounds": consecutive_rejected_rounds,
+        "suppress_recall_tool": suppress_recall_tool,
+        "break_reason": break_reason,
+        "break_tool": break_tool,
+    }
 
 
 def _digest(value):
@@ -293,6 +494,8 @@ def evaluate_batch(state, context, thread_id, schemas):
                 "relation",
                 "normalized_description",
                 "replaces_quote",
+                "issue_id",
+                "memory_id",
             }
             fields = (
                 [
@@ -312,7 +515,7 @@ def evaluate_batch(state, context, thread_id, schemas):
             )
             decision["errors"][call["id"]] = {
                 "code": "INVALID_ARGUMENTS",
-                "message": "请修正字段格式；不要删除合法订单或来源。",
+                "message": _invalid_arguments_message(call["name"], schema, fields),
                 "fields": fields,
             }
     if decision["errors"]:
@@ -335,15 +538,29 @@ def evaluate_batch(state, context, thread_id, schemas):
         next((i for i, m in enumerate(state["messages"]) if m.id == current_id), -1),
     )
     issued = {}
+    recalled_issue_ids: set[str] = set()
     for m in state["messages"][start + 1 :]:
         if isinstance(m, AIMessage):
             issued.update({c["id"]: c for c in m.tool_calls})
         elif isinstance(m, ToolMessage) and m.tool_call_id in issued:
             prior = issued[m.tool_call_id]
-            if m.name == prior["name"] and tool_payload(m).get("ok") is True:
+            payload = tool_payload(m)
+            if m.name == prior["name"] and payload.get("ok") is True:
                 previous_args = (
                     schemas[prior["name"]].model_validate(prior["args"]).model_dump(mode="json")
                 )
+                if m.name == "recall_issue_memory":
+                    prior_id = (previous_args.get("issue_id") or "").strip()
+                    recalled_issue_ids.add(prior_id)
+                    if not prior_id:
+                        issues = (payload.get("data") or {}).get("issues") or []
+                        if (
+                            len(issues) == 1
+                            and isinstance(issues[0], dict)
+                            and issues[0].get("id")
+                            and "events" in issues[0]
+                        ):
+                            recalled_issue_ids.add(str(issues[0]["id"]).strip())
                 if (
                     _digest([prior["name"], previous_args]) in fingerprints
                     and m.name not in STATEFUL
@@ -352,6 +569,15 @@ def evaluate_batch(state, context, thread_id, schemas):
                         "TOOL_ALREADY_COMPLETED",
                         "本轮已有成功结果，请使用原结果，不要重复执行成功项。",
                     )
+    for call in calls:
+        if call["name"] == "recall_issue_memory":
+            req_id = (validated[call["id"]].get("issue_id") or "").strip()
+            if req_id in recalled_issue_ids:
+                return reject(
+                    "TOOL_ALREADY_COMPLETED",
+                    "本轮已读取过该历史记录（含事件与已给方案），"
+                    "请直接使用已有结果继续记录反馈或调用业务工具，不要重复读取。",
+                )
     business = next((c for c in calls if c["name"] in BUSINESS), None)
     target = decision["target_key"]
     if business:

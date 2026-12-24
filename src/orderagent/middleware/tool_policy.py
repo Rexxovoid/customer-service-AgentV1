@@ -49,6 +49,7 @@ from orderagent.tools.tool_execution_policy import (
     refresh_dependencies,
     tool_call_key,
     tool_payload,
+    turn_tool_state,
 )
 
 
@@ -81,6 +82,102 @@ def _is_presales_shopping_intent(text: str) -> bool:
     """保守识别购前选品意图，让含特性词的售前咨询回退主模型走 recommend_products。"""
     src = (text or "").strip()
     return bool(src and _PRESALES_SHOPPING_RE.search(src))
+
+
+_PRIORITY_HANDOFF_SPLIT_RE = re.compile(
+    r"[，,。！？!?;；、]+|"
+    r"\s+(?=(?:请|麻烦|烦请|帮我|给我|我想|我要|直接|现在|立刻|马上|立即|就){0,5}"
+    r"(?:转接|转到|转|接入|接通|接|联系|找|换|切换))"
+)
+_PRIORITY_HANDOFF_BLOCK_RE = re.compile(
+    r"如果|假如|假设|要是|万一|的话|若是|除非|否则|不然|或者|等会|待会|一会|稍后|回头|"
+    r"不行再|没用再|解决不了再|(?:办|处理|退)不了再|搞不定再|没解决再|实在不行|考虑|准备|打算|计划|"
+    r"(?:他|她|他们|朋友|别人|有人|刚才|上次|之前)说|例如|比如|举例|引用|"
+    r"[“”‘’「」『』\"'\n]|"
+    r"[？?]|吗|么|呢|是否|能否|能不能|可不可以|可以不|行不行|好不好|对不对|算不算|会不会|"
+    r"是不是|要不要|需不需要|怎么|如何|咋|为何|为什么|难道|干嘛|(?:什么|啥)意思|(?:哪里|在哪)看|"
+    r"可能|大概|好像|应该|估计|也许|或许|似乎|仿佛|有点像|疑似|感觉像|"
+    r"不太确定|不确定|不知道|不清楚|"
+    r"先排查|先试试|自己先|帮我看|看[看下]|告诉我|问一?下|咨询一下|查一?下|查单|查订单|"
+    r"有没有人工|投诉|取消|修改|[改换]地址|删除|注销|账号|解决了|已解决|恢复正常|结束咨询|顺便|"
+    r"联系我|回电|打给我|api_key|password|bearer |cookie|token|secret|"
+    r"密钥|验证码|银行卡|支付密码|密码",
+    re.I,
+)
+_PRIORITY_HANDOFF_PII_RE = re.compile(
+    r"(?<![a-z0-9._%+-])[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}|"
+    r"(?<![\da-zA-Z])(?:\+?86[- ]?)?1[3-9]\d[- ]?\d{4}[- ]?\d{4}(?![\da-zA-Z])|"
+    r"(?:微信号|加微信|加我微信|qq号|企鹅号|手机号|手机号码|电话号|电话号码|联系电话|联系方式|"
+    r"身份证|证件号|护照号|收货地址|收件地址|寄件地址|家庭地址|联系地址)",
+    re.I,
+)
+_PRIORITY_HANDOFF_NEGATION_RE = re.compile(
+    r"(?:不用|不要|不必|无需|不需要|别|不想|没想|没打算|不打算|不准备|不愿意|暂不|先不|"
+    r"不需|并非|不是|没要|没有要|还没要|千万别|千万不要|(?<![要])不)"
+    r"(?:给我|帮我|直接|立刻|马上|要|去|给|帮){0,3}"
+    r"(?:(?:转接|转到|转|接入|接通|接|找|联系|换|切换)?(?:一下|个|位)?(?:人工|客服|真人)|"
+    r"转(?=$|[，,。！!;；]))"
+)
+_PRIORITY_HANDOFF_CLAUSE_RE = re.compile(
+    r"^(?:请|麻烦|烦请|帮我|给我|我想|我要|直接|现在|立刻|马上|立即|就){0,5}"
+    r"(?:转接|转到|转|接入|接通|接|联系|找|换|切换(?:到|成)?)"
+    r"(?:一下|个|位)?"
+    r"(?:人工客服|真人客服|人工服务|人工坐席|在线人工|人工|真人)"
+    r"(?:吧|啊|呀|呗|谢谢|感谢|了)?$"
+)
+_PRIORITY_RETURN_INTENT_RE = re.compile(r"退(?:货|款|钱|掉|回)|(?:想|要|申请)退|无理由|退款")
+
+
+def _match_priority_explicit_handoff(text: str, state: dict) -> str | None:
+    """代码强制识别明确直接转人工诉求（含退货+转人工），严格排除否定/假设/引用/疑问。"""
+    src = (text or "").strip()
+    if not (2 <= len(src) <= 200):
+        return None
+    if _PRIORITY_HANDOFF_BLOCK_RE.search(src) or _PRIORITY_HANDOFF_PII_RE.search(src):
+        return None
+    clauses = [clause.strip() for clause in _PRIORITY_HANDOFF_SPLIT_RE.split(src) if clause.strip()]
+    if not (1 <= len(clauses) <= 4):
+        return None
+    if any(_PRIORITY_HANDOFF_NEGATION_RE.search(clause) for clause in clauses):
+        return None
+    if not any(_PRIORITY_HANDOFF_CLAUSE_RE.match(clause) for clause in clauses):
+        return None
+    has_return_intent = bool(_PRIORITY_RETURN_INTENT_RE.search(src))
+    if len(clauses) == 1:
+        if (
+            has_return_intent
+            or state.get("active_support_topic") == "return"
+            or state.get("return_stage")
+        ):
+            return "return"
+        return "quality"
+    if has_return_intent or state.get("return_stage"):
+        return "return"
+    return None
+
+
+def _loop_breaker_message(tool_name: str | None) -> str:
+    """重复无效调用熔断后的安全回复：绝不伪造业务结果，引导精简重试或转人工。"""
+    if tool_name == "query_quality_support":
+        return (
+            "抱歉，刚才未能正常发起售后排查查询，当前未生成新的排查方案。"
+            "你可以简短补充设备品类、具体故障现象或连接方式/系统，"
+            "也可以直接回复“转人工”由人工客服继续为你处理。"
+        )
+    if tool_name == "handle_return":
+        return (
+            "抱歉，刚才未能完整核对退货参数，当前尚未提交或变更任何退货申请。"
+            "请分步告诉我订单号和主要退货原因，或直接回复“转人工”由人工客服协助处理。"
+        )
+    if tool_name == "recall_issue_memory":
+        return (
+            "抱歉，刚才读取历史记录时未能推进后续处理，当前未执行任何变更操作。"
+            "请直接告诉我你本次要处理的问题或订单号，或回复“转人工”联系人工客服。"
+        )
+    return (
+        "抱歉，刚才的查询未能正常完成，当前尚未执行任何变更操作。"
+        "请换一种简短方式说明你的需求，或直接回复“转人工”联系人工客服。"
+    )
 
 
 class BusinessToolPolicyMiddleware(AgentMiddleware):
@@ -155,6 +252,27 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
                     "tool_execution": {} if data.get("action") == "session_ended" else execution,
                 }
         if not isinstance(last, HumanMessage):
+            loop_state = turn_tool_state(state)
+            if loop_state["break_reason"]:
+                emit_diagnostic(
+                    "tool_execution_diagnostic",
+                    {
+                        "stage": "tool_loop_breaker",
+                        "policy_version": execution["policy_version"],
+                        "scope_id": execution["scope_id"],
+                        "tool": loop_state["break_tool"],
+                        "executed": False,
+                        "outcome": loop_state["break_reason"],
+                        "error_code": "TOOL_LOOP_BREAKER",
+                    },
+                )
+                return {
+                    "messages": [
+                        AIMessage(content=_loop_breaker_message(loop_state["break_tool"]))
+                    ],
+                    "jump_to": "end",
+                    "tool_execution": execution,
+                }
             return {"tool_execution": execution}
         text = last.text.strip().rstrip("。！？.!?")
         if (
@@ -249,11 +367,19 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
             "jump_to": "end",
         }
 
+    @hook_config(can_jump_to=["end"])
     def after_model(self, state, runtime):
-        """模型直接补问而无工具时，仍补齐已计数第4—5次的人工建议。"""
+        """校验模型输出截断/空白、批次预检，并在无工具补问时补齐第4—5次人工建议。"""
         last = state["messages"][-1]
+        finish = (
+            last.response_metadata.get("finish_reason") if isinstance(last, AIMessage) else None
+        )
+        invalid_calls = (
+            (getattr(last, "invalid_tool_calls", None) or [])
+            if isinstance(last, AIMessage)
+            else []
+        )
         if isinstance(last, AIMessage) and not last.tool_calls and not last.text.strip():
-            finish = last.response_metadata.get("finish_reason")
             code = "MODEL_OUTPUT_TRUNCATED" if finish == "length" else "MODEL_EMPTY_RESPONSE"
             emit_diagnostic(
                 "model_output_diagnostic",
@@ -264,9 +390,69 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
                     "usage": last.usage_metadata,
                 },
             )
+            if finish == "length":
+                tstate = turn_tool_state(state)
+                if not tstate["has_mutating_execution"]:
+                    if invalid_calls:
+                        return {
+                            "messages": [
+                                last.model_copy(
+                                    update={
+                                        "content": (
+                                            "本次请求信息较长，未能完整生成处理指令，当前尚未执行任何操作。"
+                                            "请将关键信息精简后分步告诉我，我继续为你处理。"
+                                        ),
+                                        "invalid_tool_calls": [],
+                                    }
+                                )
+                            ],
+                            "jump_to": "end",
+                        }
+                    if tstate["has_readonly_success"]:
+                        return {
+                            "messages": [
+                                last.model_copy(
+                                    update={
+                                        "content": (
+                                            "刚才的查询结果已获取，但回复内容因长度限制被截断，未能完整展示。"
+                                            "你可以让我分项说明，或缩小查询范围后继续。"
+                                        ),
+                                        "invalid_tool_calls": [],
+                                    }
+                                )
+                            ],
+                            "jump_to": "end",
+                        }
             # 不能把空白当成功回复，不自动重跑模型或补造未执行的记忆。
             raise RuntimeError(code)
         if isinstance(last, AIMessage) and last.tool_calls:
+            if finish == "length" and invalid_calls:
+                emit_diagnostic(
+                    "model_output_diagnostic",
+                    {
+                        "stage": "model_response_invalid",
+                        "error_code": "MODEL_OUTPUT_TRUNCATED",
+                        "finish_reason": finish,
+                        "usage": last.usage_metadata,
+                    },
+                )
+                if not turn_tool_state(state)["has_mutating_execution"]:
+                    return {
+                        "messages": [
+                            last.model_copy(
+                                update={
+                                    "content": (
+                                        "本次请求信息较长，部分处理指令被截断，当前尚未执行任何操作。"
+                                        "请将需求精简后分步告诉我，我继续为你处理。"
+                                    ),
+                                    "tool_calls": [],
+                                    "invalid_tool_calls": [],
+                                }
+                            )
+                        ],
+                        "jump_to": "end",
+                    }
+                raise RuntimeError("MODEL_OUTPUT_TRUNCATED")
             started = time.perf_counter()
             decision = evaluate_batch(
                 state,
@@ -304,16 +490,34 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
         counted = bool(
             latest and state.get("question_processed_messages", {}).get(latest.id) == topic
         )
-        if (
-            isinstance(last, AIMessage)
-            and not last.tool_calls
-            and counted
-            and SUGGEST_HANDOFF_FROM <= count < AUTO_HANDOFF_FROM
-            and "建议转人工" not in last.text
-        ):
-            return {
-                "messages": [last.model_copy(update={"content": last.text + HANDOFF_SUGGESTION})]
-            }
+        if isinstance(last, AIMessage) and not last.tool_calls and last.text.strip():
+            updated_text = last.text
+            changed = False
+            if finish == "length":
+                emit_diagnostic(
+                    "model_output_diagnostic",
+                    {
+                        "stage": "model_response_truncated",
+                        "error_code": "MODEL_OUTPUT_TRUNCATED",
+                        "finish_reason": finish,
+                        "usage": last.usage_metadata,
+                    },
+                )
+                truncation_note = (
+                    "\n\n（以上回复因篇幅限制可能未展示完整，如需继续了解其余内容请告诉我。）"
+                )
+                if "未展示完整" not in updated_text:
+                    updated_text += truncation_note
+                    changed = True
+            if (
+                counted
+                and SUGGEST_HANDOFF_FROM <= count < AUTO_HANDOFF_FROM
+                and "建议转人工" not in updated_text
+            ):
+                updated_text += HANDOFF_SUGGESTION
+                changed = True
+            if changed:
+                return {"messages": [last.model_copy(update={"content": updated_text})]}
         return None
 
     def _has_linked_issue(self, context, user_id: str) -> bool | None:
@@ -990,17 +1194,50 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
             request.runtime.context,
             thread_id,
         )
+        allowed_tools = {t.name for t in tools}
+        if (
+            isinstance(last, HumanMessage)
+            and isinstance(request.runtime.context, ToolContext)
+            and thread_id
+            and "handoff_to_human" in allowed_tools
+            and not execution["next_tools"]
+        ):
+            priority_topic = _match_priority_explicit_handoff(last.text, state)
+            if priority_topic is not None:
+                return ModelResponse(
+                    result=[
+                        AIMessage(
+                            content="",
+                            id=f"dqh-{uuid4().hex}",
+                            name="deterministic_explicit_handoff",
+                            tool_calls=[
+                                {
+                                    "name": "handoff_to_human",
+                                    "args": {
+                                        "reason": "用户明确要求人工",
+                                        "topic": priority_topic,
+                                        "request_human": True,
+                                    },
+                                    "id": f"hnd-{uuid4().hex}",
+                                    "type": "tool_call",
+                                }
+                            ],
+                        )
+                    ]
+                )
         shortcut = self._deterministic_quality_response(
             state,
             request.runtime.context,
             thread_id,
             execution=execution,
-            allowed_tools={t.name for t in tools},
+            allowed_tools=allowed_tools,
         )
         if shortcut is not None:
             return shortcut
         if execution["next_tools"]:
             tools = [t for t in tools if t.name in execution["next_tools"]]
+        elif turn_tool_state(state)["suppress_recall_tool"]:
+            tools = [t for t in tools if t.name != "recall_issue_memory"]
         return handler(request.override(tools=tools))
 
     def wrap_tool_call(self, request, handler):

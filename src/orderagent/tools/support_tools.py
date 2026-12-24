@@ -4,7 +4,7 @@ import sqlite3
 import time
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
 from langchain.tools import ToolRuntime, tool
@@ -1218,7 +1218,7 @@ def create_support_tools(
 
     @tool("query_quality_support")
     def query_quality_support(
-        category: str,
+        category: Literal["headphones", "mice", "keyboards"],
         issue: str,
         runtime: ToolRuntime[ToolContext],
         environment: str = "",
@@ -1232,6 +1232,8 @@ def create_support_tools(
         已给方案后调用本工具，不以列出问题档案代替处理，不重复询问是否需要排查。
         只有曾提供方案不代表用户试过；已明确无效步骤不要当作新方案，不能编造替代维修动作。
 
+        仅支持category/issue/environment/order_id/is_question/new_issue六个参数，不接受
+        issue_id或null；可选字符串无值请留空""或省略，environment不超过200字。
         category只能headphones/mice/keyboards；issue写具体症状；environment只填用户明确提供
         的型号、系统、连接方式，禁止猜测。订单号可选，可来自本会话用户原文、成功订单查询，
         或已读取且程序能复核的本人历史引用；历史只是候选，仍核验当前归属。
@@ -1519,7 +1521,7 @@ def create_support_tools(
     def handoff_to_human(
         reason: str,
         runtime: ToolRuntime[ToolContext],
-        topic: str = "auto",
+        topic: Literal["auto", "quality", "return"] = "auto",
         request_human: bool = False,
     ) -> Command:
         """用户明确要求人工时立即交接，或复用当前问题已触发的交接。
@@ -1556,15 +1558,17 @@ def create_support_tools(
                     "尚未满足人工条件，请调用质量/退货工具核实规则；未解决不等于请求人工。",
                 ),
             )
-        if selected == "return":
-            state["support_issue"] = (
-                f"退货订单={state.get('return_order_id', '')}；"
-                f"原因={state.get('return_reason', '')}"
-            )
         latest_user = next(
             (m.text for m in reversed(state.get("messages", [])) if isinstance(m, HumanMessage)),
             "",
         )
+        if selected == "return":
+            order_ref = state.get("return_order_id", "")
+            reason_ref = state.get("return_reason", "")
+            if order_ref or reason_ref:
+                state["support_issue"] = f"退货订单={order_ref}；原因={reason_ref}"
+            else:
+                state["support_issue"] = latest_user or args.reason
         safety_risk = selected == "quality" and has_safety_risk_term(latest_user)
         return handoff(runtime, state, args.reason, topic=selected, safety_risk=safety_risk)
 
