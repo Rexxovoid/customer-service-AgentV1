@@ -39,6 +39,7 @@ from orderagent.tools.support_tools import (
     QualityDecisionContext,
     decide_quality_action,
 )
+from orderagent.web_routes.diagnostics import summarize_rag
 from tests.fake_chat_model import ScriptedChatModel, tool_call
 from tests.test_codex_r2_return_fixes import HP_ORDER, KB_ORDER, MS_ORDER, _say
 from tests.test_ragflow_after_sales import FakeRagClient
@@ -1316,3 +1317,78 @@ def test_r4_prompts_sync_mouse_connection_and_return_json_constraints():
     assert "即使附带“仅适用于USB”限定语也不可跳过澄清" in rag_prompt
     assert "return/return_policy任务省略这4个quality可选字段" in rag_prompt
     assert "严禁填return_eligible或human" in rag_prompt
+
+
+def test_r4_agent_log_sanitizer_preserves_fallback_telemetry_and_strips_raw_content():
+    """校验 Web 代理日志白名单保留全部选规回退/解析遥测标量字段，且严滤正文、推理与原文。"""
+    events = [
+        {
+            "name": "rag_diagnostic",
+            "elapsed_seconds": 1.25,
+            "data": {
+                "stage": "selection_fallback",
+                "fallback_reason": "parser_error",
+                "original_tier": "fast",
+                "fallback_tier": "thinking",
+                "original_thinking": "disabled",
+                "fallback_thinking": "enabled",
+                "first_error_type": "OutputParserException",
+                "first_finish_reason": "stop",
+                "raw_content": '{"secret_raw": "must not leak"}',
+                "reasoning_content": "hidden chain of thought",
+                "messages": [("human", "user pii 13800138000")],
+            },
+        },
+        {
+            "name": "rag_diagnostic",
+            "elapsed_seconds": 4.10,
+            "data": {
+                "stage": "selection_metrics",
+                "seconds": 3.85,
+                "selection_thinking": "enabled",
+                "reasoning_effort": "low",
+                "selector_tier": "thinking",
+                "finish_reason": "stop",
+                "raw_recovered": False,
+                "fallback_used": True,
+                "first_error_type": "OutputParserException",
+                "fallback_outcome": "succeeded",
+                "raw_content": "should be stripped",
+                "reasoning_content": "private reasoning",
+                "extracted_excerpt": "raw chunk text should be stripped",
+            },
+        },
+    ]
+    summarized = summarize_rag(events)
+    assert len(summarized) == 2
+
+    fb, metrics = summarized
+    assert fb["stage"] == "selection_fallback"
+    assert fb["fallback_reason"] == "parser_error"
+    assert fb["original_tier"] == "fast"
+    assert fb["fallback_tier"] == "thinking"
+    assert fb["original_thinking"] == "disabled"
+    assert fb["fallback_thinking"] == "enabled"
+    assert fb["first_error_type"] == "OutputParserException"
+    assert fb["first_finish_reason"] == "stop"
+
+    assert metrics["stage"] == "selection_metrics"
+    assert metrics["selector_tier"] == "thinking"
+    assert metrics["finish_reason"] == "stop"
+    assert metrics["raw_recovered"] is False
+    assert metrics["fallback_used"] is True
+    assert metrics["first_error_type"] == "OutputParserException"
+    assert metrics["fallback_outcome"] == "succeeded"
+
+    dumped = json.dumps(summarized, ensure_ascii=False)
+    for forbidden in (
+        "raw_content",
+        "reasoning_content",
+        "extracted_excerpt",
+        "secret_raw",
+        "hidden chain of thought",
+        "private reasoning",
+        "13800138000",
+    ):
+        assert forbidden not in dumped
+

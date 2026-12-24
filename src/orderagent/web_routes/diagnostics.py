@@ -43,6 +43,18 @@ RAG_DIAGNOSTIC_FIELDS = (
     "cached",
     "clarification_reason",
     "missing_slot",
+    "fallback_reason",
+    "original_tier",
+    "fallback_tier",
+    "original_thinking",
+    "fallback_thinking",
+    "first_error_type",
+    "first_finish_reason",
+    "selector_tier",
+    "finish_reason",
+    "raw_recovered",
+    "fallback_used",
+    "fallback_outcome",
 )
 MEMORY_DIAGNOSTIC_FIELDS = (
     "operation",
