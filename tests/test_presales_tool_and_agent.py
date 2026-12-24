@@ -19,9 +19,9 @@ from orderagent.repositories.issue_repository import IssueRepository
 from orderagent.repositories.product_recommender import ProductRecommender
 from orderagent.repositories.product_repository import JsonProductRepository
 from orderagent.schemas.order_schema import ToolContext
-from orderagent.schemas.product_schema import PresalesRecommendQuery
+from orderagent.schemas.product_schema import PresalesRecommendQuery, ProductQuery
 from orderagent.settings import Settings
-from orderagent.tools import PresalesRecommendTool
+from orderagent.tools import PresalesRecommendTool, ProductQueryTool
 from orderagent.tools.support_tools import SAFETY_HANDOFF_PREFIX
 from orderagent.tools.tool_execution_policy import evaluate_batch
 from orderagent.web import create_web_app
@@ -94,7 +94,9 @@ def test_presales_tool_constructor_and_official_langchain_schema(repository, pre
         assert props == {
             "category",
             "brand",
+            "excluded_brands",
             "connection",
+            "excluded_connections",
             "use_cases",
             "min_budget_usd",
             "max_budget_usd",
@@ -109,6 +111,10 @@ def test_presales_tool_constructor_and_official_langchain_schema(repository, pre
             tool_obj.invoke({"category": "鼠标", "user_id": "attacker"})
         with pytest.raises(ValidationError):
             tool_obj.invoke({"category": "鼠标", "min_budget_usd": 100, "max_budget_usd": 20})
+        with pytest.raises(ValidationError):
+            tool_obj.invoke({"category": "鼠标", "excluded_brands": "罗技"})
+        with pytest.raises(ValidationError):
+            tool_obj.invoke({"category": "鼠标", "excluded_connections": "无线"})
 
 
 def test_presales_tool_four_flows_clarify_recommend_compare_and_relaxed(presales_tool):
@@ -758,3 +764,346 @@ def test_web_chat_api_returns_presales_product_cards_without_breaking_history(tm
         # 会话历史持久化与前端刷新复用同一卡片结构
         session_msgs = client.get("/api/session").json()["messages"]
         assert session_msgs[-1]["cards"] == payload["cards"]
+
+
+# =============================================================================
+# 6. P1-4 / P1-5 / P1-6 / P1-7 真实 Chrome QA 端到端回归测试
+# =============================================================================
+
+
+def test_p1_4_and_p1_7_langchain_tool_enforces_brand_and_connection_exclusions(presales_tool):
+    lc_tool = presales_tool.as_langchain_tool()
+
+    kb_msg = lc_tool.invoke(
+        {
+            "name": "recommend_products",
+            "args": {
+                "category": "键盘",
+                "connection": "无线",
+                "excluded_brands": ["罗技"],
+                "max_budget_cny": 200,
+                "query_text": "我想买把无线键盘，200块以内，不要罗技的。",
+            },
+            "id": "call-no-logi-kb",
+            "type": "tool_call",
+        }
+    )
+    kb_data = kb_msg.artifact["data"]
+    assert kb_data["action"] == "recommend"
+    assert kb_data["candidates"]
+    assert all(c["brand"] != "Logitech" for c in kb_data["candidates"])
+    assert any(c["product_id"] == "KB-P-0030" for c in kb_data["candidates"])
+
+    mouse_msg = lc_tool.invoke(
+        {
+            "name": "recommend_products",
+            "args": {
+                "category": "鼠标",
+                "connection": "有线",
+                "excluded_connections": ["wireless"],
+                "max_budget_cny": 100,
+                "query_text": "我想买个鼠标，别给我推荐无线的，只要有线，预算100块。",
+            },
+            "id": "call-wired-only-mouse",
+            "type": "tool_call",
+        }
+    )
+    mouse_data = mouse_msg.artifact["data"]
+    assert mouse_data["action"] == "recommend"
+    assert mouse_data["candidates"]
+    for cand in mouse_data["candidates"]:
+        indexed = presales_tool.recommender.get_indexed(cand["product_id"])
+        assert indexed is not None
+        assert "wired" in indexed.connection_types
+        assert "wireless" not in indexed.connection_types
+
+
+def test_p1_5_turn_cards_supersedes_earlier_calls_and_deduplicates_products(
+    repository, presales_tool
+):
+    lc_rec = presales_tool.as_langchain_tool()
+    lc_query = ProductQueryTool(repository).as_langchain_tool()
+
+    # 1) 多步纠偏：第 1 步误查了罗技键盘，第 2 步改为排除罗技并命中 Insignia；页面卡片绝不残留罗技
+    h1 = HumanMessage(content="我想买把无线键盘，200块以内，不要罗技的。", id="h-p15-1")
+    ai1 = tool_call(
+        "recommend_products",
+        {"category": "键盘", "brand": "罗技", "connection": "无线"},
+        "call-step-1",
+    )
+    t1 = lc_rec.invoke(
+        {
+            "name": "recommend_products",
+            "args": {"category": "键盘", "brand": "罗技", "connection": "无线"},
+            "id": "call-step-1",
+            "type": "tool_call",
+        }
+    )
+    assert any(c["brand"] == "Logitech" for c in t1.artifact["data"]["candidates"])
+
+    ai2 = tool_call(
+        "recommend_products",
+        {
+            "category": "键盘",
+            "connection": "无线",
+            "excluded_brands": ["罗技"],
+            "max_budget_cny": 200,
+        },
+        "call-step-2",
+    )
+    t2 = lc_rec.invoke(
+        {
+            "name": "recommend_products",
+            "args": {
+                "category": "键盘",
+                "connection": "无线",
+                "excluded_brands": ["罗技"],
+                "max_budget_cny": 200,
+            },
+            "id": "call-step-2",
+            "type": "tool_call",
+        }
+    )
+    ai_final = AIMessage(content="为您推荐 Insignia NS-PNK6811 无线键盘，已按要求排除罗技。")
+
+    cards1 = turn_cards([h1, ai1, t1, ai2, t2, ai_final], "h-p15-1")
+    assert len(cards1) == 1
+    assert [p["id"] for p in cards1[0]["products"]] == ["KB-P-0030"]
+    assert all(p["brand"] != "Logitech" for p in cards1[0]["products"])
+
+    # 2) 第 1 步 query_products 含罗技，第 2 步 recommend_products 排除罗技 -> 仅保留最后批次
+    h2 = HumanMessage(content="给我推荐个无线键盘，不要罗技，200以内", id="h-p15-2")
+    ai_q = tool_call("query_products", {"query": "罗技 键盘"}, "call-q-1")
+    tq = lc_query.invoke(
+        {
+            "name": "query_products",
+            "args": {"query": "罗技 键盘"},
+            "id": "call-q-1",
+            "type": "tool_call",
+        }
+    )
+    cards2 = turn_cards([h2, ai_q, tq, ai2, t2, ai_final], "h-p15-2")
+    assert len(cards2) == 1
+    assert [p["id"] for p in cards2[0]["products"]] == ["KB-P-0030"]
+
+    # 3) 若最新成功批次合法返回 0 候选（如排除后无货），也必须清空前序旧卡片，绝不泄漏罗技
+    h3 = HumanMessage(content="不要罗技，看看还有没有", id="h-p15-3")
+    ai_empty = tool_call("recommend_products", {"query_text": "想买台显示器"}, "call-empty-2")
+    t_empty = lc_rec.invoke(
+        {
+            "name": "recommend_products",
+            "args": {"query_text": "想买台显示器"},
+            "id": "call-empty-2",
+            "type": "tool_call",
+        }
+    )
+    assert t_empty.artifact["ok"] is True and t_empty.artifact["data"]["candidates"] == []
+    empty_cards = turn_cards(
+        [h3, ai1, t1, ai_empty, t_empty, AIMessage(content="暂未收录")],
+        "h-p15-3",
+    )
+    assert empty_cards == []
+
+    # 4) 若后续调用失败（ok=False），保留前一次成功商品批次
+    h4 = HumanMessage(content="推荐非罗技无线键盘", id="h-p15-4")
+    ai_fail = tool_call("query_products", {"query": "不存在型号XYZ"}, "call-fail-2")
+    t_fail = lc_query.invoke(
+        {
+            "name": "query_products",
+            "args": {"query": "不存在型号XYZ"},
+            "id": "call-fail-2",
+            "type": "tool_call",
+        }
+    )
+    assert t_fail.artifact["ok"] is False
+    cards4 = turn_cards([h4, ai2, t2, ai_fail, t_fail, ai_final], "h-p15-4")
+    assert len(cards4) == 1
+    assert [p["id"] for p in cards4[0]["products"]] == ["KB-P-0030"]
+
+    # 5) 同批次并行调用包含重复 product_id（MS-P-0002）时，跨卡片严格按 product_id 去重
+    h5 = HumanMessage(content="看看罗技M185并对比M185和M535", id="h-p15-5")
+    c_m185 = tool_call("query_products", {"query": "罗技 M185"}, "par-q")
+    c_cmp = tool_call("recommend_products", {"compare_models": ["MS-P-0002", "MS-P-0067"]}, "par-r")
+    ai_par = _batch(c_m185, c_cmp)
+    t_m185 = lc_query.invoke(
+        {
+            "name": "query_products",
+            "args": {"query": "罗技 M185"},
+            "id": "par-q",
+            "type": "tool_call",
+        }
+    )
+    t_cmp = lc_rec.invoke(
+        {
+            "name": "recommend_products",
+            "args": {"compare_models": ["MS-P-0002", "MS-P-0067"]},
+            "id": "par-r",
+            "type": "tool_call",
+        }
+    )
+    cards5 = turn_cards([h5, ai_par, t_m185, t_cmp, AIMessage(content="对比完成")], "h-p15-5")
+    emitted_ids = [p["id"] for card in cards5 for p in card["products"]]
+    assert emitted_ids == ["MS-P-0002", "MS-P-0067"]
+    assert len(emitted_ids) == len(set(emitted_ids))
+
+    # 6) 无 AIMessage 直接传入同品类连续 ToolMessage 时，后发结果同样覆盖前序罗技候选
+    h6 = HumanMessage(content="无线键盘不要罗技", id="h-p15-6")
+    cards6 = turn_cards([h6, t1, t2], "h-p15-6")
+    assert len(cards6) == 1
+    assert [p["id"] for p in cards6[0]["products"]] == ["KB-P-0030"]
+
+    # 7) 第 1 步查单成功、第 2 步推荐商品成功 -> 订单卡片与最新商品卡片同时保留
+    h7 = HumanMessage(content="查单并推荐键盘", id="h-p15-7")
+    ai_ord = tool_call("query_order", {"order_id": "DEMO-HP-O-0004"}, "ord-1")
+    t_ord = ToolMessage(
+        content="{}",
+        artifact={
+            "ok": True,
+            "data": {
+                "order_id": "DEMO-HP-O-0004",
+                "order_status_label": "已签收",
+                "items": [{"name": "测试耳机", "model": "HP-1", "quantity": 1}],
+            },
+        },
+        tool_call_id="ord-1",
+        name="query_order",
+    )
+    cards7 = turn_cards([h7, ai_ord, t_ord, ai2, t2, ai_final], "h-p15-7")
+    assert [c["type"] for c in cards7] == ["order", "products"]
+    assert cards7[0]["order_id"] == "DEMO-HP-O-0004"
+    assert [p["id"] for p in cards7[1]["products"]] == ["KB-P-0030"]
+
+
+def test_p1_5_web_chat_multi_call_turn_never_leaks_superseded_logitech_cards(tmp_path):
+    settings = Settings(after_sales_db_path=tmp_path / "after_sales.sqlite3")
+    model = ScriptedChatModel(
+        responses=[
+            tool_call(
+                "recommend_products",
+                {"category": "键盘", "brand": "罗技", "connection": "无线"},
+                "web-step-1",
+            ),
+            tool_call(
+                "recommend_products",
+                {
+                    "category": "键盘",
+                    "connection": "无线",
+                    "excluded_brands": ["罗技"],
+                    "max_budget_cny": 200,
+                    "query_text": "我想买把无线键盘，200块以内，不要罗技的。",
+                },
+                "web-step-2",
+            ),
+            AIMessage(
+                content=(
+                    "已按要求排除罗技，为您推荐 Insignia NS-PNK6811 无线键盘"
+                    "（21.99 USD，2016年历史参考价，非当前售价）。"
+                )
+            ),
+        ]
+    )
+    graph = create_order_agent(settings, model=model)
+    accounts = AccountStore(tmp_path / "accounts.sqlite3")
+    initialize(
+        accounts,
+        {"DEMO-U-004": {"order_count": 1, "example_order_ids": []}},
+        tmp_path / "credentials.json",
+        True,
+    )
+    accounts.reset("demo_demo-u-004", "test-password")
+    app = create_web_app(settings, graph=graph, log_dir=tmp_path / "logs", accounts=accounts)
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        client.headers["X-CSRF-Token"] = client.get("/api/session").json()["csrf_token"]
+        assert (
+            client.post(
+                "/api/login",
+                json={"username": "demo_demo-u-004", "password": "test-password"},
+            ).status_code
+            == 200
+        )
+        client.headers["X-CSRF-Token"] = client.get("/api/session").json()["csrf_token"]
+
+        resp = client.post(
+            "/api/chat",
+            json={"message": "我想买把无线键盘，200块以内，不要罗技的。"},
+        )
+        assert resp.status_code == 200
+        payload = resp.json()
+        assert len(payload["cards"]) == 1
+        assert [p["id"] for p in payload["cards"][0]["products"]] == ["KB-P-0030"]
+        assert all(p["brand"] != "Logitech" for p in payload["cards"][0]["products"])
+        session_msgs = client.get("/api/session").json()["messages"]
+        assert session_msgs[-1]["cards"] == payload["cards"]
+
+
+def test_p1_6_m185_historical_price_consistent_across_query_and_recommend_tools(
+    tmp_path, repository, presales_tool
+):
+    query_tool = ProductQueryTool(repository)
+
+    # 1) query_products 查“罗技 M185”及带“历史参考价”关键词均一致返回 14.99 USD 与 2016 声明
+    for q in ("罗技 M185", "MS-P-0002", "罗技 M185 历史参考价"):
+        res = query_tool.execute(ProductQuery(query=q))
+        assert res.ok is True
+        assert res.data["match_type"] == "detail"
+        product = res.data["products"][0]
+        assert product["id"] == "MS-P-0002"
+        assert product["historical_price_usd"] == pytest.approx(14.99)
+        assert product["historical_price_cny_approx"] == pytest.approx(round(14.99 * 7.2, 2))
+        assert product["historical_price_display"] == "14.99 USD（2016年历史参考价，非当前售价）"
+        assert product["current_price"] is None
+        assert product["stock"] is None
+        assert "historical_price" not in product
+        assert "2016年历史参考价" in res.data["notice"]
+
+    # 2) recommend_products 查同一口语问题也返回完全一致的 14.99 USD 与 2016 历史参考价展示
+    rec_res = presales_tool.execute(
+        PresalesRecommendQuery(query_text="帮我查查罗技 M185 的历史参考价。")
+    )
+    assert rec_res.ok is True
+    assert rec_res.data["action"] == "recommend"
+    m185 = rec_res.data["candidates"][0]
+    assert m185["product_id"] == "MS-P-0002"
+    assert m185["historical_price_usd"] == pytest.approx(14.99)
+    assert m185["historical_price_display"] == "14.99 USD（2016年历史参考价，非当前售价）"
+
+    # 3) DeepAgents 连续多轮无论选择 query_products 还是 recommend_products，均稳定暴露 14.99 USD
+    graph, _, _ = _graph_for(
+        tmp_path,
+        [
+            tool_call("query_products", {"query": "罗技 M185"}, "price-q-1"),
+            AIMessage(
+                content=(
+                    "罗技 M185 的2016年历史参考价为 14.99 USD"
+                    "（非当前售价，当前售价与库存未知）。"
+                )
+            ),
+            tool_call(
+                "recommend_products",
+                {"query_text": "帮我查查罗技 M185 的历史参考价。"},
+                "price-r-2",
+            ),
+            AIMessage(
+                content=(
+                    "罗技 M185 的2016年历史参考价为 14.99 USD"
+                    "（非当前售价，当前售价与库存未知）。"
+                )
+            ),
+        ],
+    )
+    s1 = _invoke(graph, "帮我查查罗技 M185 的历史参考价。", thread="t-m185-price")
+    tm1 = next(m for m in s1["messages"] if isinstance(m, ToolMessage))
+    assert tm1.artifact["data"]["products"][0]["historical_price_usd"] == pytest.approx(14.99)
+    assert (
+        tm1.artifact["data"]["products"][0]["historical_price_display"]
+        == "14.99 USD（2016年历史参考价，非当前售价）"
+    )
+
+    s2 = _invoke(graph, "帮我再查查罗技 M185 的历史参考价。", thread="t-m185-price")
+    tm2 = [m for m in s2["messages"] if isinstance(m, ToolMessage)][-1]
+    assert tm2.artifact["data"]["candidates"][0]["historical_price_usd"] == pytest.approx(14.99)
+    assert (
+        tm2.artifact["data"]["candidates"][0]["historical_price_display"]
+        == "14.99 USD（2016年历史参考价，非当前售价）"
+    )
