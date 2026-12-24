@@ -68,8 +68,9 @@ dist/
 .coverage.*
 htmlcov/
 
-# ---------- 临时文件 ----------
+# ---------- 临时文件（含浏览器 QA 截图与临时调试产物） ----------
 .tmp/
+.tmp
 tmp/
 *.tmp
 *.bak
@@ -89,7 +90,8 @@ tmp/
 Thumbs.db
 desktop.ini
 
-# ---------- 项目约定：本地文档与协作说明不上传（仅显式放行公开使用指南） ----------
+# ---------- 项目约定：本地文档与协作说明不上传（仅显式放行公开使用指南与 QA 修复报告） ----------
 /docs/*
 !/docs/PRESALES_SHOPPING_GUIDE.md
+!/docs/BROWSER_QA_FIXES_REPORT.md
 AGENTS.md
