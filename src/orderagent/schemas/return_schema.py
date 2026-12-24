@@ -40,7 +40,11 @@ class ReturnQuery(BaseModel):
     turn_kind: Literal[
         "request", "provide_information", "confirm", "progress", "policy_question"
     ] = "request"
-    reported_facts: list[ReportedFact] = Field(default_factory=list, max_length=20)
+    reported_facts: list[ReportedFact] = Field(
+        default_factory=list,
+        max_length=20,
+        description="仅填写用户实际提及的事实，quote须逐字取自用户原话；未提及的字段直接省略，不填status=missing或空quote",
+    )
     reason_update: Literal["keep", "replace", "uncertain"] = Field(
         default="keep",
         description="保持申请原因(keep)、用户明确改原因(replace)或关系不明(uncertain)；补症状不改原因用keep",

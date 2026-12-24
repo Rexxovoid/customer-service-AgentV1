@@ -3,6 +3,7 @@ import math
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from difflib import unified_diff
 from hashlib import sha256
 from threading import Lock, local
@@ -467,47 +468,263 @@ def _extract_balanced_json_object(text: str) -> str | None:
     return None
 
 
-def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
-    """仅对可确定解析的格式瑕疵（围栏/前后文、数字字符串段落、inapplicable缺省）做受控恢复。
+_NULLISH_STRINGS = frozenset({"", "null", "none", "n/a", "na", "无"})
+_BENIGN_EXTRA_SELECTION_KEYS = frozenset(
+    {"reason", "explanation", "rationale", "note", "notes", "analysis", "thought", "comment"}
+)
+_CLARIFYING_SLOT_ALIASES: dict[str, str] = {
+    "side": "side",
+    "单侧": "side",
+    "双侧": "side",
+    "单双侧": "side",
+    "哪边": "side",
+    "哪一侧": "side",
+    "ear_side": "side",
+    "connection": "connection",
+    "connection_type": "connection",
+    "connection_mode": "connection",
+    "connectivity": "connection",
+    "连接": "connection",
+    "连接方式": "connection",
+    "system": "system",
+    "os": "system",
+    "operating_system": "system",
+    "system_type": "system",
+    "device_os": "system",
+    "系统": "system",
+    "操作系统": "system",
+    "model": "model",
+    "device_model": "model",
+    "product_model": "model",
+    "brand_model": "model",
+    "型号": "model",
+    "品牌型号": "model",
+    "other": "other",
+    "其他": "other",
+}
+_RETURN_CALENDAR_DATE_RE = re.compile(
+    r"(?<!\d)(?P<y1>\d{4})\s*年\s*(?P<m1>\d{1,2})\s*月\s*(?P<d1>\d{1,2})\s*[日号]?|"
+    r"(?<!\d)(?P<y2>\d{4})[-/.](?P<m2>\d{1,2})[-/.](?P<d2>\d{1,2})(?!\d)"
+)
+_RETURN_DISQUALIFIER_RE = re.compile(
+    r"(?:超过|超|过了|已过|满|不止)\s*(?:7|七)\s*[天日]|"
+    r"(?<!月)(?<!\d)(?:[89]|[1-9]\d+)\s*(?:天|日(?:前|了|以上))|"
+    r"半个月|两周|三周|一个月|几个月|半年|一年|两年|"
+    r"(?:已|已经)(?:进行|完成)?激活|(?<!未)(?<!没)(?<!没有)激活(?:了|过)|"
+    r"(?:已|已经)(?:进行|经过)?维修|(?<!未)(?<!没)(?<!没有)维修过|(?<!没)修过|"
+    r"(?<!没)(?:有|存在|出现|已|已经)(?:外观|表面|使用|明显|轻微|严重|较多|一定){0,3}"
+    r"(?:磨损|划痕|磕碰|刮花|破损|损坏|痕迹|污渍)|"
+    r"(?<!无)(?<!未)(?<!没)(?<!没有)(?:轻微|明显|严重)(?:外观|表面|使用)?"
+    r"(?:磨损|划痕|磕碰|刮花|破损|损坏)|"
+    r"(?<!无)(?<!不)(?:缺|缺少|缺失|少了|丢了|遗失).{0,4}(?:配件|赠品|包装)|"
+    r"配件(?:缺失|不全|缺少|少了|不齐)|"
+    r"(?<!不)(?:属于|是)(?:私人|个性化|专属|消费者)?(?:定制|定作)|"
+    r"(?<!不是)(?<!非)(?<!未)(?<!没)(?<!没有)(?:私人|个性化)?(?:定制|定作)(?:款|刻字|商品|版)|"
+    r"(?<!不是)(?<!非)(?<!未)(?<!没)(?<!没有)刻字定制|"
+    r"(?<!未)(?<!没)(?<!没有)(?<!不)(?:已|已经)?(?:勾选|签字|明确)?确认(?:过|了)?(?:不适用|例外)",
+    re.I,
+)
 
-    不放宽 extra='forbid'、枚举校验、非数字字段类型或证据一致性校验。
+
+def _extract_single_calendar_date(text: str) -> date | None:
+    found: list[date] = []
+    for match in _RETURN_CALENDAR_DATE_RE.finditer(text or ""):
+        y_s = match.group("y1") or match.group("y2")
+        m_s = match.group("m1") or match.group("m2")
+        d_s = match.group("d1") or match.group("d2")
+        try:
+            parsed = date(int(y_s), int(m_s), int(d_s))
+        except ValueError:
+            continue
+        if parsed not in found:
+            found.append(parsed)
+    return found[0] if len(found) == 1 else None
+
+
+def _can_use_fast_return_selector(query) -> bool:
+    """仅对代码已核验的常规显式结构化退货事实启用非思考选规；复杂/潜在例外/安全风险保持思考模式。"""
+    if getattr(query, "task", None) != "return":
+        return False
+    facts = getattr(query, "reported_facts", None) or []
+    if not facts:
+        return False
+    if any(not isinstance(f, dict) or f.get("status") != "explicit" for f in facts):
+        return False
+    if any(f.get("field") == "store_promise" for f in facts):
+        return False
+    text_parts = [
+        str(getattr(query, "issue", "") or ""),
+        str(getattr(query, "environment", "") or ""),
+        *(str(stmt or "") for stmt in (getattr(query, "original_statements", None) or ())),
+        *(str(f.get("value") or "") for f in facts),
+        *(str(f.get("quote") or "") for f in facts),
+    ]
+    joined = " ".join(text_parts)
+    if has_safety_risk_term(joined):
+        return False
+    fact_texts = " ".join(
+        f"{f.get('value') or ''} {f.get('quote') or ''}" for f in facts
+    )
+    if _RETURN_DISQUALIFIER_RE.search(fact_texts) or _RETURN_DISQUALIFIER_RE.search(
+        str(getattr(query, "issue", "") or "")
+    ):
+        return False
+    by_field = {f.get("field"): str(f.get("value") or "") for f in facts}
+    receipt_d = _extract_single_calendar_date(by_field.get("receipt_date", ""))
+    notice_d = _extract_single_calendar_date(by_field.get("notice_date", ""))
+    if receipt_d is not None and notice_d is not None:
+        delta = (notice_d - receipt_d).days
+        if delta < 0 or delta > 7:
+            return False
+    return True
+
+
+def _infer_slot_from_question(question: str) -> str:
+    low = (question or "").casefold()
+    if any(k in low for k in ("蓝牙", "有线", "接收器", "usb", "2.4g", "连接方式", "怎么连")):
+        return "connection"
+    if any(k in low for k in ("系统", "windows", "macos", "ios", "android")):
+        return "system"
+    if any(k in low for k in ("单侧", "双侧", "左耳", "右耳", "一边", "两边", "哪边")):
+        return "side"
+    if any(k in low for k in ("型号", "品牌", "哪款")):
+        return "model"
+    return "other"
+
+
+def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
+    """对可确定解析的格式瑕疵做受控恢复（围栏、尾逗号、字面null、良性解释键等）。
+
+    不放宽 RuleSelection 直接校验的 extra='forbid'、非法枚举、错误类型或证据一致性校验。
     """
     text = _extract_raw_text_content(raw_content).strip()
     if not text:
         return None
     parsed = None
     candidates = [text]
-    fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S | re.I)
+    fenced = re.search(r"```(?:json)?\s*([\[{].*[\]}])\s*```", text, re.S | re.I)
     if fenced:
         candidates.append(fenced.group(1).strip())
     balanced = _extract_balanced_json_object(text)
     if balanced:
         candidates.append(balanced)
     for candidate in candidates:
-        try:
-            obj = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict):
-            parsed = obj
+        for attempt in (candidate, re.sub(r",\s*([}\]])", r"\1", candidate)):
+            try:
+                obj = json.loads(attempt, strict=False)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, list) and len(obj) == 1 and isinstance(obj[0], dict):
+                obj = obj[0]
+            if isinstance(obj, dict):
+                parsed = obj
+                break
+        if parsed is not None:
             break
     if parsed is None:
         return None
-    normalized = dict(parsed)
+    normalized = {
+        key: value
+        for key, value in parsed.items()
+        if key not in _BENIGN_EXTRA_SELECTION_KEYS
+    }
     applicable = normalized.get("applicable")
     if isinstance(applicable, str) and applicable.strip().lower() in {"true", "false"}:
         normalized["applicable"] = applicable.strip().lower() == "true"
+    for nullable_enum in ("decision", "last_advice_feedback", "clarifying_slot"):
+        val = normalized.get(nullable_enum)
+        if isinstance(val, str) and val.strip().lower() in _NULLISH_STRINGS:
+            normalized[nullable_enum] = None
+    slot_val = normalized.get("clarifying_slot")
+    if isinstance(slot_val, str):
+        mapped_slot = _CLARIFYING_SLOT_ALIASES.get(slot_val.strip().lower())
+        if mapped_slot is not None:
+            normalized["clarifying_slot"] = mapped_slot
+    for str_field in ("customer_reply", "clarifying_question"):
+        val = normalized.get(str_field)
+        if isinstance(val, str) and val.strip().lower() in {"null", "none"}:
+            normalized[str_field] = ""
+    # 仅修正 clarify 与 missing_information 互换笔误，绝不放宽未知枚举值（如 invalid-value）。
+    if normalized.get("decision") == "clarify" and normalized.get("handling") == "clarify":
+        normalized["decision"] = "missing_information"
+    if normalized.get("handling") == "missing_information" and normalized.get("decision") in {
+        None,
+        "missing_information",
+        "clarify",
+    }:
+        normalized["handling"] = "clarify"
+        normalized["decision"] = "missing_information"
+    missing_val = normalized.get("missing_information")
+    if isinstance(missing_val, list):
+        cleaned_missing = []
+        valid_items = True
+        for item in missing_val:
+            if item is None:
+                continue
+            if isinstance(item, str):
+                s = item.strip()
+                if s:
+                    cleaned_missing.append(s)
+            elif isinstance(item, dict):
+                extracted = next(
+                    (
+                        str(item[k]).strip()
+                        for k in ("question", "text", "field", "description", "label")
+                        if isinstance(item.get(k), str) and item[k].strip()
+                    ),
+                    "",
+                )
+                if extracted:
+                    cleaned_missing.append(extracted)
+                else:
+                    valid_items = False
+                    break
+            else:
+                valid_items = False
+                break
+        if valid_items:
+            normalized["missing_information"] = cleaned_missing
     for field in ("paragraph_start", "paragraph_end"):
         val = normalized.get(field)
         if isinstance(val, str) and val.strip().isascii() and val.strip().isdigit():
             normalized[field] = int(val.strip())
+    if normalized.get("applicable") is None:
+        if normalized.get("decision") in {"not_applicable", "conflict", "unreliable"} or (
+            normalized.get("handling") == "human"
+        ):
+            normalized["applicable"] = False
     if normalized.get("applicable") is False:
-        if normalized.get("chunk_id") is None or "chunk_id" not in normalized:
+        chunk_val = normalized.get("chunk_id")
+        if chunk_val is None or (
+            isinstance(chunk_val, str) and chunk_val.strip().lower() in _NULLISH_STRINGS
+        ):
             normalized["chunk_id"] = ""
         if normalized.get("paragraph_start") is None or "paragraph_start" not in normalized:
             normalized["paragraph_start"] = 0
         if normalized.get("paragraph_end") is None or "paragraph_end" not in normalized:
             normalized["paragraph_end"] = 0
+        if normalized.get("handling") is None or (
+            isinstance(normalized.get("handling"), str)
+            and normalized["handling"].strip().lower() in _NULLISH_STRINGS
+        ):
+            normalized["handling"] = "human"
+    elif (
+        normalized.get("applicable") is True
+        and normalized.get("decision") == "missing_information"
+        and normalized.get("handling") == "clarify"
+        and (
+            normalized.get("chunk_id") is None
+            or (
+                isinstance(normalized.get("chunk_id"), str)
+                and normalized["chunk_id"].strip().lower() in _NULLISH_STRINGS
+            )
+        )
+        and normalized.get("paragraph_start") in {None, 0}
+        and normalized.get("paragraph_end") in {None, 0}
+    ):
+        normalized["chunk_id"] = ""
+        normalized["paragraph_start"] = 0
+        normalized["paragraph_end"] = 0
     try:
         return RuleSelection.model_validate(normalized)
     except ValidationError:
@@ -1005,7 +1222,7 @@ class RagflowKnowledge:
                 parts = [cat_zh, safe_issue]
                 if safe_desc and safe_desc not in safe_issue:
                     parts.append(safe_desc)
-                parts.append("退货规则 质量问题与无理由区分 七日无理由")
+                parts.append("退货规则 无理由退货适用范围 质量问题与无理由区分 七日无理由")
                 retrieval_question = " ".join(part for part in parts if part).strip()
             else:
                 retrieval_question = f"{cat_zh} {safe_issue} {safe_env} {safe_desc}"
@@ -1086,7 +1303,16 @@ class RagflowKnowledge:
                 except Exception:
                     pass
             if len(evidence) > 5:
-                evidence = dict(list(evidence.items())[:5])
+                items = list(evidence.items())
+                top5 = items[:5]
+                if not any("00_售后规则" in item[1]["document"] for item in top5):
+                    general = next(
+                        (item for item in items[5:] if "00_售后规则" in item[1]["document"]),
+                        None,
+                    )
+                    if general is not None:
+                        top5 = [*top5[:4], general]
+                evidence = dict(top5)
         self._diagnostic(
             {
                 "stage": "retrieved",
@@ -1207,8 +1433,15 @@ class RagflowKnowledge:
             raise ValueError("RAG_NO_CANDIDATES")
         if self.selector is None:
             raise ValueError("RAG_SELECTION_ERROR")
-        fast = quality and getattr(self, "fast_selector", None) is not None
-        selector = self.fast_selector if fast else self.selector
+        fast_selector = getattr(self, "fast_selector", None)
+        fast_return = (
+            not retrieval_only
+            and not quality
+            and fast_selector is not None
+            and _can_use_fast_return_selector(query)
+        )
+        fast = (quality and fast_selector is not None) or fast_return
+        selector = fast_selector if fast else self.selector
         # 编号仅对本次实际候选有效；偏移保留原始换行及段间空白。
         paragraph_spans = {}
         numbered_evidence = {}
@@ -1322,13 +1555,18 @@ class RagflowKnowledge:
         }
         self._diagnostic({"stage": "selection_started", "_local_capture": capture})
         selection_started = time.perf_counter()
-        try:
-            selection = selector.invoke(messages)
-            if isinstance(selection, dict) and "raw" in selection and "parsed" in selection:
-                raw = selection["raw"]
+
+        def _invoke_and_parse(active_selector):
+            raw_or_parsed = active_selector.invoke(messages)
+            if (
+                isinstance(raw_or_parsed, dict)
+                and "raw" in raw_or_parsed
+                and "parsed" in raw_or_parsed
+            ):
+                raw = raw_or_parsed["raw"]
                 capture.update(
                     response_availability="raw_and_structured"
-                    if selection["parsed"] is not None
+                    if raw_or_parsed["parsed"] is not None
                     else "raw_returned_parse_failed",
                     token_usage=raw.usage_metadata,
                     finish_reasons=[raw.response_metadata.get("finish_reason")],
@@ -1341,16 +1579,16 @@ class RagflowKnowledge:
                         if isinstance(block, dict) and block.get("type") == "text"
                     ],
                     raw_content_truncated=isinstance(raw.content, str) and len(raw.content) > 16000,
-                    structured_result=selection["parsed"].model_dump()
-                    if isinstance(selection["parsed"], BaseModel)
-                    else selection["parsed"],
+                    structured_result=raw_or_parsed["parsed"].model_dump()
+                    if isinstance(raw_or_parsed["parsed"], BaseModel)
+                    else raw_or_parsed["parsed"],
                     phase="model_returned",
                 )
                 # 先落盘已返回的可见正文；不复制additional_kwargs中的隐藏推理。
                 self._diagnostic(
                     {"stage": "selection_response_received", "_local_capture": capture}
                 )
-                if selection.get("parsing_error") is not None:
+                if raw_or_parsed.get("parsing_error") is not None:
                     recovered = _try_recover_raw_selection(raw.content)
                     if recovered is not None:
                         capture.update(
@@ -1358,16 +1596,46 @@ class RagflowKnowledge:
                             structured_result=recovered.model_dump(),
                             raw_recovered=True,
                         )
-                        selection = recovered
+                        raw_or_parsed = recovered
                     else:
                         if raw.response_metadata.get("finish_reason") == "length":
-                            raise ValueError("RAG_SELECTION_TRUNCATED") from selection[
+                            raise ValueError("RAG_SELECTION_TRUNCATED") from raw_or_parsed[
                                 "parsing_error"
                             ]
-                        raise selection["parsing_error"]
+                        raise raw_or_parsed["parsing_error"]
                 else:
-                    selection = selection["parsed"]
-            selection = RuleSelection.model_validate(selection)
+                    raw_or_parsed = raw_or_parsed["parsed"]
+            return RuleSelection.model_validate(raw_or_parsed)
+
+        try:
+            try:
+                selection = _invoke_and_parse(selector)
+            except Exception as first_exc:
+                is_truncated = isinstance(first_exc, LengthFinishReasonError) or (
+                    isinstance(first_exc, ValueError)
+                    and str(first_exc) == "RAG_SELECTION_TRUNCATED"
+                )
+                if (
+                    is_truncated
+                    and not fast
+                    and fast_selector is not None
+                    and fast_selector is not selector
+                ):
+                    self._diagnostic(
+                        {
+                            "stage": "selection_truncation_fallback",
+                            "original_thinking": "enabled",
+                            "fallback_thinking": "disabled",
+                        }
+                    )
+                    capture.update(
+                        thinking="disabled",
+                        reasoning_effort=None,
+                        truncation_fallback=True,
+                    )
+                    selection = _invoke_and_parse(fast_selector)
+                else:
+                    raise
         except Exception as exc:
             if isinstance(exc, (OutputParserException, ValidationError)):
                 causes = []
@@ -1496,10 +1764,18 @@ class RagflowKnowledge:
             if selector_feedback in {"not_reported", "partially_tried", "not_tried"}
             else ()
         )
+        quality_missing_without_chunk = (
+            quality
+            and selection.decision == "missing_information"
+            and not selection.chunk_id
+            and selection.paragraph_start == 0
+            and selection.paragraph_end == 0
+        )
         if (
             not selection.applicable
             or selection.handling == "human"
             or selection.decision in {"not_applicable", "conflict", "unreliable"}
+            or quality_missing_without_chunk
         ):
             self._diagnostic({"stage": "no_applicable_rule"})
             err = ValueError("RAG_NO_APPLICABLE_RULE")
@@ -1508,10 +1784,23 @@ class RagflowKnowledge:
                 err.rag_last_advice_feedback = selector_feedback
             if selector_unconfirmed:
                 err.rag_unconfirmed_steps = selector_unconfirmed
-            if quality and selection.decision == "not_applicable" and not has_last_displayed:
+            if (
+                quality
+                and selection.decision in {"not_applicable", "missing_information"}
+                and not has_last_displayed
+            ):
+                candidate_q = selection.clarifying_question or (
+                    selection.missing_information[0]
+                    if selection.decision == "missing_information"
+                    and selection.missing_information
+                    else ""
+                )
+                candidate_slot = selection.clarifying_slot or (
+                    _infer_slot_from_question(candidate_q) if candidate_q else None
+                )
                 sanitized_q = _sanitize_selector_clarifying_question(
-                    selection.clarifying_question,
-                    selection.clarifying_slot,
+                    candidate_q,
+                    candidate_slot,
                     forbidden_markers=forbidden_markers,
                 )
                 if sanitized_q is not None:
