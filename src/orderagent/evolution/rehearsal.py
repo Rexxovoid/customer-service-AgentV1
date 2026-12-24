@@ -38,10 +38,13 @@ def seed(folder: Path, cases, target: EvolutionEngine) -> EvolutionEngine:
     issues = IssueRepository(
         folder / "chat/chat.sqlite3", retention_days=target.issues.retention_days
     )
+    support_path = target.evolution.support_path or target.support_knowledge_path
     store = EvolutionRepository(
-        folder / "evolution/experience.sqlite3", min_users=target.evolution.min_users
+        folder / "evolution/experience.sqlite3",
+        support_path=support_path,
+        min_users=target.evolution.min_users,
     )
-    engine = EvolutionEngine(issues, store, support_knowledge_path=target.support_knowledge_path)
+    engine = EvolutionEngine(issues, store, support_knowledge_path=support_path)
     for i, group in enumerate(cases):
         for j, text in enumerate(group["samples"]):
             issues.append(

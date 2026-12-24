@@ -16,8 +16,14 @@ from fastapi.testclient import TestClient
 from orderagent.accounts import AccountStore
 from orderagent.agents.agent_factory import create_order_agent
 from orderagent.evolution.cli import build_engine
-from orderagent.evolution.rehearsal import rehearse
+from orderagent.evolution.rehearsal import (
+    _evaluate_isolated_draft,
+    load_cases,
+    rehearse,
+    seed,
+)
 from orderagent.repositories.issue_repository import IssueRepository
+from orderagent.repositories.support_repository import JsonSupportRepository
 from orderagent.settings import Settings
 from orderagent.support_symptoms import symptom_fingerprint
 from orderagent.web import create_web_app
@@ -429,3 +435,62 @@ def test_admin_api_rehearse_with_existing_draft_returns_64_of_64_consecutively(t
                 p for p in overview["proposals"] if p["id"] == real_draft["id"]
             )
             assert reloaded_real == real_draft
+
+
+def test_seed_and_isolated_evaluation_wire_static_support_path_and_controls(tmp_path):
+    """隔离演练库必须显式挂载目标库静态知识路径，完整执行静态对照项与回退校验。"""
+    engine = _make_engine(tmp_path)
+    assert engine.evolution.support_path is not None
+    static_repo = JsonSupportRepository([engine.evolution.support_path])
+    cases = load_cases()
+
+    rehearsal = seed(tmp_path / "isolated_seed", cases, engine)
+    assert rehearsal.evolution.support_path == engine.evolution.support_path
+
+    drafts = {p["fingerprint"]: p for p in rehearsal.evolution.list_proposals()}
+    for category in ("headphones", "mice", "keyboards"):
+        case = next(c for c in cases if c["category"] == category)
+        fp = symptom_fingerprint(case["category"], case["label"])
+        static_count = sum(1 for row in static_repo.static_records if row.category == category)
+        assert static_count > 0
+
+        comparison = _evaluate_isolated_draft(
+            rehearsal.evolution, fp, drafts[fp], case["holdout"]
+        )
+        assert comparison["passed"] is True
+        assert comparison["holdout_hits"] == len(case["holdout"]) == 4
+        assert comparison["control_count"] == 3 + static_count
+        assert comparison["control_count"] > 3
+
+    # 验证隔离库真实加载静态条目（含非精确标题匹配与对照项）并能拦截对照回退。
+    audio_case = next(
+        c for c in cases if c["category"] == "headphones" and c["label"] == "单耳或整体无声音"
+    )
+    audio_fp = symptom_fingerprint(audio_case["category"], audio_case["label"])
+    broken_draft = {**drafts[audio_fp], "aliases": [*drafts[audio_fp]["aliases"], "订单"]}
+    regressed = _evaluate_isolated_draft(
+        rehearsal.evolution, audio_fp + ":regress", broken_draft, audio_case["holdout"]
+    )
+    assert regressed["passed"] is False
+    assert regressed["regressions"] >= 1
+
+    # 对照验证：若静态知识仅挂在 target.evolution.support_path 上，seed() 也必须原样继承。
+    custom_static = tmp_path / "custom_support.json"
+    custom_static.write_text(
+        '[{"id":"CUSTOM-HP-1","category":"headphones","question":"耳机单侧无声排查",'
+        '"aliases":["左耳单侧无声"],"answer":"先检查播放设备左右声道平衡是否居中。",'
+        '"applicability":"通用低风险排查","data_origin":"local","source":{}}]',
+        encoding="utf-8",
+    )
+    custom_engine = _make_engine(tmp_path / "custom")
+    custom_engine.evolution.support_path = custom_static
+    custom_rehearsal = seed(tmp_path / "custom_seed", cases, custom_engine)
+    assert custom_rehearsal.evolution.support_path == custom_static
+    custom_drafts = {p["fingerprint"]: p for p in custom_rehearsal.evolution.list_proposals()}
+    custom_cmp = _evaluate_isolated_draft(
+        custom_rehearsal.evolution, audio_fp, custom_drafts[audio_fp], audio_case["holdout"]
+    )
+    assert custom_cmp["control_count"] == 4
+    assert custom_cmp["before_hits"] >= 1
+    assert custom_cmp["passed"] is True
+
