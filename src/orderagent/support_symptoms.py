@@ -586,7 +586,7 @@ _ENV_TOKEN_ALT = _join_patterns(
 )
 _ENV_NEGATION_PREFIX_RE = re.compile(
     r"(?:不是|非|并非|不用|没用|没有用|未用|从不用|从没用|没怎么用|不走|不连|没连|没有连|未连|"
-    r"不接|没接|没有接|未接|不开|没开|没有开|未开|不支持|不带|没有|无|别|不要)"
+    r"不接|没接|没有接|未接|不开|没开|没有开|未开|不支持|不带|排除(?:了|掉)?|没有|无|别|不要)"
     r"(?:通过|用|连|接|开|走|是|过)?(?:的|这|那|个|这个|那个|我的|你的)?"
     rf"(?:(?:{_ENV_TOKEN_ALT})(?:的)?\s*(?:[、和及与或]|或者|还是)\s*)?$",
     re.I,
@@ -710,9 +710,17 @@ def has_explicit_model_code(text: str) -> bool:
     )
 
 
+_BLUETOOTH_ENV_RE = re.compile(_CONN_BLUETOOTH_PAT, re.I)
+
+
 def has_known_connection(text: str) -> bool:
     """判断文本是否包含未被否定的连接方式表达。"""
     return _has_positive_env(text, _CONNECTION_KNOWN_RE)
+
+
+def has_positive_bluetooth_connection(text: str) -> bool:
+    """判断文本是否正向明确说明使用蓝牙连接，排除“不是蓝牙/未连蓝牙/排除了蓝牙”等表达。"""
+    return _has_positive_env(text, _BLUETOOTH_ENV_RE)
 
 
 def has_known_system(text: str) -> bool:

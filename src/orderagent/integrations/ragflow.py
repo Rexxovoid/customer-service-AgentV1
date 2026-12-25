@@ -504,7 +504,33 @@ _BENIGN_EXTRA_SELECTION_KEYS = frozenset(
     }
 )
 _RULE_SELECTION_FIELD_NAMES = frozenset(RuleSelection.model_fields)
-_PARAGRAPH_LABEL_RE = re.compile(r"^(?:[Pp]|第)\s*(\d+)\s*段?$")
+_QUALITY_OPTIONAL_FIELD_NAMES = frozenset(
+    {
+        "last_advice_feedback",
+        "unconfirmed_steps",
+        "clarifying_question",
+        "clarifying_slot",
+    }
+)
+_QUALITY_CONTAINER_KEYS = frozenset({"quality", "quality_fields", "quality_optional"})
+_WRAPPER_SELECTION_KEYS = frozenset(
+    {
+        "result",
+        "selection",
+        "rule_selection",
+        "ruleselection",
+        "data",
+        "output",
+        "response",
+    }
+)
+_PARAGRAPH_LABEL_RE = re.compile(r"^(?:[Pp]|第|段落|para(?:graph)?|#)\s*(\d+)\s*段?$", re.I)
+_PARAGRAPH_RANGE_RE = re.compile(
+    r"^(?:[Pp]|第|段落|para(?:graph)?|#)?\s*(\d+)\s*段?\s*"
+    r"(?:[-~～—–]|到|至)\s*"
+    r"(?:[Pp]|第|段落|para(?:graph)?|#)?\s*(\d+)\s*段?$",
+    re.I,
+)
 _CLARIFYING_SLOT_ALIASES: dict[str, str] = {
     "side": "side",
     "单侧": "side",
@@ -625,6 +651,8 @@ def _infer_slot_from_question(question: str) -> str:
 def _parse_int_like_paragraph(val):
     if isinstance(val, int) and not isinstance(val, bool):
         return val
+    if isinstance(val, float) and math.isfinite(val) and val.is_integer():
+        return int(val)
     if isinstance(val, str):
         stripped = val.strip()
         if stripped.isascii() and stripped.isdigit():
@@ -635,7 +663,44 @@ def _parse_int_like_paragraph(val):
     return val
 
 
+def _parse_paragraph_range(val) -> tuple[int, int] | None:
+    if not isinstance(val, str):
+        return None
+    matched = _PARAGRAPH_RANGE_RE.match(val.strip())
+    if matched is None:
+        return None
+    start, end = int(matched.group(1)), int(matched.group(2))
+    if 1 <= start <= end:
+        return start, end
+    return None
+
+
+def _unwrap_selection_dict(obj):
+    """仅解包已知单键外层包装对象（如 {"result": {...}}），绝不跳过未知同级键。"""
+    current = obj
+    for _ in range(2):
+        if not isinstance(current, dict) or len(current) != 1:
+            break
+        key, value = next(iter(current.items()))
+        if (
+            isinstance(key, str)
+            and key.strip().lower() in _WRAPPER_SELECTION_KEYS
+            and isinstance(value, dict)
+            and any(inner_key in _RULE_SELECTION_FIELD_NAMES for inner_key in value)
+        ):
+            current = value
+        else:
+            break
+    return current
+
+
+def _is_nullish_zero_paragraph(val) -> bool:
+    return val is None or (isinstance(val, str) and val.strip().lower() in _NULLISH_STRINGS)
+
+
 def _extract_contiguous_paragraph_bounds(raw_paragraphs) -> tuple[int, int] | None:
+    if isinstance(raw_paragraphs, str):
+        return _parse_paragraph_range(raw_paragraphs)
     if not isinstance(raw_paragraphs, list) or not raw_paragraphs:
         return None
     nums: list[int] = []
@@ -653,11 +718,11 @@ def _extract_contiguous_paragraph_bounds(raw_paragraphs) -> tuple[int, int] | No
 
 
 def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
-    """对可确定解析的格式瑕疵做受控恢复（围栏、尾逗号、字面null、良性解释键等）。
+    """对可确定解析的格式瑕疵做受控恢复（围栏、尾逗号、字面null、quality空壳键、单层包装等）。
 
     不放宽 RuleSelection 直接校验的 extra='forbid'、非法枚举、错误类型或证据一致性校验。
     """
-    text = _extract_raw_text_content(raw_content).strip()
+    text = _extract_raw_text_content(raw_content).lstrip("\ufeff").strip()
     if not text:
         return None
     parsed = None
@@ -678,6 +743,7 @@ def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
                 continue
             if isinstance(obj, list) and len(obj) == 1 and isinstance(obj[0], dict):
                 obj = obj[0]
+            obj = _unwrap_selection_dict(obj)
             if isinstance(obj, dict):
                 if any(k in _RULE_SELECTION_FIELD_NAMES for k in obj):
                     parsed = obj
@@ -695,30 +761,71 @@ def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
         for key, value in parsed.items()
         if key not in _BENIGN_EXTRA_SELECTION_KEYS
     }
+    # DeepSeek 非思考 json_mode 受提示词“quality可选字段”启发，偶发输出顶层
+    # "quality": null/{} 或将 4 个质量可选字段嵌套在 "quality" 对象下；仅接受空壳或
+    # 严格由这 4 个声明字段组成的子对象，含任意未知键时保留原键交由 extra="forbid" 拒绝。
+    for q_key in [k for k in normalized if k in _QUALITY_CONTAINER_KEYS]:
+        q_val = normalized[q_key]
+        if (
+            q_val is None
+            or q_val is False
+            or q_val == []
+            or q_val == {}
+            or (
+                isinstance(q_val, str)
+                and q_val.strip().lower() in _QUALITY_OPTIONAL_NULLISH_STRINGS
+            )
+        ):
+            normalized.pop(q_key)
+        elif isinstance(q_val, dict) and set(q_val).issubset(_QUALITY_OPTIONAL_FIELD_NAMES):
+            normalized.pop(q_key)
+            for sub_k, sub_v in q_val.items():
+                normalized.setdefault(sub_k, sub_v)
     applicable = normalized.get("applicable")
     if isinstance(applicable, str) and applicable.strip().lower() in {"true", "false"}:
         normalized["applicable"] = applicable.strip().lower() == "true"
+    for enum_field in ("handling", "decision", "last_advice_feedback", "clarifying_slot"):
+        enum_val = normalized.get(enum_field)
+        if isinstance(enum_val, str):
+            normalized[enum_field] = enum_val.strip().lower()
     decision_val = normalized.get("decision")
-    if isinstance(decision_val, str) and decision_val.strip().lower() in _NULLISH_STRINGS:
+    if isinstance(decision_val, str) and decision_val in _NULLISH_STRINGS:
         normalized["decision"] = None
     for quality_opt in ("last_advice_feedback", "clarifying_slot"):
         val = normalized.get(quality_opt)
-        if val is False or (
-            isinstance(val, str) and val.strip().lower() in _QUALITY_OPTIONAL_NULLISH_STRINGS
+        if (
+            val is False
+            or val == []
+            or val == {}
+            or (isinstance(val, str) and val in _QUALITY_OPTIONAL_NULLISH_STRINGS)
         ):
             normalized[quality_opt] = None
     slot_val = normalized.get("clarifying_slot")
     if isinstance(slot_val, str):
-        mapped_slot = _CLARIFYING_SLOT_ALIASES.get(slot_val.strip().lower())
+        mapped_slot = _CLARIFYING_SLOT_ALIASES.get(slot_val)
         if mapped_slot is not None:
             normalized["clarifying_slot"] = mapped_slot
     for str_field in ("customer_reply", "clarifying_question"):
         val = normalized.get(str_field)
-        if val is None or (
-            isinstance(val, str)
-            and val.strip().lower() in {"null", "none", "nil", "undefined"}
+        if (
+            val is None
+            or val is False
+            or val == []
+            or val == {}
+            or (
+                isinstance(val, str)
+                and val.strip().lower() in {"null", "none", "nil", "undefined"}
+            )
         ):
             normalized[str_field] = ""
+    # 超过 200 字的 clarifying_question 后续也会被 _sanitize_selector_clarifying_question
+    # （上限 120 字）丢弃；在受控恢复阶段直接置空以避免无意义的思考模式降级，不截断或改写问句。
+    if (
+        isinstance(normalized.get("clarifying_question"), str)
+        and len(normalized["clarifying_question"].strip()) > 200
+    ):
+        normalized["clarifying_question"] = ""
+        normalized["clarifying_slot"] = None
     # 仅修正已知字段间的枚举笔误互换，绝不放宽未知枚举值（如 invalid-value）。
     if normalized.get("decision") == "clarify" and normalized.get("handling") == "clarify":
         normalized["decision"] = "missing_information"
@@ -740,8 +847,11 @@ def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
     ):
         normalized["decision"] = "not_applicable"
     missing_val = normalized.get("missing_information")
-    if missing_val is None or (
-        isinstance(missing_val, str) and missing_val.strip().lower() in _NULLISH_STRINGS
+    if (
+        missing_val is None
+        or missing_val is False
+        or missing_val == {}
+        or (isinstance(missing_val, str) and missing_val.strip().lower() in _NULLISH_STRINGS)
     ):
         normalized["missing_information"] = []
     elif isinstance(missing_val, list):
@@ -781,8 +891,11 @@ def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
                 cleaned_missing = []
             normalized["missing_information"] = cleaned_missing
     steps_val = normalized.get("unconfirmed_steps")
-    if steps_val is None or (
-        isinstance(steps_val, str) and steps_val.strip().lower() in _NULLISH_STRINGS
+    if (
+        steps_val is None
+        or steps_val is False
+        or steps_val == {}
+        or (isinstance(steps_val, str) and steps_val.strip().lower() in _NULLISH_STRINGS)
     ):
         normalized["unconfirmed_steps"] = []
     elif isinstance(steps_val, list):
@@ -795,6 +908,20 @@ def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
                 s = item.strip()
                 if s and s.lower() not in _NULLISH_STRINGS:
                     cleaned_steps.append(s)
+            elif isinstance(item, dict):
+                extracted = next(
+                    (
+                        str(item[k]).strip()
+                        for k in ("step", "name", "text", "label", "action")
+                        if isinstance(item.get(k), str) and item[k].strip()
+                    ),
+                    "",
+                )
+                if extracted and extracted.lower() not in _NULLISH_STRINGS:
+                    cleaned_steps.append(extracted)
+                else:
+                    valid_steps = False
+                    break
             else:
                 valid_steps = False
                 break
@@ -803,16 +930,21 @@ def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
     for field in ("paragraph_start", "paragraph_end"):
         if field in normalized:
             normalized[field] = _parse_int_like_paragraph(normalized[field])
-    if "paragraphs" in normalized:
-        bounds = _extract_contiguous_paragraph_bounds(normalized["paragraphs"])
-        if bounds is not None:
-            p_start = normalized.get("paragraph_start")
-            p_end = normalized.get("paragraph_end")
-            if p_start is None and p_end is None:
-                normalized.pop("paragraphs")
-                normalized["paragraph_start"], normalized["paragraph_end"] = bounds
-            elif (p_start, p_end) == bounds:
-                normalized.pop("paragraphs")
+    for range_key in ("paragraphs", "paragraph_range"):
+        if range_key in normalized:
+            bounds = (
+                _extract_contiguous_paragraph_bounds(normalized[range_key])
+                if range_key == "paragraphs"
+                else _parse_paragraph_range(normalized[range_key])
+            )
+            if bounds is not None:
+                p_start = normalized.get("paragraph_start")
+                p_end = normalized.get("paragraph_end")
+                if p_start is None and p_end is None:
+                    normalized.pop(range_key)
+                    normalized["paragraph_start"], normalized["paragraph_end"] = bounds
+                elif (p_start, p_end) == bounds:
+                    normalized.pop(range_key)
     if normalized.get("applicable") is None:
         if normalized.get("decision") in {"not_applicable", "conflict", "unreliable"} or (
             normalized.get("handling") == "human"
@@ -842,9 +974,13 @@ def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
             isinstance(chunk_val, str) and chunk_val.strip().lower() in _NULLISH_STRINGS
         ):
             normalized["chunk_id"] = ""
-        if normalized.get("paragraph_start") is None or "paragraph_start" not in normalized:
+        if "paragraph_start" not in normalized or _is_nullish_zero_paragraph(
+            normalized.get("paragraph_start")
+        ):
             normalized["paragraph_start"] = 0
-        if normalized.get("paragraph_end") is None or "paragraph_end" not in normalized:
+        if "paragraph_end" not in normalized or _is_nullish_zero_paragraph(
+            normalized.get("paragraph_end")
+        ):
             normalized["paragraph_end"] = 0
         if normalized.get("handling") is None or (
             isinstance(normalized.get("handling"), str)
@@ -862,8 +998,14 @@ def _try_recover_raw_selection(raw_content) -> RuleSelection | None:
                 and normalized["chunk_id"].strip().lower() in _NULLISH_STRINGS
             )
         )
-        and normalized.get("paragraph_start") in {None, 0}
-        and normalized.get("paragraph_end") in {None, 0}
+        and (
+            normalized.get("paragraph_start") == 0
+            or _is_nullish_zero_paragraph(normalized.get("paragraph_start"))
+        )
+        and (
+            normalized.get("paragraph_end") == 0
+            or _is_nullish_zero_paragraph(normalized.get("paragraph_end"))
+        )
     ):
         normalized["chunk_id"] = ""
         normalized["paragraph_start"] = 0
