@@ -1,10 +1,25 @@
 from langchain.tools import tool
 from langchain_core.tools import BaseTool
 
-from orderagent.repositories.product_recommender import ProductRecommender
+from orderagent.repositories.product_recommender import (
+    _SOFT_SCENE_CONTEXT_RE,
+    ProductRecommender,
+)
 from orderagent.repositories.product_repository import JsonProductRepository
 from orderagent.schemas.order_schema import ToolResult
 from orderagent.schemas.product_schema import PresalesRecommendQuery
+
+
+def _normalize_presales_query(arguments: PresalesRecommendQuery) -> PresalesRecommendQuery:
+    """在工具入口清洗仅表场景的通勤/地铁词，防止调用方将其转化为多余的硬过滤条件。"""
+    if not arguments.use_cases:
+        return arguments
+    cleaned_use_cases = [
+        uc for uc in arguments.use_cases if not _SOFT_SCENE_CONTEXT_RE.fullmatch(uc.strip())
+    ]
+    if cleaned_use_cases == arguments.use_cases:
+        return arguments
+    return arguments.model_copy(update={"use_cases": cleaned_use_cases})
 
 
 class PresalesRecommendTool:
@@ -19,8 +34,12 @@ class PresalesRecommendTool:
         "禁止传user_id或其他额外字段。"
         "用户说不要/别推荐/排除某品牌或连接方式（如不要罗技、别推荐无线的）时，"
         "必须填入excluded_brands/excluded_connections，绝不能填入brand或connection。"
-        "用户明确要求“主动降噪/ANC”或排除“被动隔音”时，use_cases必须填入“主动降噪”"
-        "（禁止简写为“降噪”）并原样保留query_text，避免混入仅被动隔音款式。"
+        "用户明确要求“主动降噪/ANC”或排除“被动隔音/光靠耳塞堵住声音的不算”时，"
+        "use_cases必须填入“主动降噪”（禁止简写为“降噪”）并原样保留query_text，避免混入仅被动隔音款式。"
+        "仅当用户明确要求入耳式/头戴式/压耳式或明确要求便携/轻巧时才在use_cases填入佩戴方式或便携；"
+        "禁止把“通勤/地铁/上下班”等使用场景转为“便携/轻巧”，"
+        "禁止把“光靠耳塞堵住声音的不算/被动隔音不算/别的都无所谓”中的“耳塞”误填为“入耳式”。"
+        "用户希望推荐几款、换副耳机或声明“别的都无所谓”时建议传limit=5以完整展示所有严格匹配款式。"
         "严格遵循返回action：clarify时先按clarifying_question单轮澄清再筛选；"
         "recommend时仅依据matched_reasons、evidence_quotes和known_specs_summary推荐；"
         "耳机佩戴方式须严格遵循候选中的form_factor与form_factor_display，"
@@ -43,7 +62,8 @@ class PresalesRecommendTool:
 
     def execute(self, arguments: PresalesRecommendQuery) -> ToolResult:
         """执行确定性售前选品、澄清、对比或透明放宽兜底，并返回统一ToolResult。"""
-        recommendation = self.recommender.recommend(arguments)
+        normalized = _normalize_presales_query(arguments)
+        recommendation = self.recommender.recommend(normalized)
         return ToolResult(ok=True, data=recommendation.model_dump(mode="json"))
 
     def as_langchain_tool(self) -> BaseTool:

@@ -285,11 +285,11 @@ FEATURE_QUERY_ALIASES: dict[str, tuple[str, ...]] = {
         "出差",
         "随身",
         "轻便",
+        "轻巧",
         "小巧",
         "迷你",
         "折叠",
         "好带",
-        "通勤",
         "portable",
         "travel",
         "compact",
@@ -621,27 +621,68 @@ _RE_CNY_MIN = re.compile(
     re.I,
 )
 _RE_CNY_MAX = re.compile(
-    r"(?:不超过|最多|低于|小于|<=)\s*(\d+(?:\.\d+)?)\s*(?:块钱|块|元|人民币|rmb|cny)?"
-    r"(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz|键|小时|年|款|个|只|台|把|副|对))|"
-    r"(\d+(?:\.\d+)?)\s*(?:块钱|块|元|人民币|rmb|cny)\s*(?:以内|以下|内|封顶|左右以内)?|"
-    r"预算\s*(\d+(?:\.\d+)?)\s*(?:以内|以下|内|封顶)?(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz))|"
+    r"(?:不超过|不超|别超过|别超|不要超过|最多|低于|小于|<=)\s*(\d+(?:\.\d+)?)\s*"
+    r"(?:块钱|块|元|人民币|rmb|cny)?"
+    r"(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz|键|小时|天|日|月|年|周|米|英尺|克|g|ms|款|个|只|台|把|副|对))|"
+    r"(\d+(?:\.\d+)?)\s*(?:块钱|块|元|人民币|rmb|cny)\s*(?:以内|以下|内|封顶|打住|左右以内)?|"
+    r"预算\s*(\d+(?:\.\d+)?)\s*(?:以内|以下|内|封顶|打住)?(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz))|"
     r"(\d+(?:\.\d+)?)\s*(?:以内|以下|内)"
     r"(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz|克|g|ms|小时|天|日|月|年|周|米|英尺|款|个|只|台|把|副|对))",
     re.I,
 )
 
+# 口语化"靠耳塞堵住声音/靠物理隔音"类被动隔音否定短语，须在佩戴方式（in_ear）提取前先识别并掩码。
+_PASSIVE_EARPLUG_BLOCK_PHRASE = (
+    r"(?:(?:光|只|仅|纯|单纯|单单|只是|仅仅)?(?:靠|用|凭)"
+    r"(?:(?:入耳式?)?耳塞|塞(?:进)?耳朵|物理|被动)?(?:物理|被动)?"
+    r"(?:堵住?|闷住?|隔绝|挡住?|隔音|降噪)"
+    r"(?:声音|噪音|噪声|外界声音|环境音)?|"
+    r"(?:光|只|仅|纯|单纯)塞(?:进)?耳朵(?:堵住?|隔音)?(?:声音|噪音)?|"
+    r"(?:被动(?:降噪|隔音|消噪)|(?:物理|单纯|纯|普通|仅)隔音)(?:的?(?:耳塞|耳机))?)"
+)
+
 _RE_EXCLUDE_PASSIVE_NC = re.compile(
-    r"(?:不要|别推荐|别给我推荐|别推|不推荐|不想买|不想要|不用|排除|避开|去掉|剔除|拒绝|非|不是)"
-    r"(?:只(?:有|是)|仅(?:有|是)?|纯|单纯)?"
-    r"(?:被动(?:降噪|隔音|消噪)|(?:物理|单纯|纯)隔音|仅隔音"
+    r"(?:不要|别推荐|别给我推荐|别给我推|别推|不推荐|不想买|不想要|不用|不接受|"
+    r"排除|避开|去掉|剔除|拒绝|非|不是)"
+    r"(?:那种|这种)?(?:只(?:有|是)|仅(?:有|是)?|纯|单纯)?"
+    rf"(?:{_PASSIVE_EARPLUG_BLOCK_PHRASE}"
     r"|passive[\s_-]*noise[\s_-]*cancel(?:l)?(?:ing|ation)|passive[\s_-]*isolat(?:ing|ion)"
-    r"|sound[\s_-]*isolat(?:ing|ion))|"
-    r"(?:只(?:有|是)|仅)(?:被动(?:降噪|隔音|消噪)|隔音)的?(?:不要|别推荐|不行|排除|不算)|"
+    r"|sound[\s_-]*isolat(?:ing|ion))的?|"
+    rf"(?:只(?:有|是)|仅)?{_PASSIVE_EARPLUG_BLOCK_PHRASE}"
+    r"(?:的)?(?:那种)?(?:不要|别推荐|别推|不行|排除|不算数?|不考虑|不接受|别算)|"
+    r"(?:没有|无|非|不带|不支持)主动(?:降噪|消噪)的?"
+    r"(?:不要|别推荐|别推|不行|排除|不算数?|不考虑|不接受|别算)|"
     r"(?<![a-z0-9])(?:no|not|without|exclude|excluding|avoid)\s+(?:only\s+)?"
     r"(?:passive[\s_-]*(?:noise[\s_-]*cancel(?:l)?(?:ing|ation)|isolat(?:ing|ion))"
     r"|sound[\s_-]*isolat(?:ing|ion))(?![a-z0-9])",
     re.I,
 )
+
+_RE_MANDATORY_ACTIVE_NC = re.compile(
+    r"(?:必须|一定|非得|务必|(?<!记)(?<!觉)得)(?:要|有|带|支持|具备)?"
+    r"(?:主动降噪|主动消噪|(?<![a-z0-9])anc(?![a-z0-9]))|"
+    r"(?:主动降噪|主动消噪|(?<![a-z0-9])anc(?![a-z0-9]))(?:是)?(?:必须|刚需|底线|不能少|必不可少)",
+    re.I,
+)
+
+# 仅描述使用场景而非便携/佩戴硬约束的口语词（避免误转为 portable 或未记载特性）。
+_SOFT_SCENE_CONTEXT_RE = re.compile(
+    r"^(?:日常)?(?:(?:坐|乘|搭)?(?:地铁|公交|高铁|火车|通勤)|"
+    r"通勤(?:地铁|听歌|使用|用)?|地铁(?:通勤|使用|用)?|上下班(?:通勤|路上)?|"
+    r"日常(?:听歌|使用|用)?|听歌(?:通勤)?|commut(?:e|ing)|subway|metro)(?:使用|用|场景|环境)?$",
+    re.I,
+)
+_COMMUTE_SCENE_RE = re.compile(
+    r"通勤|地铁|坐车|上下班|公交|高铁|(?<![a-z0-9])(?:commut(?:e|ing)|subway|metro)(?![a-z0-9])",
+    re.I,
+)
+_OPEN_PREF_RE = re.compile(
+    r"(?:别的|其他|其它|其余|佩戴方式|形态|款式|外观)(?:都)?(?:无所谓|不挑|都可以|都行|随意|随便)|"
+    r"入耳(?:式)?(?:和|或|还是)?头戴(?:式)?都(?:行|可以)|"
+    r"头戴(?:式)?(?:和|或|还是)?入耳(?:式)?都(?:行|可以)",
+    re.I,
+)
+_WEAR_STYLE_FEATURES: tuple[str, ...] = ("in_ear", "over_ear", "on_ear")
 
 _RE_NEGATED_ACTIVE_NC = re.compile(
     r"(?:不要|别推荐|别给我推荐|不需要|不想买|排除|非|不是|没有|无)"
@@ -666,15 +707,20 @@ _CN_NUM_DIGITS: dict[str, int] = {
     "九": 9,
 }
 _CN_NUM_UNITS: dict[str, int] = {"十": 10, "百": 100, "千": 1000, "万": 10000}
+_RE_CN_BUDGET_SHORTHAND = re.compile(
+    r"(?<![零〇一二两三四五六七八九十百千万\d])(千|百)(?=\s*元\s*(?:以内|以下|内|左右|上下|封顶|打住))"
+)
 _RE_CN_BUDGET_NUM = re.compile(
     r"([零〇一二两三四五六七八九十百千万]+)"
-    r"(?=(?:\s*(?:块钱|块|元|人民币|rmb|cny|美元|美金|刀|usd|以内|以下|内|以上|起|左右|上下|封顶))"
+    r"(?=(?:\s*(?:块钱|块|元|人民币|rmb|cny|美元|美金|刀|usd|以内|以下|内|以上|起|左右|上下|封顶|打住))"
     r"|(?:\s*(?:到|至|-|~)\s*[零〇一二两三四五六七八九十百千万\d]+\s*"
     r"(?:块钱|块|元|人民币|rmb|cny|美元|美金|刀|usd|以内|以下|内)))",
     re.I,
 )
 _RE_CN_BUDGET_PREFIX_NUM = re.compile(
-    r"(预算\s*)([零〇一二两三四五六七八九十百千万]+)(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz))",
+    r"((?:预算|不超过|不超|别超过|别超|不要超过|最多|低于|小于|<=)\s*)"
+    r"([零〇一二两三四五六七八九十百千万]+)"
+    r"(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz|键|小时|天|日|月|年|周|米|英尺|克|g|ms|款|个|只|台|把|副|对))",
     re.I,
 )
 
@@ -722,7 +768,10 @@ def _parse_chinese_int(token: str) -> int | None:
 
 
 def _normalize_chinese_budget_numbers(text: str) -> str:
-    """仅将紧邻预算/币种词的明确中文数字（如“一千块以内”“预算三百块以内”）归一化为阿拉伯数字。"""
+    """仅将紧邻预算/币种词的明确中文数字（如“一千块打住”“别超一千”“千元内”）归一化为阿拉伯数字。"""
+
+    def replace_shorthand(match: re.Match[str]) -> str:
+        return "1000" if match.group(1) == "千" else "100"
 
     def replace_num(match: re.Match[str]) -> str:
         val = _parse_chinese_int(match.group(1))
@@ -732,8 +781,20 @@ def _normalize_chinese_budget_numbers(text: str) -> str:
         val = _parse_chinese_int(match.group(2))
         return f"{match.group(1)}{val}" if val is not None else match.group(0)
 
-    normalized = _RE_CN_BUDGET_NUM.sub(replace_num, text)
+    normalized = _RE_CN_BUDGET_SHORTHAND.sub(replace_shorthand, text)
+    normalized = _RE_CN_BUDGET_NUM.sub(replace_num, normalized)
     return _RE_CN_BUDGET_PREFIX_NUM.sub(replace_prefixed, normalized)
+
+
+def query_excludes_non_anc(text: str | None) -> bool:
+    """判断用户原话是否明确拒绝非主动降噪/仅被动隔音，或将主动降噪列为必须硬要求。"""
+    if not text or not text.strip():
+        return False
+    lowered = text.casefold()
+    if _RE_EXCLUDE_PASSIVE_NC.search(lowered):
+        return True
+    cleaned = _RE_NEGATED_ACTIVE_NC.sub(" ", lowered)
+    return bool(_RE_MANDATORY_ACTIVE_NC.search(cleaned))
 
 
 def query_requires_active_noise_cancelling(text: str | None) -> bool:
@@ -853,6 +914,7 @@ class ParsedPresalesConstraints:
     connections: tuple[str, ...] = ()
     excluded_connections: tuple[str, ...] = ()
     features: tuple[str, ...] = ()
+    exclude_non_anc: bool = False
     spec_traits: tuple[str, ...] = ()
     raw_unmatched_use_cases: tuple[str, ...] = ()
     min_budget_usd: float | None = None
@@ -1105,6 +1167,11 @@ def _parse_category(
         for unsupported in UNSUPPORTED_CATEGORY_TERMS:
             if _contains_term(lowered, unsupported):
                 return None, unsupported
+        if any(
+            _contains_term(lowered, cue)
+            for cue in ("入耳式", "头戴式", "压耳式", "主动降噪", "主动消噪", "anc")
+        ):
+            return "headphones", None
     return None, None
 
 
@@ -1484,6 +1551,9 @@ def parse_presales_constraints(
     excluded_connections: list[str] = []
     text_excluded_connections: set[str] = set()
     features: list[str] = []
+    use_case_features: set[str] = set()
+    text_features: set[str] = set()
+    exclude_non_anc = False
     spec_traits: list[str] = []
     raw_unmatched_use_cases: list[str] = []
 
@@ -1507,6 +1577,7 @@ def parse_presales_constraints(
     def absorb_text(
         text: str, *, record_unmatched: bool = False, from_query_text: bool = False
     ) -> None:
+        nonlocal exclude_non_anc
         lowered = text.casefold()
         matched_any = False
 
@@ -1531,18 +1602,31 @@ def parse_presales_constraints(
                 _append_unique(connections, conn_key)
                 matched_any = True
 
-        # 先识别并掩码“不要被动隔音/排除被动降噪”等排他表达，并直接升级为主动降噪硬要求
+        # 先识别并掩码“不要被动隔音/光靠耳塞堵住声音的不算”等排他表达，
+        # 既升级为主动降噪硬要求，又避免短语中的“耳塞”被后续误识别为入耳式佩戴约束。
         feat_text = lowered
         if _RE_EXCLUDE_PASSIVE_NC.search(feat_text):
             feat_text = _RE_EXCLUDE_PASSIVE_NC.sub(" ", feat_text)
+            exclude_non_anc = True
             _append_unique(features, "active_noise_cancelling")
             _append_unique(features, "noise_cancelling")
+            if from_query_text:
+                text_features.add("active_noise_cancelling")
+            else:
+                use_case_features.add("active_noise_cancelling")
             matched_any = True
+
+        if _RE_MANDATORY_ACTIVE_NC.search(_RE_NEGATED_ACTIVE_NC.sub(" ", feat_text)):
+            exclude_non_anc = True
 
         # 先检查主动降噪再检查通用降噪
         for feat_key, aliases in FEATURE_QUERY_ALIASES.items():
             if any(_contains_term(feat_text, alias) for alias in aliases):
                 _append_unique(features, feat_key)
+                if from_query_text:
+                    text_features.add(feat_key)
+                else:
+                    use_case_features.add(feat_key)
                 if feat_key == "active_noise_cancelling":
                     _append_unique(features, "noise_cancelling")
                 matched_any = True
@@ -1556,7 +1640,9 @@ def parse_presales_constraints(
                 matched_any = True
 
         if record_unmatched and not matched_any:
-            _append_unique(raw_unmatched_use_cases, text.strip())
+            stripped_uc = text.strip()
+            if stripped_uc and not _SOFT_SCENE_CONTEXT_RE.fullmatch(stripped_uc):
+                _append_unique(raw_unmatched_use_cases, stripped_uc)
         elif from_query_text:
             pass
 
@@ -1566,6 +1652,32 @@ def parse_presales_constraints(
         absorb_text(uc, record_unmatched=True)
     if query.query_text:
         absorb_text(query.query_text, record_unmatched=False, from_query_text=True)
+
+    # 纠偏：若用户原话仅提到通勤/地铁、否定耳塞被动隔音或声明“别的都无所谓”且未主动要求
+    # 佩戴方式或便携，则剔除由调用方误填入 use_cases 的 in_ear/over_ear/on_ear/portable 硬约束。
+    if query.query_text:
+        q_lower = query.query_text.casefold()
+        has_passive_disclaimer = bool(_RE_EXCLUDE_PASSIVE_NC.search(q_lower))
+        has_commute_scene = bool(_COMMUTE_SCENE_RE.search(q_lower))
+        has_open_pref = bool(_OPEN_PREF_RE.search(q_lower))
+        if (
+            "portable" in use_case_features
+            and "portable" not in text_features
+            and (has_commute_scene or has_open_pref)
+        ):
+            features = [f for f in features if f != "portable"]
+        if (
+            "in_ear" in use_case_features
+            and "in_ear" not in text_features
+            and (has_passive_disclaimer or has_open_pref)
+        ):
+            features = [f for f in features if f != "in_ear"]
+        if has_open_pref:
+            features = [
+                f
+                for f in features
+                if f not in _WEAR_STYLE_FEATURES or f in text_features
+            ]
 
     # 若原文已明确否定某连接方式（如“别给我推荐无线的”），剔除误入正向列表的同连接方式
     if text_excluded_connections:
@@ -1655,6 +1767,8 @@ def parse_presales_constraints(
         applied["excluded_connections"] = list(excluded_connections)
     if features:
         applied["features"] = list(features)
+    if exclude_non_anc:
+        applied["exclude_non_anc"] = True
     if spec_traits:
         applied["requested_spec_traits"] = list(spec_traits)
     if raw_unmatched_use_cases:
@@ -1676,6 +1790,7 @@ def parse_presales_constraints(
         connections=tuple(connections),
         excluded_connections=tuple(excluded_connections),
         features=tuple(features),
+        exclude_non_anc=exclude_non_anc,
         spec_traits=tuple(spec_traits),
         raw_unmatched_use_cases=tuple(raw_unmatched_use_cases),
         min_budget_usd=min_usd,
@@ -2018,7 +2133,7 @@ class ProductRecommender:
     def _violates_hard_exclusions(
         self, item: IndexedProduct, constraints: ParsedPresalesConstraints
     ) -> bool:
-        """品牌与连接方式排除属于硬约束，严格筛选与放宽兜底均不得违反。"""
+        """品牌、连接方式排除及明确拒绝非主动降噪属于硬约束，严格筛选与放宽兜底均不得违反。"""
         if constraints.excluded_brand_keys and item.brand_key in constraints.excluded_brand_keys:
             return True
         if constraints.excluded_connections:
@@ -2027,6 +2142,8 @@ class ProductRecommender:
                 return True
             if any(conn in item.connection_types for conn in constraints.excluded_connections):
                 return True
+        if constraints.exclude_non_anc and "active_noise_cancelling" not in item.features:
+            return True
         return False
 
     def _matches_strict(
@@ -2317,6 +2434,8 @@ class ProductRecommender:
                     + "、".join(CONNECTION_LABELS[c] for c in constraints.excluded_connections)
                     + "」"
                 )
+            if constraints.exclude_non_anc:
+                ex_parts.append("非主动降噪/仅被动隔音款式")
             ex_desc = "和".join(ex_parts) if ex_parts else "指定排除项"
             unmet.append(f"在严格排除{ex_desc}后，历史目录中已无可选的{cat_label}")
             return unmet
