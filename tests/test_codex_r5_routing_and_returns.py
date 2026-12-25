@@ -28,7 +28,7 @@ from orderagent.settings import Settings
 from orderagent.tools.return_tools import _is_explicit_return_application
 from orderagent.tools.support_tools import SAFETY_HANDOFF_PREFIX
 from tests.fake_chat_model import ScriptedChatModel, tool_call
-from tests.test_codex_r2_return_fixes import KB_ORDER, MS_ORDER, _demo_orders, _say
+from tests.test_codex_r2_return_fixes import HP_ORDER, KB_ORDER, MS_ORDER, _demo_orders, _say
 from tests.test_support_clarification_and_escalation import _make_no_rule_rag
 from tests.test_support_tools import RecordingGateway
 
@@ -802,6 +802,211 @@ def test_r5_bug3_reverse_controls_policy_only_queries_stay_guided_without_applic
     assert not res["return_result"].get("url")
     assert rules.queries[-1].task == "return_policy"
     assert not gw.requests
+
+
+# =====================================================================
+# Live Smoke 复现加固：口语改因原文归位（talk-15 M4）与纯查原因防误标 uncertain（E50 T3）
+# =====================================================================
+
+
+@pytest.mark.parametrize(
+    "m4_args",
+    [
+        # 1) 模型把第 3 句“左键按了没反应”带入第 4 句“还是按左键没反应退吧”，reason_quote 为空
+        {
+            "order_id": MS_ORDER,
+            "reason": "左键按了没反应",
+            "turn_kind": "provide_information",
+            "is_return_request": False,
+            "reason_update": "replace",
+            "reason_quote": "",
+        },
+        # 2) 模型传短 quote “你改下”且原因带了第 3 句的“按了”
+        {
+            "order_id": MS_ORDER,
+            "reason": "左键按了没反应",
+            "turn_kind": "provide_information",
+            "is_return_request": False,
+            "reason_update": "replace",
+            "reason_quote": "你改下",
+        },
+        # 3) 模型传 verbatim 原因“左键没反应”配短 quote “你改下”
+        {
+            "order_id": MS_ORDER,
+            "reason": "左键没反应",
+            "turn_kind": "provide_information",
+            "is_return_request": False,
+            "reason_update": "replace",
+            "reason_quote": "你改下",
+        },
+        # 4) 模型保守传 reason_update="uncertain"
+        {
+            "order_id": MS_ORDER,
+            "reason": "左键按了没反应",
+            "turn_kind": "provide_information",
+            "is_return_request": False,
+            "reason_update": "uncertain",
+            "reason_quote": "",
+        },
+    ],
+)
+def test_r5_smoke_talk_m4_colloquial_replace_grounds_verbatim_and_blocks_m3_keep(
+    tmp_path, m4_args
+):
+    """复现 live smoke talk#3 T4：口语“还是按左键没反应退吧，你改下”逐字归位，M3 仍严禁误改。"""
+    graph, _, _, _, gw = _build_r5_graph(
+        tmp_path,
+        responses=[
+            tool_call(
+                "handle_return",
+                {"order_id": MS_ORDER, "reason": "握着不太得劲", "turn_kind": "request"},
+                "sm-m1",
+            ),
+            # M3：即便模型错传 replace，也因“这只是补一句”被硬拦截，绝不覆盖原原因
+            tool_call(
+                "handle_return",
+                {
+                    "order_id": MS_ORDER,
+                    "reason": "左键按了没反应",
+                    "turn_kind": "provide_information",
+                    "is_return_request": False,
+                    "reason_update": "replace",
+                    "reason_quote": "还是按握着不舒服退",
+                },
+                "sm-m3-bad",
+            ),
+            tool_call("handle_return", m4_args, "sm-m4"),
+        ],
+        db_prefix=f"sm_m4_{abs(hash(json.dumps(m4_args, sort_keys=True))) % 10000}",
+    )
+    t1 = _say(graph, f"{MS_ORDER} 这个鼠标我想退，握着不太得劲。", thread="sm-talk")
+    assert t1["return_stage"] == "awaiting_confirmation"
+    assert t1["return_reason"] == "握着不太得劲"
+
+    t3 = _say(
+        graph,
+        "还有个事，左键按了没反应。这只是补一句，还是按握着不舒服退。",
+        thread="sm-talk",
+    )
+    assert t3["return_reason"] == "握着不太得劲"
+    assert t3["return_result"]["code"] == "UNSUPPORTED_USER_FACT"
+
+    t4 = _say(
+        graph,
+        "我想了下，还是按左键没反应退吧，你改下，先别提交。",
+        thread="sm-talk",
+    )
+    assert t4["return_stage"] == "awaiting_confirmation"
+    assert t4["return_reason"] == "左键没反应"
+    assert t4["return_result"].get("code") is None
+    assert not t4["return_result"].get("url")
+    assert not gw.requests
+
+
+@pytest.mark.parametrize(
+    "t3_text,t3_turn_kind",
+    [
+        (
+            "不是新订单，也没有让你直接办。请说明当前申请按什么原因处理；缺影响判断的信息再问我。",
+            "provide_information",
+        ),
+        (
+            "不是新订单，也没有让你直接办。请说明当前申请按什么原因处理；缺影响判断的信息再问我。",
+            "progress",
+        ),
+        ("你现在给我写的啥理由呀？先别提交。", "provide_information"),
+    ],
+)
+def test_r5_smoke_e50_t3_progress_inquiry_not_downgraded_by_uncertain_reason_update(
+    tmp_path, t3_text, t3_turn_kind
+):
+    """复现 live smoke E50#2 T3：纯问当前原因即使模型传 uncertain 也保持 awaiting_confirmation。"""
+    graph, _, _, _, gw = _build_r5_graph(
+        tmp_path,
+        responses=[
+            tool_call(
+                "handle_return",
+                {"order_id": HP_ORDER, "reason": "佩戴不舒服", "turn_kind": "request"},
+                "e50-1",
+            ),
+            tool_call(
+                "handle_return",
+                {
+                    "order_id": HP_ORDER,
+                    "reason": "左耳无声",
+                    "turn_kind": "provide_information",
+                    "is_return_request": False,
+                    "reason_update": "replace",
+                    "reason_quote": "这次申请请按左耳无声处理",
+                },
+                "e50-2",
+            ),
+            tool_call(
+                "handle_return",
+                {
+                    "order_id": HP_ORDER,
+                    "reason": "左耳无声",
+                    "turn_kind": t3_turn_kind,
+                    "is_return_request": False,
+                    "reason_update": "uncertain",
+                },
+                "e50-3",
+            ),
+        ],
+        db_prefix=f"sm_e50_{abs(hash((t3_text, t3_turn_kind))) % 10000}",
+    )
+    _say(
+        graph,
+        f"订单{HP_ORDER}里HP-P-0004这副耳机，我明确申请退货，原因是佩戴不舒服。",
+        thread="sm-e50",
+    )
+    t2 = _say(
+        graph,
+        "刚才的原因说得不准确，这次申请请按左耳无声处理，仍是同一订单同一商品；先重新核对规则，再让我确认。",
+        thread="sm-e50",
+    )
+    assert t2["return_stage"] == "awaiting_confirmation"
+    assert t2["return_reason"] == "左耳无声"
+
+    t3 = _say(graph, t3_text, thread="sm-e50")
+    assert t3["return_stage"] == "awaiting_confirmation"
+    assert t3["return_reason"] == "左耳无声"
+    assert t3["return_reason_update_pending"] is False
+    assert "左耳无声" in t3["messages"][-1].text
+    assert "请确认这次是在补充已有问题" not in t3["messages"][-1].text
+    assert not t3["return_result"].get("url")
+    assert not gw.requests
+
+
+def test_r5_smoke_genuine_uncertain_reason_update_still_asks_clarification(tmp_path):
+    """反向对照：非进度询问的含糊新症状 + reason_update=uncertain 仍保持原澄清边界。"""
+    graph, _, _, _, _ = _build_r5_graph(
+        tmp_path,
+        responses=[
+            tool_call(
+                "handle_return",
+                {"order_id": HP_ORDER, "reason": "佩戴不舒服", "turn_kind": "request"},
+                "unc-1",
+            ),
+            tool_call(
+                "handle_return",
+                {
+                    "order_id": HP_ORDER,
+                    "reason": "左耳无声",
+                    "turn_kind": "provide_information",
+                    "is_return_request": False,
+                    "reason_update": "uncertain",
+                },
+                "unc-2",
+            ),
+        ],
+        db_prefix="sm_unc_rev",
+    )
+    _say(graph, f"订单{HP_ORDER}耳机佩戴不舒服，我想退货。", thread="sm-unc")
+    t2 = _say(graph, "对了左边现在也没声音了。", thread="sm-unc")
+    assert t2["return_stage"] == "collecting"
+    assert t2["return_reason_update_pending"] is True
+    assert "请确认这次是在补充已有问题" in t2["messages"][-1].text
 
 
 # =====================================================================

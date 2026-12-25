@@ -119,8 +119,10 @@ def _extract_explicit_reason_fallback(text: str) -> str:
 
 _REASON_REPLACE_HARD_BLOCK_RE = re.compile(
     r"(?:不要|别|不用|不必|并非|不是在?|暂时?不|先不|并没有|没打算|不打算)"
-    r"(?:把)?(?:这次|本次|该)?(?:退货|申请)?(?:原因|理由)?(?:改|换|变更|修改)|"
+    r"(?:把)?(?:这次|本次|该)?(?:退货|申请)?(?:原因|理由)?(?:改|换|变更|修改|动)|"
     r"不(?:改|换|变更|修改)(?:这次|本次|该)?(?:退货|申请)?(?:原因|理由)|"
+    r"(?:原因|理由)先不变|"
+    r"这只是补一句|顺嘴说一?下|顺便补一?句|不过还按|"
     r"(?:他说|她说|别人说|有人说|朋友说|引用|举例)"
 )
 _REASON_REPLACE_QUOTE_CHAR_RE = re.compile(r"[“”‘’「」『』\"']")
@@ -128,9 +130,29 @@ _EXPLICIT_REASON_REPLACE_RE = re.compile(
     r"(?:(?:退货|申请)?原因|理由)?(?:从[^，,。！？!?;；]{1,24})?"
     r"(?:改为|改成|换成|换为|变更为|修改为|更改为|改写成)|"
     r"(?:修改|更改|变更|换一下|改一下)(?:这次|本次|该)?(?:申请|退货原因|原因)|"
-    r"(?:请)?(?:按|按照|用|以)[^，,。！？!?;；]{1,24}"
+    r"(?:你|帮我)?(?:改下|换下)|"
+    r"(?:请)?(?:按|按照|用|以)(?!什么|啥|哪[个种项])[^，,。！？!?;；]{1,24}"
     r"(?:这个原因|作为(?:新的?)?(?:退货)?原因|办理|处理|申请|核对)|"
+    r"(?:还是|直接)(?:按|按照|用|以)(?!什么|啥|哪[个种项])[^，,。！？!?;；]{1,24}退(?:吧|货|掉)?|"
     r"(?:刚才的?|之前的?|原先的?)(?:退货)?(?:原因|理由)(?:说得?不准确|说错了|填错了|写错了)"
+)
+_EXPLICIT_REPLACE_TARGET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:还是|直接|请)?(?:按|按照|用|以)(?!什么|啥|哪[个种项])"
+        r"(?P<target>[^，,。！？!?;；]{1,24}?)"
+        r"(?:退(?:吧|货|掉)?|这个原因|作为(?:新的?)?(?:退货)?原因|办理|处理|申请|核对)"
+    ),
+    re.compile(
+        r"(?:改为|改成|换成|换为|变更为|修改为|更改为|改写成)(?!什么|啥|哪[个种项])"
+        r"(?P<target>[^，,。！？!?;；]{1,24}?)(?:退(?:吧|货|掉)?|吧|了|哈|啊|$|[，,。！？!?;；])"
+    ),
+)
+_INTERROGATIVE_TARGET_RE = re.compile(r"什么|啥|哪[个种项]")
+_PURE_CURRENT_REASON_INQUIRY_RE = re.compile(
+    r"(?:请说明|告诉我|问一?下|看看|查一?下)?(?:当前|现在|目前)[^，,。！？!?;；]{0,12}"
+    r"(?:按什么|是什么|用的?[啥什]么?|写的?[啥什]么?)(?:退货)?(?:原因|理由)|"
+    r"(?:你)?(?:现在|目前|当前)?(?:给我)?写的?[啥什]么?(?:退货)?(?:原因|理由)|"
+    r"(?:当前|目前|现在)(?:的)?(?:申请|退货)?(?:原因|理由)(?:是|为)?(?:什么|啥)"
 )
 _BENIGN_SEP_RE = re.compile(r"[\s,，、；;：:]")
 _SENTENCE_BREAK_CHARS = frozenset("。！？!?\r\n")
@@ -691,6 +713,35 @@ def _ground_descriptive_fact(field: str, raw_value: str, canonical_quote: str) -
     return canonical_quote
 
 
+def _extract_explicit_replace_reason(
+    latest_user: str, reason_quote: str = ""
+) -> tuple[str, str] | None:
+    """在明确修改原因句中逐字提取用户原话里的新原因与引用片段，严守无否定/无引号/不编造。"""
+    src = (latest_user or "").strip()
+    quote = (reason_quote or "").strip()
+    if (
+        not src
+        or _REASON_REPLACE_HARD_BLOCK_RE.search(src)
+        or _REASON_REPLACE_QUOTE_CHAR_RE.search(src)
+        or _PURE_CURRENT_REASON_INQUIRY_RE.search(src)
+    ):
+        return None
+    if quote:
+        segments = [
+            seg.strip() for seg in re.split(r"[：:，,。！？!?;；\s]+", quote) if seg.strip()
+        ]
+        if not segments or not any(_find_quote_in_text(seg, src) for seg in segments):
+            return None
+    for pattern in _EXPLICIT_REPLACE_TARGET_PATTERNS:
+        match = pattern.search(src)
+        if match is None:
+            continue
+        target = match.group("target").strip()
+        if target and not _INTERROGATIVE_TARGET_RE.search(target):
+            return target, match.group(0)[:500]
+    return None
+
+
 def _resolve_reason_update_quote(latest_user: str, reason: str, reason_quote: str) -> str | None:
     """校验本轮明确修改退货原因的原文依据，防止引用/否定误改，同时容忍模型省略中间字段。"""
     src = (latest_user or "").strip()
@@ -985,8 +1036,10 @@ def create_return_tool(
             and not new_issue
             and state.get("return_has_request")
             and effective_reason_update in {"uncertain", "keep"}
+            and effective_turn_kind != "progress"
             and not confirmation_attempt
             and _EXPLICIT_REASON_REPLACE_RE.search(latest_user)
+            and not _PURE_CURRENT_REASON_INQUIRY_RE.search(latest_user)
             and not _REASON_REPLACE_HARD_BLOCK_RE.search(latest_user)
             and not _REASON_REPLACE_QUOTE_CHAR_RE.search(latest_user)
         ):
@@ -1011,6 +1064,38 @@ def create_return_tool(
             ):
                 effective_reason_update = "replace"
                 effective_new_reason = candidate_reason
+            else:
+                extracted = _extract_explicit_replace_reason(latest_user, args.reason_quote)
+                if extracted is not None and extracted[0] != previous_reason:
+                    effective_reason_update = "replace"
+                    effective_new_reason = extracted[0]
+
+        # 在待确认状态下，纯询问当前退货原因/进度且无新事实、无改因意图时，
+        # 不应被模型保守传入的 reason_update="uncertain" 误打回 collecting 澄清态。
+        if (
+            latest
+            and not switching
+            and not new_issue
+            and state.get("return_stage") == "awaiting_confirmation"
+            and not state.get("return_reason_update_pending")
+            and not state.get("return_information_pending")
+            and effective_reason_update == "uncertain"
+            and not args.reported_facts
+            and not confirmation_attempt
+            and not _EXPLICIT_REASON_REPLACE_RE.search(latest_user)
+            and (
+                effective_turn_kind == "progress"
+                or _PURE_CURRENT_REASON_INQUIRY_RE.search(latest_user)
+            )
+        ):
+            effective_reason_update = "keep"
+            if effective_turn_kind != "progress" and _PURE_CURRENT_REASON_INQUIRY_RE.search(
+                latest_user
+            ):
+                effective_turn_kind = "progress"
+            fact_diagnostics.append(
+                {"field": "reason", "change": "kept_reason_on_progress_inquiry"}
+            )
 
         if (
             effective_reason_update == "keep"
@@ -1026,6 +1111,13 @@ def create_return_tool(
                 if latest
                 else None
             )
+            if latest and not resolved_reason_quote:
+                extracted = _extract_explicit_replace_reason(latest_user, args.reason_quote)
+                if extracted is not None and extracted[0] != previous_reason:
+                    effective_new_reason, resolved_reason_quote = extracted
+                    fact_diagnostics.append(
+                        {"field": "reason", "change": "grounded_replace_reason_to_utterance"}
+                    )
             if latest and resolved_reason_quote:
                 reason_event = {
                     "kind": "reason_update",
