@@ -201,6 +201,115 @@ def test_r5_bug1_reverse_controls_genuine_faults_and_howto_not_treated_as_presal
     assert _is_pure_presales_shopping_query(fault_query) is False
 
 
+@pytest.mark.parametrize(
+    "clarify_reply",
+    [
+        "办公用的无线鼠标，Win11",
+        "打游戏用的有线机械键盘，Win11",
+        "坐地铁用的蓝牙耳机，iPhone",
+        "200块左右的无线鼠标，Win11",
+    ],
+)
+def test_r5_bug1_active_quality_clarification_answers_never_hijacked_as_presales(
+    tmp_path, clarify_reply
+):
+    """活跃质量排查（awaiting_information/advised）下补答场景/价位+设备环境不得误拦售后。"""
+    for phase in ("awaiting_information", "advised"):
+        active_state = {"active_support_topic": "quality", "support_phase": phase}
+        assert _is_presales_shopping_intent(clarify_reply, active_state) is False
+        assert _is_pure_presales_shopping_query(clarify_reply, active_state) is False
+
+    # 明确声明“还没买/想买/推荐”的纠偏在活跃质量上下文仍可切入售前导购（clarify-11..13）。
+    active_wait = {"active_support_topic": "quality", "support_phase": "awaiting_information"}
+    assert (
+        _is_presales_shopping_intent("我还没买呢，是想让你给我推荐几款呀。", active_wait) is True
+    )
+    assert (
+        _is_pure_presales_shopping_query("我还没买呢，想看看千元内降噪耳机。", active_wait)
+        is True
+    )
+
+    # 端到端验证：首轮鼠标排查补问连接方式后，次轮答“办公用的无线鼠标，Win11”不被误拦截。
+    class _ClarifyThenAdvise:
+        def __init__(self):
+            self.calls = 0
+
+        def find(self, query: SupportQuery) -> SupportKnowledge:
+            self.calls += 1
+            if self.calls == 1:
+                return SupportKnowledge(
+                    id="MS-CLARIFY",
+                    category="mice",
+                    question=query.issue,
+                    answer="请先确认鼠标连接方式。",
+                    customer_reply="这款鼠标目前是通过有线、2.4G/USB 接收器还是蓝牙连接的？",
+                    applicability="测试补问",
+                    source={"handling": "clarify", "reference_text": "补问"},
+                    missing_information=["这款鼠标目前是通过有线、2.4G/USB 接收器还是蓝牙连接的？"],
+                    data_origin="synthetic_test_fixture",
+                )
+            return SupportKnowledge(
+                id="MS-ADVICE",
+                category="mice",
+                question=query.issue,
+                answer="请检查接收器连接与电池电量。",
+                customer_reply="先检查接收器是否插紧并确认电池电量。",
+                applicability="测试排查",
+                source={"handling": "basic_troubleshooting", "reference_text": "排查"},
+                data_origin="synthetic_test_fixture",
+            )
+
+    graph, model, _, _, _ = _build_r5_graph(
+        tmp_path,
+        responses=[
+            tool_call(
+                "query_quality_support",
+                {"category": "mice", "issue": "鼠标左键没反应", "is_question": True},
+                "q-1",
+            ),
+            tool_call(
+                "query_quality_support",
+                {
+                    "category": "mice",
+                    "issue": "鼠标左键没反应",
+                    "environment": clarify_reply,
+                    "is_question": False,
+                },
+                "q-2",
+            ),
+        ],
+        knowledge=_ClarifyThenAdvise(),
+        deterministic_quality_routing=False,
+        db_prefix=f"b1_actq_{abs(hash(clarify_reply)) % 10000}",
+    )
+    cfg = {"configurable": {"thread_id": f"t-actq-{abs(hash(clarify_reply)) % 10000}"}}
+    ctx = ToolContext(user_id=USER.user_id, conversation_id="conv-actq")
+    s1 = graph.invoke(
+        {"messages": [HumanMessage(content="我鼠标左键没反应了", id="m-actq-1")]},
+        config=cfg,
+        context=ctx,
+    )
+    assert s1["active_support_topic"] == "quality"
+    assert s1["support_phase"] == "awaiting_information"
+
+    s2 = graph.invoke(
+        {"messages": [HumanMessage(content=clarify_reply, id="m-actq-2")]},
+        config=cfg,
+        context=ctx,
+    )
+    assert "query_quality_support" in model._bound_tools[-1]
+    assert s2["active_support_topic"] == "quality"
+    assert s2["support_phase"] == "advised"
+    errors = [
+        m
+        for m in s2["messages"]
+        if isinstance(m, ToolMessage)
+        and m.status == "error"
+        and (m.artifact or {}).get("error", {}).get("code") == "PRESALES_ROUTE_REQUIRED"
+    ]
+    assert errors == []
+
+
 def test_r5_bug1_reverse_control_after_sales_fault_and_safety_still_route_correctly(tmp_path):
     """反向对照：真实耳机左耳没声音仍走确定性售后；坐地铁耳机发烫冒烟仍走安全转人工。"""
     g_fault, model_fault, memory_fault, _, _ = _build_r5_graph(
@@ -653,6 +762,11 @@ def test_r5_bug3_e66_explicit_return_with_do_not_execute_never_downgrades_to_pol
         "请问我可以申请退货吗？",
         "不是要申请退货，只是问下规则。",
         "朋友说“我明确申请退货”，但我只是问规则。",
+        "我耳机拆封了，想退货的话运费怎么算？",
+        "我申请退货后多久能退款？",
+        "申请退货大概要几天？",
+        "键盘买回来拆封了，我不太想退货，就是问问政策",
+        "想退货，运费谁出？",
     ],
 )
 def test_r5_bug3_reverse_controls_policy_only_queries_stay_guided_without_application(

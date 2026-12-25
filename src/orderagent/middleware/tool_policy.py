@@ -145,11 +145,35 @@ _ACTIVE_RETURN_CONTINUATION_RE = re.compile(
 )
 
 
-def _is_presales_shopping_intent(text: str) -> bool:
+_PRESALES_ACTIVE_QUALITY_OVERRIDE_RE = re.compile(
+    r"还没买|没买过|还没入手|"
+    r"想买|要买|打算买|准备买|求买|推荐|(?:想|要|打算|准备|求)入手|"
+    r"(?:想|要|打算|准备)换一?[个款把副只]|"
+    r"(?<!上次)(?<!之前)(?<!昨天)(?<!前天)(?<![刚新已曾])买(?![了的过回])一?[个款把副只]|"
+    r"(?:^|[，,。！？!?;；\s]|想|要|打算|准备|求)入(?![了的过回])一?[个款把副只]|"
+    r"(?:帮我|给我|帮忙)?找一?[个款把副只]|"
+    r"帮我挑|帮我选|给我选|挑一?[个款把副只]|选一?[款把副只]|挑选|选购|导购|种草|安利|求推|"
+    r"买哪[个款把副只]|哪款.{0,6}(?:好|合适|适合|值得)",
+    re.I,
+)
+
+
+def _is_active_quality_session(state: dict | None) -> bool:
+    """判断会话当前是否处于质量排查活跃上下文（待补问或已给排查建议）。"""
+    return bool(
+        state
+        and state.get("active_support_topic") == "quality"
+        and state.get("support_phase") in {"awaiting_information", "advised"}
+    )
+
+
+def _is_presales_shopping_intent(text: str, state: dict | None = None) -> bool:
     """保守识别购前选品意图，让含预算/特性偏好/场景的售前咨询走 recommend_products。"""
     src = (text or "").strip()
     if not src:
         return False
+    if _is_active_quality_session(state):
+        return bool(_PRESALES_ACTIVE_QUALITY_OVERRIDE_RE.search(src))
     if _PRESALES_SHOPPING_RE.search(src):
         return True
     if has_safety_risk_term(src) or _PRESALES_AFTER_SALES_OR_FAULT_RE.search(src):
@@ -166,12 +190,12 @@ def _is_presales_shopping_intent(text: str) -> bool:
     )
 
 
-def _is_pure_presales_shopping_query(text: str) -> bool:
+def _is_pure_presales_shopping_query(text: str, state: dict | None = None) -> bool:
     """识别零故障/零售后/零安全信号的纯售前选品提问，用于代码强制拦截误走 query_quality_support。"""
     src = (text or "").strip()
     if not src or has_safety_risk_term(src) or _PRESALES_AFTER_SALES_OR_FAULT_RE.search(src):
         return False
-    return _is_presales_shopping_intent(src)
+    return _is_presales_shopping_intent(src, state=state)
 
 
 def _is_active_return_supplement_turn(state: dict, text: str) -> bool:
@@ -1132,7 +1156,7 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
             if not last.id:
                 return None
             text = last.text.strip()
-            if _is_presales_shopping_intent(text) and not has_safety_risk_term(text):
+            if _is_presales_shopping_intent(text, state) and not has_safety_risk_term(text):
                 return None
             if _is_active_return_supplement_turn(state, text):
                 return None
@@ -1364,7 +1388,7 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
                     ]
                 elif (
                     "recommend_products" in allowed_tools
-                    and _is_pure_presales_shopping_query(latest_text)
+                    and _is_pure_presales_shopping_query(latest_text, state)
                 ):
                     tools = [
                         t
@@ -1423,7 +1447,7 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
                         "继续退货引导。"
                     ),
                 }
-            elif _is_pure_presales_shopping_query(latest_text):
+            elif _is_pure_presales_shopping_query(latest_text, request.state):
                 error = {
                     "code": "PRESALES_ROUTE_REQUIRED",
                     "message": (
