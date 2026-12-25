@@ -2,21 +2,71 @@ from langchain.tools import tool
 from langchain_core.tools import BaseTool
 
 from orderagent.repositories.product_recommender import (
+    _OPEN_PREF_RE,
+    _RE_EXCLUDE_PASSIVE_NC,
     _SOFT_SCENE_CONTEXT_RE,
+    _WEAR_STYLE_FEATURES,
+    FEATURE_QUERY_ALIASES,
     ProductRecommender,
+    _contains_term,
+    _extract_negated_wear_styles,
+    _mask_indifferent_connections,
+    _mask_indifferent_wear_styles,
 )
 from orderagent.repositories.product_repository import JsonProductRepository
 from orderagent.schemas.order_schema import ToolResult
 from orderagent.schemas.product_schema import PresalesRecommendQuery
 
 
+def _wear_keys_in_use_case(text: str) -> set[str]:
+    """返回单个 use_cases 词条中正向命中的佩戴方式集合（已排除被动隔音否定、任选与否定短语）。"""
+    lowered = _RE_EXCLUDE_PASSIVE_NC.sub(" ", text.casefold())
+    _, after_indiff = _mask_indifferent_wear_styles(lowered)
+    _, after_neg = _extract_negated_wear_styles(after_indiff)
+    return {
+        wear_key
+        for wear_key in _WEAR_STYLE_FEATURES
+        if any(_contains_term(after_neg, alias) for alias in FEATURE_QUERY_ALIASES[wear_key])
+    }
+
+
 def _normalize_presales_query(arguments: PresalesRecommendQuery) -> PresalesRecommendQuery:
-    """在工具入口清洗仅表场景的通勤/地铁词，防止调用方将其转化为多余的硬过滤条件。"""
+    """在工具入口清洗通勤背景、任选戴法/连接与冲突佩戴词条，防止模型将其转为多余硬过滤条件。"""
     if not arguments.use_cases:
         return arguments
-    cleaned_use_cases = [
-        uc for uc in arguments.use_cases if not _SOFT_SCENE_CONTEXT_RE.fullmatch(uc.strip())
-    ]
+    negated_wears_in_query: set[str] = set()
+    if arguments.query_text:
+        passive_masked_q = _RE_EXCLUDE_PASSIVE_NC.sub(" ", arguments.query_text.casefold())
+        _, masked_q = _mask_indifferent_wear_styles(passive_masked_q)
+        neg_list, _ = _extract_negated_wear_styles(masked_q)
+        negated_wears_in_query = set(neg_list)
+
+    cleaned_use_cases: list[str] = []
+    for uc in arguments.use_cases:
+        stripped = uc.strip()
+        if not stripped:
+            continue
+        if _SOFT_SCENE_CONTEXT_RE.fullmatch(stripped):
+            continue
+        lowered = stripped.casefold()
+        wear_indiff, wear_rem = _mask_indifferent_wear_styles(lowered)
+        conn_indiff, conn_rem = _mask_indifferent_connections(wear_rem)
+        if (wear_indiff or conn_indiff or _OPEN_PREF_RE.fullmatch(lowered)) and not conn_rem.strip(
+            " ，,。！？!?;；/、"
+        ):
+            continue
+        uc_wears = _wear_keys_in_use_case(stripped)
+        if uc_wears and uc_wears <= negated_wears_in_query:
+            continue
+        cleaned_use_cases.append(stripped)
+
+    # 若清洗后 use_cases 中仍同时存在多种互斥佩戴方式（如同时填了头戴式与入耳式），移除冲突佩戴词条
+    wear_union: set[str] = set()
+    for uc in cleaned_use_cases:
+        wear_union |= _wear_keys_in_use_case(uc)
+    if len(wear_union) >= 2:
+        cleaned_use_cases = [uc for uc in cleaned_use_cases if not _wear_keys_in_use_case(uc)]
+
     if cleaned_use_cases == arguments.use_cases:
         return arguments
     return arguments.model_copy(update={"use_cases": cleaned_use_cases})
@@ -37,9 +87,12 @@ class PresalesRecommendTool:
         "用户明确要求“主动降噪/ANC”或排除“被动隔音/光靠耳塞堵住声音的不算”时，"
         "use_cases必须填入“主动降噪”（禁止简写为“降噪”）并原样保留query_text，避免混入仅被动隔音款式。"
         "仅当用户明确要求入耳式/头戴式/压耳式或明确要求便携/轻巧时才在use_cases填入佩戴方式或便携；"
-        "禁止把“通勤/地铁/上下班”等使用场景转为“便携/轻巧”，"
+        "禁止把“上班/通勤/地铁/上下班”等使用场景转为“办公/人体工学”或“便携/轻巧”，"
+        "禁止把“头戴入耳都行/戴法不限/不是非要入耳，头戴也可以”等任选或不限表达同时填入“头戴式”和“入耳式”，"
+        "禁止把用户否定的佩戴方式（如“不要头戴的了”）填入use_cases（应原样保留query_text并仅填正向需求如“入耳式”），"
         "禁止把“光靠耳塞堵住声音的不算/被动隔音不算/别的都无所谓”中的“耳塞”误填为“入耳式”。"
-        "用户希望推荐几款、换副耳机或声明“别的都无所谓”时建议传limit=5以完整展示所有严格匹配款式。"
+        "改预算或放宽戴法的追问轮（如“八百以内哈，降噪还得有”“不限定戴法”）必须继续保留“主动降噪”，"
+        "用户希望推荐几款、换副耳机或声明“头戴入耳都行/戴法不限/别的都无所谓”时（含追问轮）建议传limit=5以完整展示所有严格匹配款式。"
         "严格遵循返回action：clarify时先按clarifying_question单轮澄清再筛选；"
         "recommend时仅依据matched_reasons、evidence_quotes和known_specs_summary推荐；"
         "耳机佩戴方式须严格遵循候选中的form_factor与form_factor_display，"

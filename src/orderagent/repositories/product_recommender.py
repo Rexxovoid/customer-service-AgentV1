@@ -265,7 +265,6 @@ FEATURE_QUERY_ALIASES: dict[str, tuple[str, ...]] = {
     ),
     "office_ergonomic": (
         "办公",
-        "上班",
         "打字",
         "码字",
         "写代码",
@@ -348,7 +347,20 @@ FEATURE_QUERY_ALIASES: dict[str, tuple[str, ...]] = {
         "microphone",
         "headset",
     ),
-    "in_ear": ("入耳", "入耳式", "耳塞", "豆豆耳机", "in-ear", "in ear", "in_ear", "earbud"),
+    "in_ear": (
+        "入耳",
+        "入耳式",
+        "耳塞",
+        "豆豆耳机",
+        "塞进耳朵",
+        "塞在耳朵",
+        "塞耳朵",
+        "塞耳",
+        "in-ear",
+        "in ear",
+        "in_ear",
+        "earbud",
+    ),
     "over_ear": (
         "头戴",
         "头戴式",
@@ -626,7 +638,7 @@ _RE_CNY_MAX = re.compile(
     r"(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz|键|小时|天|日|月|年|周|米|英尺|克|g|ms|款|个|只|台|把|副|对))|"
     r"(\d+(?:\.\d+)?)\s*(?:块钱|块|元|人民币|rmb|cny)\s*(?:以内|以下|内|封顶|打住|左右以内)?|"
     r"预算\s*(\d+(?:\.\d+)?)\s*(?:以内|以下|内|封顶|打住)?(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz))|"
-    r"(\d+(?:\.\d+)?)\s*(?:以内|以下|内)"
+    r"(\d+(?:\.\d+)?)\s*(?:以内|以下|内|封顶|打住)"
     r"(?!\s*(?:美元|美金|刀|usd|dpi|hz|mm|ghz|克|g|ms|小时|天|日|月|年|周|米|英尺|款|个|只|台|把|副|对))",
     re.I,
 )
@@ -638,17 +650,17 @@ _PASSIVE_EARPLUG_BLOCK_PHRASE = (
     r"(?:堵住?|闷住?|隔绝|挡住?|隔音|降噪)"
     r"(?:声音|噪音|噪声|外界声音|环境音)?|"
     r"(?:光|只|仅|纯|单纯)塞(?:进)?耳朵(?:堵住?|隔音)?(?:声音|噪音)?|"
-    r"(?:被动(?:降噪|隔音|消噪)|(?:物理|单纯|纯|普通|仅)隔音)(?:的?(?:耳塞|耳机))?)"
+    r"(?:被动(?:降噪|隔音|消噪)|(?:物理|单纯|纯|普通|仅|光|只)隔音)(?:的?(?:耳塞|耳机))?)"
 )
 
 _RE_EXCLUDE_PASSIVE_NC = re.compile(
     r"(?:不要|别推荐|别给我推荐|别给我推|别推|不推荐|不想买|不想要|不用|不接受|"
     r"排除|避开|去掉|剔除|拒绝|非|不是)"
-    r"(?:那种|这种)?(?:只(?:有|是)|仅(?:有|是)?|纯|单纯)?"
+    r"(?:那种|这种)?(?:只(?:有|是)?|仅(?:有|是)?|光(?:有|是)?|纯|单纯)?"
     rf"(?:{_PASSIVE_EARPLUG_BLOCK_PHRASE}"
     r"|passive[\s_-]*noise[\s_-]*cancel(?:l)?(?:ing|ation)|passive[\s_-]*isolat(?:ing|ion)"
     r"|sound[\s_-]*isolat(?:ing|ion))的?|"
-    rf"(?:只(?:有|是)|仅)?{_PASSIVE_EARPLUG_BLOCK_PHRASE}"
+    rf"(?:只(?:有|是)?|仅(?:有|是)?|光(?:有|是)?)?{_PASSIVE_EARPLUG_BLOCK_PHRASE}"
     r"(?:的)?(?:那种)?(?:不要|别推荐|别推|不行|排除|不算数?|不考虑|不接受|别算)|"
     r"(?:没有|无|非|不带|不支持)主动(?:降噪|消噪)的?"
     r"(?:不要|别推荐|别推|不行|排除|不算数?|不考虑|不接受|别算)|"
@@ -659,34 +671,44 @@ _RE_EXCLUDE_PASSIVE_NC = re.compile(
 )
 
 _RE_MANDATORY_ACTIVE_NC = re.compile(
-    r"(?:必须|一定|非得|务必|(?<!记)(?<!觉)得)(?:要|有|带|支持|具备)?"
+    r"(?:(?<!不)(?:必须|一定|非得|务必)|(?<!记)(?<!觉)(?<!不)得)(?:要|有|带|支持|具备|是)?(?:真正?的?)?"
     r"(?:主动降噪|主动消噪|(?<![a-z0-9])anc(?![a-z0-9]))|"
+    r"(?:要|想买|买|选|挑)?(?:真正?的)(?:主动降噪|主动消噪|(?<![a-z0-9])anc(?![a-z0-9]))|"
+    r"(?<![不非没无])真(?:主动降噪|主动消噪)|"
     r"(?:主动降噪|主动消噪|(?<![a-z0-9])anc(?![a-z0-9]))(?:是)?(?:必须|刚需|底线|不能少|必不可少)",
     re.I,
 )
 
-# 仅描述使用场景而非便携/佩戴硬约束的口语词（避免误转为 portable 或未记载特性）。
+# 仅描述使用场景或戴法/连接不限的口语词（避免误转为 portable/office_ergonomic 或未记载特性）。
 _SOFT_SCENE_CONTEXT_RE = re.compile(
-    r"^(?:日常)?(?:(?:坐|乘|搭)?(?:地铁|公交|高铁|火车|通勤)|"
-    r"通勤(?:地铁|听歌|使用|用)?|地铁(?:通勤|使用|用)?|上下班(?:通勤|路上)?|"
-    r"日常(?:听歌|使用|用)?|听歌(?:通勤)?|commut(?:e|ing)|subway|metro)(?:使用|用|场景|环境)?$",
+    r"^(?:日常)?(?:(?:坐|乘|搭|挤)?(?:地铁|公交|高铁|火车|通勤)|"
+    r"通勤(?:地铁|听歌|使用|用)?|地铁(?:通勤|使用|用)?|"
+    r"上下班(?:挤地铁|地铁|通勤|路上|使用|用)?|"
+    r"上班(?:挤地铁|地铁|通勤|路上|听歌|使用|用)?|"
+    r"日常(?:听歌|使用|用)?|听歌(?:通勤)?|"
+    r"(?:佩戴方式|佩戴|戴法|连接方式)(?:都)?(?:不限|不限定|无所谓|不挑|都行|都可以)|"
+    r"(?:不限|不限定)(?:佩戴方式|佩戴|戴法|连接方式)|"
+    r"commut(?:e|ing)|subway|metro)(?:使用|用|场景|环境)?$",
     re.I,
 )
 _COMMUTE_SCENE_RE = re.compile(
-    r"通勤|地铁|坐车|上下班|公交|高铁|(?<![a-z0-9])(?:commut(?:e|ing)|subway|metro)(?![a-z0-9])",
+    r"通勤|地铁|坐车|上下班|上班(?:地铁|通勤|路上|挤地铁|坐车|听歌)|公交|高铁|"
+    r"(?<![a-z0-9])(?:commut(?:e|ing)|subway|metro)(?![a-z0-9])",
     re.I,
 )
 _OPEN_PREF_RE = re.compile(
-    r"(?:别的|其他|其它|其余|佩戴方式|形态|款式|外观)(?:都)?(?:无所谓|不挑|都可以|都行|随意|随便)|"
-    r"入耳(?:式)?(?:和|或|还是)?头戴(?:式)?都(?:行|可以)|"
-    r"头戴(?:式)?(?:和|或|还是)?入耳(?:式)?都(?:行|可以)",
+    r"(?:别的|其他|其它|其余|佩戴方式|佩戴|戴法|形态|款式|外观)(?:都)?(?:无所谓|不挑|都可以|都行|随意|随便|不限|不限定|没啥要求|没要求|无要求)|"
+    r"(?:不限|不限定|无所谓|不挑)(?:佩戴方式|佩戴|戴法|形态|款式)|"
+    r"入耳(?:式)?(?:和|或|或者|还是|与|跟|/|、|,|，)?头戴(?:式)?都(?:行|可以|能接受|无所谓)|"
+    r"头戴(?:式)?(?:和|或|或者|还是|与|跟|/|、|,|，)?入耳(?:式)?都(?:行|可以|能接受|无所谓)",
     re.I,
 )
 _WEAR_STYLE_FEATURES: tuple[str, ...] = ("in_ear", "over_ear", "on_ear")
 
 _RE_NEGATED_ACTIVE_NC = re.compile(
-    r"(?:不要|别推荐|别给我推荐|不需要|不想买|排除|非|不是|没有|无)"
-    r"(?:带|支持|具备)?(?:主动降噪|主动消噪|anc|active[\s_-]*noise[\s_-]*cancel)|"
+    r"(?:不要|别推荐|别给我推荐|不需要|不想买|排除|非|不是|没有|无|"
+    r"不一定(?:非)?要|不必(?:非)?要|不必须|不用(?:非要|非得|一定)?)"
+    r"(?:带|支持|具备|是)?(?:真正?的?)?(?:主动降噪|主动消噪|anc|active[\s_-]*noise[\s_-]*cancel)|"
     r"(?<![a-z0-9])(?:no|not|without|exclude|avoid)\s+"
     r"(?:anc|active[\s_-]*noise[\s_-]*cancel(?:l)?(?:ing|ation))(?![a-z0-9])",
     re.I,
@@ -707,6 +729,11 @@ _CN_NUM_DIGITS: dict[str, int] = {
     "九": 9,
 }
 _CN_NUM_UNITS: dict[str, int] = {"十": 10, "百": 100, "千": 1000, "万": 10000}
+_RE_K_BUDGET_NUM = re.compile(
+    r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*k"
+    r"(?=\s*(?:块钱|块|元|人民币|rmb|cny|以内|以下|内|以上|起|左右|上下|封顶|打住))",
+    re.I,
+)
 _RE_CN_BUDGET_SHORTHAND = re.compile(
     r"(?<![零〇一二两三四五六七八九十百千万\d])(千|百)(?=\s*元\s*(?:以内|以下|内|左右|上下|封顶|打住))"
 )
@@ -770,6 +797,10 @@ def _parse_chinese_int(token: str) -> int | None:
 def _normalize_chinese_budget_numbers(text: str) -> str:
     """仅将紧邻预算/币种词的明确中文数字（如“一千块打住”“别超一千”“千元内”）归一化为阿拉伯数字。"""
 
+    def replace_k_budget(match: re.Match[str]) -> str:
+        val = float(match.group(1)) * 1000
+        return str(int(val)) if val.is_integer() else f"{val:g}"
+
     def replace_shorthand(match: re.Match[str]) -> str:
         return "1000" if match.group(1) == "千" else "100"
 
@@ -781,7 +812,8 @@ def _normalize_chinese_budget_numbers(text: str) -> str:
         val = _parse_chinese_int(match.group(2))
         return f"{match.group(1)}{val}" if val is not None else match.group(0)
 
-    normalized = _RE_CN_BUDGET_SHORTHAND.sub(replace_shorthand, text)
+    normalized = _RE_K_BUDGET_NUM.sub(replace_k_budget, text)
+    normalized = _RE_CN_BUDGET_SHORTHAND.sub(replace_shorthand, normalized)
     normalized = _RE_CN_BUDGET_NUM.sub(replace_num, normalized)
     return _RE_CN_BUDGET_PREFIX_NUM.sub(replace_prefixed, normalized)
 
@@ -914,7 +946,9 @@ class ParsedPresalesConstraints:
     connections: tuple[str, ...] = ()
     excluded_connections: tuple[str, ...] = ()
     features: tuple[str, ...] = ()
+    excluded_features: tuple[str, ...] = ()
     exclude_non_anc: bool = False
+    open_preference: bool = False
     spec_traits: tuple[str, ...] = ()
     raw_unmatched_use_cases: tuple[str, ...] = ()
     min_budget_usd: float | None = None
@@ -934,6 +968,7 @@ class ParsedPresalesConstraints:
             or self.connections
             or self.excluded_connections
             or self.features
+            or self.excluded_features
             or self.min_budget_usd is not None
             or self.max_budget_usd is not None
             or self.model_hint
@@ -1169,8 +1204,23 @@ def _parse_category(
                 return None, unsupported
         if any(
             _contains_term(lowered, cue)
-            for cue in ("入耳式", "头戴式", "压耳式", "主动降噪", "主动消噪", "anc")
-        ):
+            for cue in (
+                "入耳式",
+                "入耳",
+                "头戴式",
+                "头戴",
+                "压耳式",
+                "压耳",
+                "塞耳朵",
+                "塞进耳朵",
+                "戴法不限",
+                "不限定戴法",
+                "佩戴方式不限",
+                "主动降噪",
+                "主动消噪",
+                "anc",
+            )
+        ) or _RE_EXCLUDE_PASSIVE_NC.search(lowered):
             return "headphones", None
     return None, None
 
@@ -1366,6 +1416,189 @@ def _extract_negated_connections(text: str) -> tuple[list[str], str]:
     return excluded, _mask_spans(masked, post_spans)
 
 
+def _build_wear_and_indifferent_patterns() -> tuple[
+    tuple[re.Pattern[str], ...],
+    tuple[re.Pattern[str], ...],
+    re.Pattern[str],
+    re.Pattern[str],
+    re.Pattern[str],
+    dict[str, str],
+]:
+    wear_entries: list[tuple[str, str]] = []
+    for wear_key in _WEAR_STYLE_FEATURES:
+        for alias in FEATURE_QUERY_ALIASES[wear_key]:
+            wear_entries.append((alias.casefold(), wear_key))
+    wear_entries.sort(key=lambda item: (-len(item[0]), item[0]))
+
+    alias_to_wear: dict[str, str] = {}
+    wear_pieces: list[str] = []
+    for alias_cf, wear_key in wear_entries:
+        if alias_cf not in alias_to_wear:
+            alias_to_wear[alias_cf] = wear_key
+            wear_pieces.append(_alias_regex_piece(alias_cf))
+
+    wear_unit = rf"(?:{'|'.join(wear_pieces)})"
+    wear_unit_re = re.compile(wear_unit, re.I)
+    wear_item = rf"{wear_unit}(?:式|耳机|的|里?的)?"
+    wear_list = rf"{wear_unit}(?:{_NEG_LIST_SEP_STRICT_RE_PART}{wear_unit})*"
+
+    indiff_suffix = (
+        r"(?:都|全|皆|两者|两种|统统|也)?"
+        r"(?:行|可以|可|成|能接受|都能接受|无所谓|不挑|不限|不限定|随便|随意|没问题|"
+        r"(?<![a-z0-9])(?:ok|fine|either)(?![a-z0-9]))"
+    )
+    either_sep = r"(?:\s*(?:和|与|跟|或|或者|还是|/|、|,|，|\bor\b|\band\b)\s*|\s*)"
+
+    wear_indiff_patterns = (
+        # 1) 两种及以上互斥佩戴方式 + 任选/无所谓后缀（如“头戴入耳都行”“头戴/入耳都行”）
+        re.compile(
+            rf"{wear_item}(?:{either_sep}{wear_item})+\s*{indiff_suffix}[哈呀啊呢哦吧]?",
+            re.I,
+        ),
+        # 2) 英文 either X or Y
+        re.compile(
+            rf"(?<![a-z0-9])either\s+{wear_unit}\s+or\s+{wear_unit}(?![a-z0-9])",
+            re.I,
+        ),
+        # 3) 分句并列任选（如“头戴也行，入耳也可以”）
+        re.compile(
+            rf"{wear_item}[^，,。！？!?;；]{{0,4}}(?:也|都)(?:行|可以|能接受|无所谓|没问题)"
+            rf"[，,、；;\s]+[^，,。！？!?;；]{{0,6}}{wear_item}[^，,。！？!?;；]{{0,4}}"
+            r"(?:也|都)(?:行|可以|能接受|无所谓|没问题)[哈呀啊呢哦吧]?",
+            re.I,
+        ),
+        # 4) 放宽非必须表述（如“不是说非要入耳哈”“不一定要头戴”“不限于入耳”）
+        re.compile(
+            r"(?:不是(?:说)?(?:非要|一定要|必须|只能|只看|只选)|不一定(?:非)?要|"
+            r"不必(?:非)?要|不用(?:非要|非得|一定)|没说(?:非要|一定)|不限于|不局限于|不光要?)"
+            rf"\s*(?:戴|选|买|看|是)?\s*{wear_item}[哈呀啊呢哦吧]?",
+            re.I,
+        ),
+        # 5) 追加可选项（如“头戴的也可以”“入耳也行”，注意不含表唯一正向选择的“就行”）
+        re.compile(
+            rf"{wear_item}(?:也|同样|一样)(?:行|可以|能接受|没问题|成)[哈呀啊呢哦吧]?",
+            re.I,
+        ),
+        # 6) 泛化不限戴法表述（如“戴法不限”“佩戴方式不限”“不限定戴法”）
+        re.compile(
+            r"(?:(?:佩戴(?:方式)?|戴法|形态|款式)(?:都)?(?:不限|不限定|无所谓|不挑|都可以|都行|随意|随便|没要求|无要求)|"
+            r"(?:不限|不限定|无所谓|不挑)(?:佩戴(?:方式)?|戴法|形态|款式)|"
+            r"(?:什么|啥|哪种|哪一种)(?:佩戴(?:方式)?|戴法)(?:都)?(?:行|可以|无所谓|不挑))",
+            re.I,
+        ),
+    )
+
+    conn_item = rf"{_RE_CONN_UNIT.pattern}(?:连接|方式|模式|接口)?(?:的)?"
+    conn_indiff_patterns = (
+        re.compile(
+            rf"{conn_item}(?:{either_sep}{conn_item})+\s*{indiff_suffix}[哈呀啊呢哦吧]?",
+            re.I,
+        ),
+        re.compile(
+            rf"(?<![a-z0-9])either\s+{_RE_CONN_UNIT.pattern}\s+or\s+{_RE_CONN_UNIT.pattern}(?![a-z0-9])",
+            re.I,
+        ),
+        re.compile(
+            r"(?:不是(?:说)?(?:非要|一定要|必须|只能)|不一定(?:非)?要|"
+            r"不必(?:非)?要|不用(?:非要|非得|一定)|不限于)"
+            rf"\s*{conn_item}[哈呀啊呢哦吧]?",
+            re.I,
+        ),
+        re.compile(
+            rf"{conn_item}(?:也|同样|一样)(?:行|可以|能接受|没问题|成)[哈呀啊呢哦吧]?",
+            re.I,
+        ),
+        re.compile(
+            r"(?:连接(?:方式)?(?:都)?(?:不限|不限定|无所谓|不挑|都可以|都行|随意|随便)|"
+            r"(?:不限|不限定|无所谓|不挑)连接(?:方式)?)",
+            re.I,
+        ),
+    )
+
+    wear_neg_prefix = re.compile(
+        rf"(?:{_NEG_PREFIX_RE_PART}|不(?:想|喜欢)?戴)\s*(?P<wears>{wear_list})"
+        r"(?:式|耳机|的|里?的|了|哈|呀|啊)*",
+        re.I,
+    )
+    wear_neg_post = re.compile(
+        rf"(?P<wears>{wear_list})(?:式|耳机|的)?\s*(?:{_NEG_POST_TRIGGER_RE_PART}|不戴)",
+        re.I,
+    )
+
+    return (
+        wear_indiff_patterns,
+        conn_indiff_patterns,
+        wear_neg_prefix,
+        wear_neg_post,
+        wear_unit_re,
+        alias_to_wear,
+    )
+
+
+(
+    _RE_WEAR_INDIFF_PATTERNS,
+    _RE_CONN_INDIFF_PATTERNS,
+    _RE_WEAR_NEG_PREFIX,
+    _RE_WEAR_NEG_POST,
+    _RE_WEAR_UNIT,
+    _WEAR_ALIAS_TO_KEY,
+) = _build_wear_and_indifferent_patterns()
+
+
+def _mask_indifferent_wear_styles(text: str) -> tuple[bool, str]:
+    """在佩戴方式抽取前掩码“头戴入耳都行/戴法不限/不是非要入耳，头戴也可以”等任选或不限短语。"""
+    if not text:
+        return False, text
+    masked = text
+    matched = False
+    for pattern in _RE_WEAR_INDIFF_PATTERNS:
+        spans = [m.span() for m in pattern.finditer(masked)]
+        if spans:
+            matched = True
+            masked = _mask_spans(masked, spans)
+    return matched, masked
+
+
+def _mask_indifferent_connections(text: str) -> tuple[bool, str]:
+    """在连接方式抽取前掩码“有线无线都行/有线或蓝牙都可以/连接方式不限”等任选或不限短语。"""
+    if not text:
+        return False, text
+    masked = text
+    matched = False
+    for pattern in _RE_CONN_INDIFF_PATTERNS:
+        spans = [m.span() for m in pattern.finditer(masked)]
+        if spans:
+            matched = True
+            masked = _mask_spans(masked, spans)
+    return matched, masked
+
+
+def _extract_negated_wear_styles(text: str) -> tuple[list[str], str]:
+    """在正向佩戴方式抽取前先抽取否定佩戴表达（如“不要头戴的了”）并掩码，防止反向泄漏为正向过滤。"""
+    if not text:
+        return [], text
+    excluded: list[str] = []
+    spans: list[tuple[int, int]] = []
+
+    def collect_wears(chunk: str) -> None:
+        for wm in _RE_WEAR_UNIT.finditer(chunk):
+            wear_key = _WEAR_ALIAS_TO_KEY.get(wm.group(0).casefold())
+            if wear_key:
+                _append_unique(excluded, wear_key)
+
+    for match in _RE_WEAR_NEG_PREFIX.finditer(text):
+        collect_wears(match.group("wears"))
+        spans.append(match.span())
+
+    masked = _mask_spans(text, spans)
+    post_spans: list[tuple[int, int]] = []
+    for match in _RE_WEAR_NEG_POST.finditer(masked):
+        collect_wears(match.group("wears"))
+        post_spans.append(match.span())
+
+    return excluded, _mask_spans(masked, post_spans)
+
+
 def _parse_brand(
     explicit_brand: str | None,
     query_text: str | None,
@@ -1421,8 +1654,9 @@ def _parse_budget_from_text(
         usd_min = round(float(next(x for x in m_min_usd.groups() if x is not None)), 2)
         usd_remaining = query_text[: m_min_usd.start()] + " " + query_text[m_min_usd.end() :]
 
-    m_max_usd = _RE_USD_MAX.search(usd_remaining)
-    if m_max_usd:
+    usd_max_matches = list(_RE_USD_MAX.finditer(usd_remaining))
+    if usd_max_matches:
+        m_max_usd = usd_max_matches[-1]
         usd_max = round(float(next(x for x in m_max_usd.groups() if x is not None)), 2)
 
     if usd_min is not None or usd_max is not None:
@@ -1467,8 +1701,9 @@ def _parse_budget_from_text(
         cny_min = round(val_cny / CNY_TO_USD_REFERENCE_RATE, 2)
         cny_remaining = query_text[: m_min_cny.start()] + " " + query_text[m_min_cny.end() :]
 
-    m_max_cny = _RE_CNY_MAX.search(cny_remaining)
-    if m_max_cny:
+    cny_max_matches = list(_RE_CNY_MAX.finditer(cny_remaining))
+    if cny_max_matches:
+        m_max_cny = cny_max_matches[-1]
         val_cny = float(next(x for x in m_max_cny.groups() if x is not None))
         cny_max = round(val_cny / CNY_TO_USD_REFERENCE_RATE, 2)
 
@@ -1548,12 +1783,17 @@ def parse_presales_constraints(
         brand_key, brand_display = None, None
 
     connections: list[str] = []
+    text_connections: set[str] = set()
     excluded_connections: list[str] = []
     text_excluded_connections: set[str] = set()
     features: list[str] = []
+    excluded_features: list[str] = []
+    text_excluded_features: set[str] = set()
     use_case_features: set[str] = set()
     text_features: set[str] = set()
     exclude_non_anc = False
+    wear_style_open = False
+    connection_open = False
     spec_traits: list[str] = []
     raw_unmatched_use_cases: list[str] = []
 
@@ -1561,6 +1801,11 @@ def parse_presales_constraints(
         _append_unique(excluded_connections, conn_key)
         if from_text:
             text_excluded_connections.add(conn_key)
+
+    def add_excluded_feature(feat_key: str, *, from_text: bool = False) -> None:
+        _append_unique(excluded_features, feat_key)
+        if from_text:
+            text_excluded_features.add(feat_key)
 
     # 先解析显式 excluded_connections 列表
     for raw_ex_conn in query.excluded_connections:
@@ -1577,7 +1822,7 @@ def parse_presales_constraints(
     def absorb_text(
         text: str, *, record_unmatched: bool = False, from_query_text: bool = False
     ) -> None:
-        nonlocal exclude_non_anc
+        nonlocal exclude_non_anc, wear_style_open, connection_open
         lowered = text.casefold()
         matched_any = False
 
@@ -1589,9 +1834,13 @@ def parse_presales_constraints(
                     add_excluded_brand(key, display, from_text=True)
                 matched_any = True
 
-        # 先剥离"无线充电"等复合词，再抽取否定连接方式并掩码，最后抽取正向连接方式
+        # 先剥离"无线充电"等复合词与任选连接短语，再抽取否定连接方式并掩码，最后抽取正向连接方式
         conn_text = re.sub(r"无线充电|wireless\s+charging", " ", lowered, flags=re.I)
-        neg_conns, positive_conn_text = _extract_negated_connections(conn_text)
+        conn_indiff, conn_after_indiff = _mask_indifferent_connections(conn_text)
+        if conn_indiff:
+            connection_open = True
+            matched_any = True
+        neg_conns, positive_conn_text = _extract_negated_connections(conn_after_indiff)
         if neg_conns:
             for conn_key in neg_conns:
                 add_excluded_connection(conn_key, from_text=True)
@@ -1600,10 +1849,12 @@ def parse_presales_constraints(
         for conn_key, aliases in CONNECTION_ALIASES.items():
             if any(_contains_term(positive_conn_text, alias) for alias in aliases):
                 _append_unique(connections, conn_key)
+                if from_query_text:
+                    text_connections.add(conn_key)
                 matched_any = True
 
-        # 先识别并掩码“不要被动隔音/光靠耳塞堵住声音的不算”等排他表达，
-        # 既升级为主动降噪硬要求，又避免短语中的“耳塞”被后续误识别为入耳式佩戴约束。
+        # Step 0: 先识别并掩码“不要被动隔音/光靠耳塞堵住声音的不算/不要光隔音的”等排他表达，
+        # 既升级为主动降噪硬要求，又避免短语中的“耳塞/塞耳朵”被后续误识别为入耳式或否定入耳式。
         feat_text = lowered
         if _RE_EXCLUDE_PASSIVE_NC.search(feat_text):
             feat_text = _RE_EXCLUDE_PASSIVE_NC.sub(" ", feat_text)
@@ -1616,10 +1867,23 @@ def parse_presales_constraints(
                 use_case_features.add("active_noise_cancelling")
             matched_any = True
 
+        # Step 1: 掩码任选/不限佩戴方式短语（如“头戴入耳都行”“戴法不限”“不是非要入耳，头戴也可以”）
+        wear_indiff, feat_text = _mask_indifferent_wear_styles(feat_text)
+        if wear_indiff:
+            wear_style_open = True
+            matched_any = True
+
+        # Step 2: 在正向佩戴方式提取前抽取否定佩戴方式（如“不要头戴的了”）并掩码
+        neg_wears, feat_text = _extract_negated_wear_styles(feat_text)
+        if neg_wears:
+            for wear_key in neg_wears:
+                add_excluded_feature(wear_key, from_text=True)
+            matched_any = True
+
         if _RE_MANDATORY_ACTIVE_NC.search(_RE_NEGATED_ACTIVE_NC.sub(" ", feat_text)):
             exclude_non_anc = True
 
-        # 先检查主动降噪再检查通用降噪
+        # Step 3: 先检查主动降噪再检查通用降噪及各正向特性
         for feat_key, aliases in FEATURE_QUERY_ALIASES.items():
             if any(_contains_term(feat_text, alias) for alias in aliases):
                 _append_unique(features, feat_key)
@@ -1641,7 +1905,11 @@ def parse_presales_constraints(
 
         if record_unmatched and not matched_any:
             stripped_uc = text.strip()
-            if stripped_uc and not _SOFT_SCENE_CONTEXT_RE.fullmatch(stripped_uc):
+            if (
+                stripped_uc
+                and not _SOFT_SCENE_CONTEXT_RE.fullmatch(stripped_uc)
+                and not _OPEN_PREF_RE.search(stripped_uc)
+            ):
                 _append_unique(raw_unmatched_use_cases, stripped_uc)
         elif from_query_text:
             pass
@@ -1653,19 +1921,35 @@ def parse_presales_constraints(
     if query.query_text:
         absorb_text(query.query_text, record_unmatched=False, from_query_text=True)
 
-    # 纠偏：若用户原话仅提到通勤/地铁、否定耳塞被动隔音或声明“别的都无所谓”且未主动要求
-    # 佩戴方式或便携，则剔除由调用方误填入 use_cases 的 in_ear/over_ear/on_ear/portable 硬约束。
+    # 纠偏：若原文或参数明确否定了某佩戴方式（如“不要头戴的了”），绝不保留在正向 features 中
+    if text_excluded_features:
+        features = [f for f in features if f not in text_excluded_features]
+
+    # 纠偏：若用户原话为上班/通勤/地铁、否定被动隔音或声明戴法不限/头戴入耳都行，
+    # 且未主动要求对应约束，则剔除调用方误填入 use_cases 的佩戴、便携或办公人体工学硬约束。
+    has_open_pref = wear_style_open or connection_open
     if query.query_text:
         q_lower = query.query_text.casefold()
         has_passive_disclaimer = bool(_RE_EXCLUDE_PASSIVE_NC.search(q_lower))
         has_commute_scene = bool(_COMMUTE_SCENE_RE.search(q_lower))
-        has_open_pref = bool(_OPEN_PREF_RE.search(q_lower))
+        has_open_pref = has_open_pref or bool(_OPEN_PREF_RE.search(q_lower))
         if (
             "portable" in use_case_features
             and "portable" not in text_features
             and (has_commute_scene or has_open_pref)
         ):
             features = [f for f in features if f != "portable"]
+        if (
+            "office_ergonomic" in use_case_features
+            and "office_ergonomic" not in text_features
+            and (
+                has_commute_scene
+                or has_open_pref
+                or "上班" in q_lower
+                or category == "headphones"
+            )
+        ):
+            features = [f for f in features if f != "office_ergonomic"]
         if (
             "in_ear" in use_case_features
             and "in_ear" not in text_features
@@ -1678,6 +1962,20 @@ def parse_presales_constraints(
                 for f in features
                 if f not in _WEAR_STYLE_FEATURES or f in text_features
             ]
+        if connection_open:
+            connections = [c for c in connections if c in text_connections]
+    else:
+        if wear_style_open:
+            features = [f for f in features if f not in _WEAR_STYLE_FEATURES]
+        if connection_open:
+            connections = []
+
+    # 物理互斥纠偏：单款耳机不可能同时属于两种佩戴方式（如 over_ear + in_ear）；
+    # 若上游在追问轮仍同时传入多项互斥佩戴方式，视为任选偏好而非必选交集。
+    wear_feats_in_query = [f for f in features if f in _WEAR_STYLE_FEATURES]
+    if len(wear_feats_in_query) >= 2:
+        features = [f for f in features if f not in _WEAR_STYLE_FEATURES]
+        has_open_pref = True
 
     # 若原文已明确否定某连接方式（如“别给我推荐无线的”），剔除误入正向列表的同连接方式
     if text_excluded_connections:
@@ -1767,6 +2065,8 @@ def parse_presales_constraints(
         applied["excluded_connections"] = list(excluded_connections)
     if features:
         applied["features"] = list(features)
+    if excluded_features:
+        applied["excluded_features"] = list(excluded_features)
     if exclude_non_anc:
         applied["exclude_non_anc"] = True
     if spec_traits:
@@ -1790,7 +2090,9 @@ def parse_presales_constraints(
         connections=tuple(connections),
         excluded_connections=tuple(excluded_connections),
         features=tuple(features),
+        excluded_features=tuple(excluded_features),
         exclude_non_anc=exclude_non_anc,
+        open_preference=has_open_pref,
         spec_traits=tuple(spec_traits),
         raw_unmatched_use_cases=tuple(raw_unmatched_use_cases),
         min_budget_usd=min_usd,
@@ -2133,7 +2435,7 @@ class ProductRecommender:
     def _violates_hard_exclusions(
         self, item: IndexedProduct, constraints: ParsedPresalesConstraints
     ) -> bool:
-        """品牌、连接方式排除及明确拒绝非主动降噪属于硬约束，严格筛选与放宽兜底均不得违反。"""
+        """品牌、连接方式、佩戴方式排除及明确拒绝非主动降噪属于硬约束，严格筛选与放宽兜底均不得违反。"""
         if constraints.excluded_brand_keys and item.brand_key in constraints.excluded_brand_keys:
             return True
         if constraints.excluded_connections:
@@ -2142,6 +2444,16 @@ class ProductRecommender:
                 return True
             if any(conn in item.connection_types for conn in constraints.excluded_connections):
                 return True
+        if constraints.excluded_features:
+            for ex_feat in constraints.excluded_features:
+                if ex_feat in item.features:
+                    return True
+                if (
+                    ex_feat in _WEAR_STYLE_FEATURES
+                    and item.product.category == "headphones"
+                    and item.form_factor is None
+                ):
+                    return True
         if constraints.exclude_non_anc and "active_noise_cancelling" not in item.features:
             return True
         return False
@@ -2292,6 +2604,11 @@ class ProductRecommender:
                 CONNECTION_LABELS[c] for c in constraints.excluded_connections
             )
             reasons.append(f"已排除连接方式：{excluded_conn_labels}")
+        if constraints.excluded_features:
+            excluded_feat_labels = "、".join(
+                FEATURE_LABELS[f] for f in constraints.excluded_features
+            )
+            reasons.append(f"已排除特性：{excluded_feat_labels}")
 
         for feat in constraints.features:
             if feat in item.features:
@@ -2423,6 +2740,15 @@ class ProductRecommender:
             unmet.append(
                 f"连接方式条件冲突：同时要求并排除了「{'、'.join(conflict_conns)}」，已严格执行排除规则"
             )
+        conflict_feats = [
+            FEATURE_LABELS[f]
+            for f in constraints.features
+            if f in constraints.excluded_features
+        ]
+        if conflict_feats:
+            unmet.append(
+                f"特性条件冲突：同时要求并排除了「{'、'.join(conflict_feats)}」，已严格执行排除规则"
+            )
 
         if cat_pool and not eligible_pool:
             ex_parts: list[str] = []
@@ -2432,6 +2758,12 @@ class ProductRecommender:
                 ex_parts.append(
                     "连接方式「"
                     + "、".join(CONNECTION_LABELS[c] for c in constraints.excluded_connections)
+                    + "」"
+                )
+            if constraints.excluded_features:
+                ex_parts.append(
+                    "特性「"
+                    + "、".join(FEATURE_LABELS[f] for f in constraints.excluded_features)
                     + "」"
                 )
             if constraints.exclude_non_anc:
@@ -2503,6 +2835,11 @@ class ProductRecommender:
                 )
             for feat in constraints.features:
                 parts.append(f"特性={FEATURE_LABELS[feat]}")
+            if constraints.excluded_features:
+                parts.append(
+                    "排除特性="
+                    + "、".join(FEATURE_LABELS[f] for f in constraints.excluded_features)
+                )
             if constraints.min_budget_usd is not None or constraints.max_budget_usd is not None:
                 lo = (
                     f"{constraints.min_budget_usd:.2f}"
@@ -2800,7 +3137,21 @@ class ProductRecommender:
                 for item in strict_matches
             ]
             scored.sort(key=lambda row: (-row[0], row[1], row[2]))
-            top = scored[: effective_query.limit]
+            effective_limit = effective_query.limit
+            if (
+                effective_limit == 3
+                and 3 < len(strict_matches) <= 5
+                and (
+                    constraints.open_preference
+                    or (
+                        constraints.category == "headphones"
+                        and "active_noise_cancelling" in constraints.features
+                        and not any(f in _WEAR_STYLE_FEATURES for f in constraints.features)
+                    )
+                )
+            ):
+                effective_limit = len(strict_matches)
+            top = scored[:effective_limit]
             candidates = [
                 self._build_recommended_item(item, constraints, score=score)
                 for score, _, _, item in top
