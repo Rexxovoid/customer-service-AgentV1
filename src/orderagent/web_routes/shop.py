@@ -132,6 +132,14 @@ _RE_EXCLUSION_HEADER = re.compile(
     r"已排除|排除了?|剔除了?|不符合|不满足|以下.*不.*推荐)",
     re.I,
 )
+_RE_POSITIVE_HEADER_AFTER_EXCLUSION = re.compile(
+    r"(?:为您推荐|为你推荐|推荐您|推荐你|给您推荐|给你推荐|只推荐|推荐以下|重点看|建议选|"
+    r"可以考虑|共有\s*\d+\s*款|找到\s*\d+\s*款|筛(?:选)?出\s*\d+\s*款|"
+    r"(?<!不)符合(?:您|你)?(?:的)?(?:要求|条件|需求)|(?<!不)满足(?:您|你)?(?:的)?(?:要求|条件|需求)|"
+    r"可选(?:的)?(?:型号|款式|耳机|鼠标|键盘)?(?:有|如下)|"
+    r"[，,；;。][^：:]{0,16}(?:以下|下面|如下|这)\s*\d+\s*款)",
+    re.I,
+)
 _RE_PREFIX_EXCLUSION = re.compile(
     r"(?:不推荐|不予推荐|不做推荐|暂不推荐|未推荐|不建议(?:购买|选择|入手|考虑|推荐)?|"
     r"不列入推荐|未列入推荐|不纳入推荐|未纳入推荐|排除(?:了)?|已排除|先排除|"
@@ -158,14 +166,22 @@ _RE_POST_EXCLUSION_STRONG = re.compile(
     r"(?:按(?:您|你|用户)?(?:的)?(?:要求|条件|需求)[^，,。！？!?;；\r\n]{0,6})?"
     r"(?:不合适|不适用|不适合)(?=\s*(?:$|[，,。！？!?;；）)\r\n]))|"
     r"(?:列出|列出来|放出来|提到)?仅(?:作|作为|供)对比|"
-    r"(?:无|缺少|缺乏|没有)主动降噪依据|"
+    r"(?:无|缺少|缺乏|没有|并未|尚未)(?:明确)?(?:的)?主动降噪(?:的)?(?:依据|证据|记载|记录|标注|说明)|"
     r"(?:未|没有|无)明确(?:标注|标明|记载|写明)?主动降噪|"
     r"(?<!并非)(?<!不是)(?<!不属)(?<!绝)非主动降噪|"
+    r"(?<!非)(?<!不是)(?<!并非)(?<!不只)(?<!不仅)(?<!而非)"
+    r"(?:仅有|只有|仅支持|只支持|仅带|只带|(?:资料|原文|目录)?里?(?:仅|只)(?:写了?|标注了?|标明了?|记载了?|提到))"
+    r"(?:[“「\"])?(?:(?:sound[\s-]*isolat(?:ing|ion)|noise[\s-]*isolat(?:ing|ion))\s*)?(?:物理|被动)?隔音|"
+    r"(?<!并非)(?<!不是)(?<!不只)(?<!不仅)(?<!而非)(?<!只有)(?<!仅有)(?<!只靠)(?<!光靠)(?<!和)(?<!及)(?<!与)(?<!也有)(?<!并有)"
+    r"被动(?:隔音|降噪)|"
+    r"(?:不太符合|不完全符合|(?:要求|条件)对不上|对不上(?:您|你)?(?:的)?(?:要求|条件)|"
+    r"只能算凑数|凑数候选|不算推荐|不作推荐|不建议按降噪入手)|"
     r"(?<![a-z])(?:not\s+recommended|excluded\s+from|does\s+not\s+meet|doesn['’]t\s+meet)(?![a-z])",
     re.I,
 )
 _RE_POST_EXCLUSION_NON_RELAXED = re.compile(
     r"(?<!并非)(?<!不是)(?:不是|并非|非|不算|不属于|不支持|没有|无|不具备|缺少)主动降噪|"
+    r"(?:未|没|没有)(?:明确)?(?:记载|标注|标明|写明|记录)主动降噪|"
     r"(?<!不是)(?<!并非)(?<!非)(?:属于|仅为|仅是|只是|只有|只标注了?|只写了?)(?:[“「\"])?"
     r"(?:被动(?:隔音|降噪)|隔音\s*/\s*sound\s*isolat|sound\s*isolat)|"
     r"被动(?:隔音|降噪)(?:而非|而不是|[，,]非|[，,]不是)主动降噪|"
@@ -174,12 +190,27 @@ _RE_POST_EXCLUSION_NON_RELAXED = re.compile(
 )
 _RE_SUMMARY_LINE_START = re.compile(
     r"^\s*(?:提示|注意|说明|提醒|总结|综上|补充|备注|需要说明|几点说明|另外|以上|"
-    r"这几款|这两款|这\d+款|如果|您如果|你如果|需要的话|想戴|偏入耳|⚠️)",
+    r"这几款|这两款|这\d+款|如果|您如果|你如果|需要的话|想戴|偏入耳|"
+    r"⚠️\s*(?:提示|注意|说明|提醒|总结|综上|补充|备注|以上|这几款|这两款|这\d+款|所列|价格|以下价格))",
     re.I,
 )
 _RE_ITEM_DETAIL_CONTINUATION = re.compile(
-    r"^\s*(?:未满足的条件|2016\s*年?历史参考价|历史参考价|佩戴方式|主动降噪|"
-    r"无主动降噪|缺少主动降噪|未明确标注|原文|资料)",
+    r"^\s*[-*•·⚠️\s]*(?:未满足的条件|2016\s*年?历史参考价|历史参考价|佩戴方式|主动降噪|"
+    r"无主动降噪|缺少主动降噪|没有主动降噪|未记载|未明确标注|原文|资料)",
+    re.I,
+)
+_RE_CANCEL_OR_RELAX_ANC = re.compile(
+    r"(?:不要|不需要|不用|别推荐|别给我推荐|排除|不想要|非|不是)"
+    r"(?:带|支持|具备|是)?(?:真正?的?)?(?:主动降噪|主动消噪|(?<![a-z0-9])anc(?![a-z0-9]))|"
+    r"(?:不一定|不必|不用|不必须)(?:要|带|有)?(?:真正?的?)?(?:主动降噪|主动消噪|(?<![a-z0-9])anc(?![a-z0-9]))|"
+    r"(?:被动隔音|普通隔音|纯隔音|普通降噪|光隔音)(?:也|就)(?:行|可以|够了)",
+    re.I,
+)
+_RE_KEEP_NC_REQUIREMENT = re.compile(
+    r"(?:降噪|消噪|(?<![a-z0-9])anc(?![a-z0-9]))[^，,。！？!?;；]{0,6}"
+    r"(?:还得有|还要有|还得要|不能少|别变|不变|别去掉|保留|必须|一定要)|"
+    r"(?:保留|还得有|还要有|必须有|一定要有)[^，,。！？!?;；]{0,4}"
+    r"(?:降噪|消噪|(?<![a-z0-9])anc(?![a-z0-9]))",
     re.I,
 )
 
@@ -474,6 +505,7 @@ def _is_mention_excluded(
     answer_text: str,
     *,
     is_relaxed_action: bool,
+    enforce_strict_anc: bool = False,
 ) -> bool:
     """判断正文中某次商品提及是否处于明确排除/不推荐/不满足条件的语境中。"""
     start, end, _, pid = mention
@@ -488,8 +520,12 @@ def _is_mention_excluded(
             prev_has_mention = any(
                 prev_line_start <= ms < line_start - 1 for ms, _, _, _ in all_mentions
             )
-            if not prev_has_mention and _RE_EXCLUSION_HEADER.search(prev_line):
-                return True
+            if not prev_has_mention:
+                excl_matches = list(_RE_EXCLUSION_HEADER.finditer(prev_line))
+                if excl_matches:
+                    tail_after_excl = prev_line[excl_matches[-1].end() :]
+                    if not _RE_POSITIVE_HEADER_AFTER_EXCLUSION.search(tail_after_excl):
+                        return True
 
     # 2) 检查同句前缀排除（如“不推荐 Outdoor Tech Orcas”“排除了 A 和 B”）
     sent_start = max(
@@ -579,9 +615,46 @@ def _is_mention_excluded(
 
     if _RE_POST_EXCLUSION_STRONG.search(scoped_post):
         return True
-    if not is_relaxed_action and _RE_POST_EXCLUSION_NON_RELAXED.search(scoped_post):
+    if (not is_relaxed_action or enforce_strict_anc) and _RE_POST_EXCLUSION_NON_RELAXED.search(
+        scoped_post
+    ):
         return True
     return False
+
+
+def _resolve_conversation_anc_constraints(messages, start: int) -> tuple[bool, bool]:
+    """结合当前会话前序用户消息与本轮原话，判定主动降噪诉求与非主动降噪强排除边界。"""
+    prior_wants_anc = False
+    prior_excludes_non_anc = False
+    for prev_msg in messages[:start]:
+        if not isinstance(prev_msg, HumanMessage):
+            continue
+        prev_text = _message_text(prev_msg)
+        if not prev_text.strip():
+            continue
+        if _RE_CANCEL_OR_RELAX_ANC.search(prev_text):
+            prior_wants_anc = False
+            prior_excludes_non_anc = False
+            continue
+        if query_requires_active_noise_cancelling(prev_text):
+            prior_wants_anc = True
+        if query_excludes_non_anc(prev_text):
+            prior_excludes_non_anc = True
+            prior_wants_anc = True
+
+    human_text = _message_text(messages[start])
+    if _RE_CANCEL_OR_RELAX_ANC.search(human_text):
+        return False, False
+    cur_wants_anc = query_requires_active_noise_cancelling(human_text)
+    cur_excludes_non_anc = query_excludes_non_anc(human_text)
+
+    wants_anc = cur_wants_anc or prior_wants_anc
+    excludes_non_anc = (
+        cur_excludes_non_anc
+        or prior_excludes_non_anc
+        or (prior_wants_anc and bool(_RE_KEEP_NC_REQUIREMENT.search(human_text)))
+    )
+    return wants_anc, excludes_non_anc
 
 
 def _has_verified_anc_reason(reasons: tuple[str, ...]) -> bool:
@@ -661,6 +734,7 @@ def _align_card_with_answer(
     answer_text: str,
     *,
     is_relaxed_action: bool,
+    enforce_strict_anc: bool = False,
     all_batch_mentions: list[tuple[int, int, int, str]] | None = None,
 ) -> dict | None:
     """将商品卡片与最终助手正文对齐：剔除正文明确排除的商品，优先保留正文实际推荐子集。"""
@@ -690,6 +764,7 @@ def _align_card_with_answer(
             boundary_mentions,
             answer_text,
             is_relaxed_action=is_relaxed_action,
+            enforce_strict_anc=enforce_strict_anc,
         ):
             excluded_pids.add(pid)
 
@@ -857,9 +932,7 @@ def turn_cards(messages, message_id: str) -> list[dict]:
     if start is None:
         return []
 
-    human_text = _message_text(messages[start])
-    user_wants_anc = query_requires_active_noise_cancelling(human_text)
-    user_excludes_non_anc = query_excludes_non_anc(human_text)
+    user_wants_anc, user_excludes_non_anc = _resolve_conversation_anc_constraints(messages, start)
     order_cards: list[dict] = []
     seen_orders: set[str] = set()
     call_to_batch: dict[str, int] = {}
@@ -1003,24 +1076,34 @@ def turn_cards(messages, message_id: str) -> list[dict]:
             pre_aligned.append((ev, card))
 
     all_batch_mentions: list[tuple[int, int, int, str]] | None = None
-    if final_ai_text and len(pre_aligned) > 1:
+    if final_ai_text and pre_aligned:
+        # 基于预过滤前的全量本批商品构造边界定位，避免已被 ANC 预过滤剔除的商品在正文中
+        # 紧邻前一款商品时被当成前一款的后缀文本而引发误杀。
         combined_products: list[dict] = []
         seen_combined: set[str] = set()
-        for _, card in pre_aligned:
-            for p in card.get("products") or []:
+        for ev in selected_events:
+            if ev.card is None:
+                continue
+            for p in ev.card.get("products") or []:
                 pid = str(p.get("id") or "")
                 if pid and pid not in seen_combined:
                     seen_combined.add(pid)
                     combined_products.append(p)
-        all_batch_mentions = _locate_card_mentions(combined_products, final_ai_text)
+        if combined_products:
+            all_batch_mentions = _locate_card_mentions(combined_products, final_ai_text)
 
     aligned_cards: list[dict] = []
     for ev, card in pre_aligned:
         if final_ai_text:
+            is_headphone_card = any(
+                (p.get("category_name") or ev.applied_category_name) == "耳机"
+                for p in (card.get("products") or [])
+            )
             card = _align_card_with_answer(
                 card,
                 final_ai_text,
                 is_relaxed_action=(ev.action == "no_match_relaxed"),
+                enforce_strict_anc=(user_excludes_non_anc and is_headphone_card),
                 all_batch_mentions=all_batch_mentions,
             )
         if card is not None:
