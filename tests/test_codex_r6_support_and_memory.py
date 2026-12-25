@@ -24,6 +24,7 @@ from orderagent.settings import Settings
 from orderagent.support_symptoms import (
     advice_is_bluetooth_only,
     advice_is_usb_or_wired_only,
+    authoritative_connection_mode,
     build_connection_clarification_question,
     detect_assumed_unstated_mouse_usb_connection,
     extract_explicit_environment,
@@ -116,12 +117,23 @@ def test_r6_colloquial_no_cable_mouse_is_never_known_connection_and_triggers_wir
 
 
 def test_r6_negated_no_cable_with_bluetooth_extracts_bluetooth_only_not_wired():
-    """复现 mouse-12 / m7-1 隐藏缺陷：“没插线，也没插那个小头，蓝牙连的啊”绝不误提“有线”。"""
+    """复现 mouse-12 / m7-1 及带指示代词否定接收器：“没插那个小豆豆/小接收器，蓝牙连的”仅认蓝牙。"""
     text = "win11，左键突然失灵了，没插线，也没插那个小头，蓝牙连的啊。"
     assert extract_explicit_environment(text) == "Windows 11 蓝牙"
     assert has_positive_bluetooth_connection(text) is True
     assert has_positive_usb_or_wired_connection(text) is False
     assert has_ambiguous_wireless_without_mode(text) is False
+
+    for bt_neg_dongle in (
+        "没插那个小豆豆，蓝牙连的",
+        "没插这个USB接收器，是蓝牙连的",
+        "没插那个小接收器，蓝牙连的",
+        "没插着那个USB接收器，蓝牙配对的啊",
+    ):
+        assert extract_explicit_environment(bt_neg_dongle) == "蓝牙"
+        assert has_positive_bluetooth_connection(bt_neg_dongle) is True
+        assert has_positive_usb_or_wired_connection(bt_neg_dongle) is False
+        assert authoritative_connection_mode(bt_neg_dongle) == "bluetooth"
 
 
 @pytest.mark.parametrize(
@@ -356,6 +368,98 @@ def test_r6_bug1_turn2_bluetooth_correction_bypasses_ask_last_result_decision_le
     assert d_rev.branch == "B20_ADVISE"
     assert "USB接收器" in d_rev.message
     assert "重新配对" not in d_rev.message
+
+
+@pytest.mark.parametrize(
+    "turn1_mode,selector_q,selector_slot",
+    [
+        # 1) Turn 1 走了 B16_RULE_CLARIFY (无 FLAG_NO_RULE_CLARIFIED) + Turn 2 选规提 model 补问
+        ("b16_clarify", "请问这款鼠标的品牌和型号是什么？", "model"),
+        # 2) Turn 1 走了 B16_RULE_CLARIFY + Turn 2 选规提 other 补问 (如 mouse-12/m7-1)
+        (
+            "b16_clarify",
+            "鼠标是能通过蓝牙使用但只有左键失灵，还是蓝牙连接本身也需要重新确认？",
+            "other",
+        ),
+        # 3) Turn 1 误落 USB 建议 (prior_advice_superseded=True) + Turn 2 选规提 model 补问
+        ("usb_override", "请问这款鼠标的品牌和型号是什么？", "model"),
+        # 4) Turn 1 误落 USB 建议 + Turn 2 选规提 other 补问
+        (
+            "usb_override",
+            "鼠标是能通过蓝牙使用但只有左键失灵，还是蓝牙连接本身也需要重新确认？",
+            "other",
+        ),
+    ],
+)
+def test_r6_bug1_turn2_bt_mouse_skips_b09_reclarify_even_with_selector_question(
+    turn1_mode, selector_q, selector_slot
+):
+    """确认 Win11+蓝牙鼠标在首轮连接补问或 USB 覆盖后，即使选规带 model/other 补问也直达 B10。"""
+    t1_text = "左键点不动，就那种不用插东西的鼠标，电脑win11。"
+    t2_text = "对，蓝牙配对的啊。"
+    asked = (
+        ("这款鼠标目前是用蓝牙还是 USB/2.4G 接收器连接的？",)
+        if turn1_mode == "b16_clarify"
+        else ()
+    )
+    last_advice = _usb_mouse_kb().model_dump(mode="json") if turn1_mode == "usb_override" else {}
+
+    decision = decide_quality_action(
+        QualityDecisionContext(
+            retrieved=True,
+            query=SupportQuery(
+                category="mice",
+                issue="左键点不动",
+                environment="Windows 11 蓝牙",
+                original_statements=[t1_text, t2_text],
+                is_question=(turn1_mode == "usb_override"),
+            ),
+            effective_env="Windows 11 蓝牙",
+            current_turn_env="蓝牙",
+            latest_user=t2_text,
+            all_user_statements=(t1_text, t2_text),
+            grounded_user_statements=(t1_text, t2_text),
+            last_advice=last_advice,
+            asked_questions=asked,
+            retrieval_error_code="RAG_NO_APPLICABLE_RULE",
+            rag_decision="not_applicable",
+            selector_clarifying_question=selector_q,
+            selector_clarifying_slot=selector_slot,
+        )
+    )
+    assert decision.action == QualityAction.HANDOFF
+    assert decision.branch == "B10_RETRIEVAL_ERROR_HANDOFF"
+    assert BLUETOOTH_MOUSE_NO_RULE_REASON in decision.reason
+    assert POST_CLARIFY_GENERAL_REASON in decision.reason
+    assert decision.diagnostic is not None
+    assert decision.diagnostic[1]["failure_reasons"] == ["BLUETOOTH_MOUSE_KB_GAP"]
+
+    # 对照：若首轮未提操作系统，Turn 2 缺系统时仍允许 B09 追问系统
+    no_os_t1 = "左键点不动，就那种不用插东西的鼠标。"
+    d_no_os = decide_quality_action(
+        QualityDecisionContext(
+            retrieved=True,
+            query=SupportQuery(
+                category="mice",
+                issue="左键点不动",
+                environment="蓝牙",
+                original_statements=[no_os_t1, t2_text],
+                is_question=False,
+            ),
+            effective_env="蓝牙",
+            current_turn_env="蓝牙",
+            latest_user=t2_text,
+            all_user_statements=(no_os_t1, t2_text),
+            grounded_user_statements=(no_os_t1, t2_text),
+            asked_questions=("这款鼠标目前是用蓝牙还是 USB/2.4G 接收器连接的？",),
+            retrieval_error_code="RAG_NO_APPLICABLE_RULE",
+            rag_decision="not_applicable",
+            selector_clarifying_question="您当前使用的是 Windows 还是 macOS 系统？",
+            selector_clarifying_slot="system",
+        )
+    )
+    assert d_no_os.action == QualityAction.CLARIFY
+    assert d_no_os.branch == "B09_NO_RULE_LOW_RISK_CLARIFY"
 
 
 @pytest.mark.parametrize("has_bt_kb", [False, True])
@@ -650,11 +754,15 @@ def test_r6_bug2_recall_issue_memory_returns_explicit_memory_only_boundary_when_
             "我这边暂时查不到您名下的相关订单记录，麻烦您提供一下订单号；"
             "拿到订单号后，我可以帮您查发货状态。"
         ),
-        # 其他常见误导变体
+        # 其他常见误导变体（含无法查到、无动词“暂无订单记录”、同句含记忆词仍称名下查不到）
         "系统里暂时查不到您的订单，麻烦提供一下订单号。",
         "订单系统里没有您的订单记录，请提供订单号后再查。",
         "未查询到您的订单记录，请提供订单号。",
         "您名下没有订单，请核对后发给我订单号。",
+        "抱歉，我这边暂时无法查到您的订单记录，麻烦您提供订单号。",
+        "抱歉，我这边暂时没有您的订单记录，麻烦发一下订单号。",
+        "这边暂无关于您名下的任何订单记录，请发订单号。",
+        "我在历史咨询记忆里暂时查不到您名下的订单记录，麻烦提供一下订单号。",
     ],
 )
 def test_r6_bug2_lost_order_id_guard_rewrites_all_misleading_drafts_after_memory_recall(

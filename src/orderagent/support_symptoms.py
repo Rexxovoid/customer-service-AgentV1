@@ -506,9 +506,9 @@ _OS_FAMILY_SPECS: tuple[tuple[str, str], ...] = (
     ("Linux", _OS_LINUX_BOUNDED_PAT),
 )
 _CONN_BLUETOOTH_PAT = r"蓝牙|bluetooth"
-_CONN_RECEIVER_PAT = r"(?:usb\s*)?接收器|2\.4\s?g"
+_CONN_RECEIVER_PAT = r"(?:usb\s*)?小?接收器|2\.4\s?g"
 _CONN_WIRED_PAT = r"有线|插线|插(?:着|了)(?:一?根)?线"
-_CONN_USB_EXTRACT_PAT = r"(?<![a-z])usb(?!\s*(?:接收器|口?充电|线充电|充电线?))"
+_CONN_USB_EXTRACT_PAT = r"(?<![a-z])usb(?!\s*(?:小?接收器|口?充电|线充电|充电线?))"
 _CONN_WIRELESS_PAT = r"无线"
 _COLLOQUIAL_DONGLE_PAT = r"小豆豆|小接收器|小接头|\bdongle\b"
 _COLLOQUIAL_WIRELESS_RE = re.compile(
@@ -592,8 +592,9 @@ _ENV_TOKEN_ALT = _join_patterns(
 )
 _ENV_NEGATION_PREFIX_RE = re.compile(
     r"(?:(?:不是|非|并非|不用|没用|没有用|未用|从不用|从没用|没怎么用|不走|不连|没连|没有连|未连|"
-    r"不接|没接|没有接|未接|不开|没开|没有开|未开|不支持|不带|排除(?:了|掉)?|没有|无|别|不要)"
-    r"(?:通过|用|连|接|开|走|插|是|过)?(?:的|这|那|个|这个|那个|我的|你的)?|"
+    r"不接|没接|没有接|未接|不开|没开|没有开|未开|不插|没插|没有插|未插|"
+    r"不支持|不带|排除(?:了|掉)?|没有|无|别|不要)"
+    r"(?:通过|用|连|接|开|走|插|着|了|是|过)?(?:的|这|那|个|这个|那个|我的|你的)?|"
     r"(?:不|没|未)(?:用|走|连|接|开|插)?)"
     rf"(?:(?:{_ENV_TOKEN_ALT})(?:的)?\s*(?:[、和及与或]|或者|还是)\s*)?$",
     re.I,

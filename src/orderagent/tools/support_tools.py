@@ -948,14 +948,24 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
                 )
                 if part
             )
-            picked = _pick_selector_clarification(
-                ctx.selector_clarifying_question,
-                ctx.selector_clarifying_slot,
-                known_text,
-                ctx.asked_questions,
-                category=query.category,
+            skip_bt_mouse_reclarify = (
+                query.category == "mice"
+                and has_positive_bluetooth_connection(known_text)
+                and has_known_system(known_text)
+                and (_already_asked_connection(ctx.asked_questions) or prior_advice_superseded)
             )
-            if picked is None:
+            picked = (
+                None
+                if skip_bt_mouse_reclarify
+                else _pick_selector_clarification(
+                    ctx.selector_clarifying_question,
+                    ctx.selector_clarifying_slot,
+                    known_text,
+                    ctx.asked_questions,
+                    category=query.category,
+                )
+            )
+            if picked is None and not skip_bt_mouse_reclarify:
                 label = symptom_label(query.category, known_text)
                 picked = pick_low_risk_clarification(
                     query.category, label, known_text, ctx.asked_questions
