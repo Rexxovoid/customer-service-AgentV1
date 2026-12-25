@@ -462,6 +462,156 @@ def test_r6_bug1_turn2_bt_mouse_skips_b09_reclarify_even_with_selector_question(
     assert d_no_os.branch == "B09_NO_RULE_LOW_RISK_CLARIFY"
 
 
+def test_r6_bug1_section_5c_confirmed_bt_mouse_rejects_usb_only_rule_and_redundant_conn_clarify():
+    """复现串行实测 #183：已确认蓝牙鼠标时，5C 拦截 USB-only 规则与重复追问纯蓝牙/USB接收器。"""
+    t1_text = "左键点不动，就那种不用插东西的鼠标，电脑win11。"
+    t2_text = "对，蓝牙配对的啊。"
+    asked_t1 = ("这款鼠标目前是用蓝牙还是 USB/2.4G 接收器连接的？",)
+
+    # A) 复现 R6_MOUSE_BT_CORRECTION#1 t2：选规对 RAG-MS-K-LEFT-001 返回 handling="clarify"
+    #    追问“这台鼠标是纯蓝牙连接，还是也支持USB接收器连接？” -> 强转 B10 BLUETOOTH_MOUSE_KB_GAP
+    redundant_clarify_kb = SupportKnowledge(
+        id="RAG-MS-K-LEFT-001",
+        category="mice",
+        question="鼠标左键没有反应",
+        answer=USB_RECEIVER_ADVICE_TEXT,
+        customer_reply="",
+        applicability="Windows 10/11 USB有线鼠标或USB接收器；不是蓝牙专用说明。",
+        source={"handling": "clarify"},
+        missing_information=["这台鼠标是纯蓝牙连接，还是也支持USB接收器连接？"],
+        data_origin="ragflow_retrieval",
+    )
+    d_cl = decide_quality_action(
+        QualityDecisionContext(
+            retrieved=True,
+            query=SupportQuery(
+                category="mice",
+                issue="左键点不动",
+                environment="Windows 11 蓝牙",
+                original_statements=[t1_text, t2_text],
+                is_question=False,
+            ),
+            effective_env="Windows 11 蓝牙",
+            current_turn_env="蓝牙",
+            latest_user=t2_text,
+            all_user_statements=(t1_text, t2_text),
+            grounded_user_statements=(t1_text, t2_text),
+            asked_questions=asked_t1,
+            knowledge=redundant_clarify_kb,
+        )
+    )
+    assert d_cl.action == QualityAction.HANDOFF
+    assert d_cl.branch == "B10_RETRIEVAL_ERROR_HANDOFF"
+    assert d_cl.error_code == "RAG_NO_APPLICABLE_RULE"
+    assert POST_CLARIFY_GENERAL_REASON in d_cl.reason
+    assert BLUETOOTH_MOUSE_NO_RULE_REASON in d_cl.reason
+    assert d_cl.diagnostic == (
+        "rag_diagnostic",
+        {
+            "stage": "no_applicable_rule_handoff",
+            "error_code": "RAG_NO_APPLICABLE_RULE",
+            "failure_reasons": ["BLUETOOTH_MOUSE_KB_GAP"],
+        },
+    )
+
+    # B) 已确认蓝牙鼠标但 5C 收到 USB-only basic_troubleshooting -> 同样拦截转 B10 KB_GAP
+    d_usb = decide_quality_action(
+        QualityDecisionContext(
+            retrieved=True,
+            query=SupportQuery(
+                category="mice",
+                issue="左键点不动",
+                environment="Windows 11 蓝牙",
+                original_statements=["我的蓝牙鼠标左键点不动，win11"],
+                is_question=True,
+            ),
+            effective_env="Windows 11 蓝牙",
+            current_turn_env="蓝牙",
+            latest_user="我的蓝牙鼠标左键点不动，win11",
+            all_user_statements=("我的蓝牙鼠标左键点不动，win11",),
+            grounded_user_statements=("我的蓝牙鼠标左键点不动，win11",),
+            knowledge=_usb_mouse_kb(),
+        )
+    )
+    assert d_usb.action == QualityAction.HANDOFF
+    assert d_usb.branch == "B10_RETRIEVAL_ERROR_HANDOFF"
+    assert d_usb.error_code == "RAG_NO_APPLICABLE_RULE"
+    assert BLUETOOTH_MOUSE_NO_RULE_REASON in d_usb.reason
+    assert d_usb.diagnostic is not None
+    assert d_usb.diagnostic[1]["failure_reasons"] == ["BLUETOOTH_MOUSE_KB_GAP"]
+
+    # C) 正向对照 1：上传 MS_06 后的蓝牙规则（含“不适用于 USB 有线/接收器”声明）正常放行 ADVISE
+    bt_ms06_kb = SupportKnowledge(
+        id="RAG-MS-K-LEFT-003",
+        category="mice",
+        question="Windows蓝牙鼠标左键没有反应",
+        answer=(
+            "仅适用于 Windows 10/11 蓝牙鼠标（不适用于 USB 有线或 USB 接收器）。"
+            + BT_MOUSE_ADVICE_TEXT
+        ),
+        customer_reply=BT_MOUSE_ADVICE_TEXT,
+        applicability="Windows 10/11 蓝牙鼠标；明确不适用于 USB 有线鼠标或 USB 接收器。",
+        source={"handling": "basic_troubleshooting"},
+        data_origin="ragflow_retrieval",
+    )
+    d_bt_ok = decide_quality_action(
+        QualityDecisionContext(
+            retrieved=True,
+            query=SupportQuery(
+                category="mice",
+                issue="左键点不动",
+                environment="Windows 11 蓝牙",
+                original_statements=[t1_text, t2_text],
+                is_question=False,
+            ),
+            effective_env="Windows 11 蓝牙",
+            current_turn_env="蓝牙",
+            latest_user=t2_text,
+            all_user_statements=(t1_text, t2_text),
+            grounded_user_statements=(t1_text, t2_text),
+            asked_questions=asked_t1,
+            knowledge=bt_ms06_kb,
+        )
+    )
+    assert d_bt_ok.action == QualityAction.ADVISE
+    assert d_bt_ok.branch == "B20_ADVISE"
+    assert "重新配对" in d_bt_ok.message
+
+    # D) 正向对照 2：蓝牙规则因缺少操作系统而 clarify 追问系统 -> 正常放行 CLARIFY
+    bt_os_clarify_kb = SupportKnowledge(
+        id="RAG-MS-K-LEFT-003",
+        category="mice",
+        question="Windows蓝牙鼠标左键没有反应",
+        answer="需先确认操作系统是否为 Windows 10/11 蓝牙鼠标环境。",
+        customer_reply="",
+        applicability="Windows 10/11 蓝牙鼠标；明确不适用于 USB 有线或 USB 接收器。",
+        source={"handling": "clarify"},
+        missing_information=["你当前连接的是什么操作系统（Windows 还是 macOS）？"],
+        data_origin="ragflow_retrieval",
+    )
+    d_bt_os = decide_quality_action(
+        QualityDecisionContext(
+            retrieved=True,
+            query=SupportQuery(
+                category="mice",
+                issue="左键点不动",
+                environment="蓝牙",
+                original_statements=["我的蓝牙鼠标左键点不动"],
+                is_question=True,
+            ),
+            effective_env="蓝牙",
+            current_turn_env="蓝牙",
+            latest_user="我的蓝牙鼠标左键点不动",
+            all_user_statements=("我的蓝牙鼠标左键点不动",),
+            grounded_user_statements=("我的蓝牙鼠标左键点不动",),
+            knowledge=bt_os_clarify_kb,
+        )
+    )
+    assert d_bt_os.action == QualityAction.CLARIFY
+    assert d_bt_os.branch == "B16_RULE_CLARIFY"
+    assert "操作系统" in d_bt_os.message
+
+
 @pytest.mark.parametrize("has_bt_kb", [False, True])
 def test_r6_bug1_end_to_end_forced_turn1_usb_advice_then_turn2_bluetooth_correction(
     tmp_path, has_bt_kb
