@@ -41,6 +41,66 @@ from orderagent.tools.support_tools import support_reply, transfer_support
 
 CST = timezone(timedelta(hours=8))
 
+_POLICY_ONLY_NO_APPLY_RE = re.compile(
+    r"(?:先)?只(?:是)?(?:问|咨询|了解|看看|查|核对)(?:一?下)?[^，,。！？!?;；]{0,20}(?:规则|政策|条件|退货)?|"
+    r"(?:就|只是)想?问一?问|先问一?下(?:规则|政策|条件|退货规则|能不能退)|"
+    r"(?:暂时?|先|并|还)?(?:不|没打算|不想|没想好|未打算|不会)(?:申请|办理|发起|要)?退货|"
+    r"(?:^|[，,。！？!?;；、\s])(?:暂|先)?不申请(?=[，,。！？!?;；：:\s]|$)|"
+    r"先不退|暂不退|不退货|还没想好退不退|没决定(?:要?不?要|退不)退|"
+    r"(?:不是|并非)(?:要|在)?(?:申请|办理)?退货|"
+    r"不要(?:帮我)?(?:申请|办理|开|建)退货|"
+    r"(?:如果|假如|假设|要是|万一)[^，,。！？!?;；]{0,16}(?:申请|要|想|办理)退|"
+    r"(?:他说|她说|朋友说|别人说|有人说|引用|举例)"
+)
+_EXPLICIT_RETURN_APPLY_RE = re.compile(
+    r"(?<!能)(?<!可以)(?<!是否)(?<!能否)(?<!能不能)(?<!可不可以)"
+    r"(?<!怎么)(?<!如何)(?<!咋)(?<!不)(?<!没)(?<!未)(?<!别)"
+    r"(?:我)?(?:明确|正式|现在)?(?:申请|发起|办理|提交)退货"
+    r"(?!需要|要什么|什么条件|条件|流程|规则|政策|期限|多久|怎么|如何|吗|么|呢|[？?])|"
+    r"(?<!不)(?<!没)(?<!未)(?<!别)(?:我)?(?:明确)?(?:想|要|打算|准备)(?:把[^，,。！？!?;；]{0,16})?"
+    r"(?:退货|退掉|退了|退回)(?!吗|么|呢|[？?])|"
+    r"(?:这单|这个|这副|这把|该订单|订单[^，,。！？!?;；]{0,24})[^，,。！？!?;；]{0,24}"
+    r"(?<!不)(?<!没)(?:我要退|我想退|想退掉|想退了|申请退)(?!吗|么|呢|[？?])"
+)
+_ORDER_ID_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9-])[A-Za-z]{2,}(?:-[A-Za-z0-9]+){2,}(?![A-Za-z0-9-])"
+)
+_GENERIC_POLICY_REASON_RE = re.compile(
+    r"^(?:(?:耳机|鼠标|键盘)?退货(?:规则|政策|条件|期限|流程|说明)|规则咨询|咨询退货规则)$"
+)
+_EXPLICIT_REASON_EXTRACT_RE = re.compile(
+    r"(?:退货)?原因(?:是|为|[：:])\s*([^，,。！？!?;；\r\n]{1,60})"
+)
+
+
+def _is_explicit_return_application(text: str) -> bool:
+    """代码强制区分明确申请退货（含“请先核对不要执行”等暂缓最终执行表达）与纯规则咨询。"""
+    src = (text or "").strip()
+    if not src or _POLICY_ONLY_NO_APPLY_RE.search(src):
+        return False
+    return bool(_EXPLICIT_RETURN_APPLY_RE.search(src))
+
+
+def _extract_single_owned_order_id(
+    text: str, repository: OrderRepository, user_id: str
+) -> str:
+    """仅从用户本轮原话字面出现的编码中核验唯一本人订单，绝不枚举或越权绑定。"""
+    if not text or not user_id:
+        return ""
+    owned: list[str] = []
+    for token in dict.fromkeys(_ORDER_ID_CANDIDATE_RE.findall(text)):
+        order = repository.find_owned(token, user_id)
+        if order is not None and order.id not in owned:
+            owned.append(order.id)
+    return owned[0] if len(owned) == 1 else ""
+
+
+def _extract_explicit_reason_fallback(text: str) -> str:
+    """当误判 policy_question 被纠偏为 request 且模型未传原因时，从原话提取逐字原因片段。"""
+    match = _EXPLICIT_REASON_EXTRACT_RE.search(text or "")
+    return match.group(1).strip() if match else ""
+
+
 _REASON_REPLACE_HARD_BLOCK_RE = re.compile(
     r"(?:不要|别|不用|不必|并非|不是在?|暂时?不|先不|并没有|没打算|不打算)"
     r"(?:把)?(?:这次|本次|该)?(?:退货|申请)?(?:原因|理由)?(?:改|换|变更|修改)|"
@@ -784,8 +844,8 @@ def create_return_tool(
 
         order_id仅用用户已提供/确认的订单；reason仅核心原因，缺失可留空，由工具补问。
         target_product_id选择订单内目标商品，多商品先确认；不把多个型号、日期拼入reason。
-        turn_kind：request明确申请/重申，provide_information补信息，confirm确认，progress查进度，policy_question问规则。
-        仅request令is_return_request=true；其余false，不计次数。仅明确新独立问题才new_issue=true，不确定先问。
+        turn_kind：request明确申请/重申（含“请先核对不要执行/先别提交/不要创建入口”等仅暂缓最终执行的申请），provide_information补信息，confirm确认，progress查进度，policy_question仅“只问规则、不申请/先不退”的纯咨询。
+        仅request令is_return_request=true；明确申请退货即使要求先核对不要执行仍须request且is_return_request=true（工具只进入待确认、绝不直接生成入口）；其余false，不计次数。仅明确新独立问题才new_issue=true，不确定先问。
         reported_facts含field/value/status/逐字quote，status为explicit/missing/ambiguous/conflict；value来自用户原文；用户未提及的字段直接省略，不传status=missing或空quote。
         型号用product_model，激活activation，磨损wear，购买时例外确认exception_acknowledgement，店铺承诺store_promise；商品ID只用target_product_id，不放other。
         同单同问题仅重申退货时不必重传事实；历史症状须引用含该症状的真实历史原文，不能用退货意图充当症状证据。
@@ -823,30 +883,72 @@ def create_return_tool(
             and (not symptom_relations or "new_problem" in symptom_relations)
         )
         state = dict(runtime.state)
+        user_messages = [m for m in state["messages"] if isinstance(m, HumanMessage)]
+        latest = user_messages[-1] if user_messages else None
+        latest_user = latest.text.strip() if latest else ""
+        explicit_apply = bool(latest and _is_explicit_return_application(latest_user))
+        overridden_policy_to_request = explicit_apply and args.turn_kind == "policy_question"
+        effective_order_id = args.order_id
+        if (
+            overridden_policy_to_request
+            and not effective_order_id
+            and isinstance(runtime.context, ToolContext)
+        ):
+            effective_order_id = _extract_single_owned_order_id(
+                latest_user, repository, runtime.context.user_id
+            )
+        effective_reason_arg = args.reason
+        if overridden_policy_to_request and (
+            not effective_reason_arg or _GENERIC_POLICY_REASON_RE.match(effective_reason_arg)
+        ):
+            extracted_reason = _extract_explicit_reason_fallback(latest_user)
+            if extracted_reason:
+                effective_reason_arg = extracted_reason
+            elif _GENERIC_POLICY_REASON_RE.match(effective_reason_arg):
+                effective_reason_arg = ""
         previous_order = state.get("return_order_id", "")
-        switching = bool(args.order_id and previous_order and args.order_id != previous_order)
-        current_order = args.order_id or previous_order
-        current_reason = args.reason or (
+        switching = bool(
+            effective_order_id and previous_order and effective_order_id != previous_order
+        )
+        prior_has_request = not switching and state.get("return_has_request", False)
+        effective_turn_kind = args.turn_kind
+        effective_is_return_request = args.is_return_request
+        fact_diagnostics = []
+        if overridden_policy_to_request:
+            effective_turn_kind = "request"
+            effective_is_return_request = True
+            fact_diagnostics.append(
+                {"field": "turn_kind", "change": "overridden_policy_question_to_request"}
+            )
+        elif (
+            explicit_apply
+            and not prior_has_request
+            and effective_turn_kind in {"request", "provide_information"}
+            and not effective_is_return_request
+        ):
+            effective_turn_kind = "request"
+            effective_is_return_request = True
+            fact_diagnostics.append(
+                {"field": "turn_kind", "change": "overridden_request_flag_to_true"}
+            )
+        current_order = effective_order_id or previous_order
+        current_reason = effective_reason_arg or (
             "" if switching or new_issue else state.get("return_reason", "")
         )
         if not switching and not new_issue and state.get("return_has_request"):
-            current_reason = state.get("return_reason") or args.reason
+            current_reason = state.get("return_reason") or effective_reason_arg
         update = {
             "return_order_id": current_order,
             "return_reason": current_reason,
             "return_error_code": "",
         }
-        user_messages = [m for m in state["messages"] if isinstance(m, HumanMessage)]
-        latest = user_messages[-1] if user_messages else None
-        latest_user = latest.text.strip() if latest else ""
         normalized_confirmation = (
             latest_user[:-1] if latest_user.endswith(("。", ".", "！", "!")) else latest_user
         )
-        confirmation_attempt = args.turn_kind == "confirm" or (
+        confirmation_attempt = effective_turn_kind == "confirm" or (
             state.get("return_stage") == "awaiting_confirmation" and "确认退货" in latest_user
         )
         facts = {} if switching or new_issue else dict(state.get("return_reported_facts", {}))
-        fact_diagnostics = []
         invalid_fact = False
         information_history = list(state.get("return_information_history", []))
         pending_information = (
@@ -1323,8 +1425,8 @@ def create_return_tool(
         )
         if changed or pending_reason or pending_information:
             update["return_confirmation_payload"] = {}
-        has_request = (not switching and state.get("return_has_request", False)) or (
-            args.is_return_request and args.turn_kind == "request"
+        has_request = prior_has_request or (
+            effective_is_return_request and effective_turn_kind == "request"
         )
         update["return_has_request"] = has_request
         update.update(
@@ -1333,8 +1435,8 @@ def create_return_tool(
                 "return",
                 current_order or "__unbound__",
                 new_issue=new_issue,
-                countable=is_return_request
-                and args.turn_kind == "request"
+                countable=effective_is_return_request
+                and effective_turn_kind == "request"
                 and not confirmation_attempt,
             )
         )
@@ -1353,11 +1455,14 @@ def create_return_tool(
             if (
                 current_order
                 and has_request
-                and args.turn_kind != "policy_question"
+                and effective_turn_kind != "policy_question"
                 and isinstance(runtime.context, ToolContext)
                 and (
                     state.get("return_stage")
-                    or (args.is_return_request and latest_user != f"确认退货 {current_order}")
+                    or (
+                        effective_is_return_request
+                        and latest_user != f"确认退货 {current_order}"
+                    )
                 )
                 and getattr(repository, "after_sales", None)
                 and repository.find_owned(current_order, runtime.context.user_id)
@@ -1422,7 +1527,7 @@ def create_return_tool(
         prior_stage = None if switching or new_issue else state.get("return_stage")
         if args.request_human:
             return handoff("用户明确要求人工")
-        if args.turn_kind == "policy_question":
+        if effective_turn_kind == "policy_question":
             policy_category = args.category
             if current_order:
                 policy_order = repository.find_owned(current_order, runtime.context.user_id)
@@ -1712,7 +1817,7 @@ def create_return_tool(
                     "awaiting_confirmation",
                     code="RETURN_CONFIRMATION_INVALID",
                 )
-            if args.turn_kind == "progress" and state.get("return_rule_source"):
+            if effective_turn_kind == "progress" and state.get("return_rule_source"):
                 return finish(
                     f"当前待确认退货申请：订单 {current_order} 的商品 {target}，"
                     f"退货原因：{current_reason}。"

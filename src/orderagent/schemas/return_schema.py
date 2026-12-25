@@ -34,12 +34,18 @@ class ReturnQuery(BaseModel):
         default=None, description="仅无订单规则咨询使用；有订单时以可信订单品类为准"
     )
     request_human: bool = False
-    is_return_request: bool = True
+    is_return_request: bool = Field(
+        default=True,
+        description="仅turn_kind=request时为true；明确申请退货且要求“请先核对不要执行/先别提交”仍须传turn_kind=request且is_return_request=true",
+    )
     new_issue: bool = False
     target_product_id: str = Field(default="", max_length=100)
     turn_kind: Literal[
         "request", "provide_information", "confirm", "progress", "policy_question"
-    ] = "request"
+    ] = Field(
+        default="request",
+        description="request明确申请/重申（含仅暂缓最终执行的“请先核对不要执行/先别提交”），provide_information补信息/改因，confirm确认，progress查进度，policy_question仅“只问规则不申请/先不退”的纯咨询",
+    )
     reported_facts: list[ReportedFact] = Field(
         default_factory=list,
         max_length=20,

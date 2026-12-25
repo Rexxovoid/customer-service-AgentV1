@@ -76,12 +76,118 @@ _PRESALES_SHOPPING_RE = re.compile(
     r"(?:带|支持|有)?(?:降噪|麦克风|麦|背光|rgb|静音|无线|蓝牙|机械|防水|长续航))",
     re.I,
 )
+_PRESALES_CATEGORY_RE = re.compile(r"耳机|耳麦|耳塞|头戴|鼠标|键盘|键鼠|外设", re.I)
+_PRESALES_BUDGET_RE = re.compile(
+    r"预算|价位|性价比|"
+    r"(?:别超|不要超|不超过|不高于|不超)\s*(?:过)?\s*"
+    r"(?:[一二两三四五六七八九十百千万\d]+(?:\.\d+)?)\s*"
+    r"(?:块|块钱|元|人民币|rmb|美元|美金|刀|usd|百|千|k)?|"
+    r"(?:[一二两三四五六七八九十百千万\d]+(?:\.\d+)?)\s*"
+    r"(?:块|块钱|元|人民币|rmb|美元|美金|刀|usd)\s*"
+    r"(?:以内|以下|之内|内|左右|上下|出头|封顶|打住|档|预算)|"
+    r"(?:千元|百元)(?:以内|以下|之内|内|左右|档|级)|"
+    r"(?:\d{2,5}|[一二两三四五六七八九十]+[百千])\s*"
+    r"(?:块|块钱|元)?\s*(?:以内|以下|之内|内|打住|封顶)|"
+    r"(?:控制在|压在|卡在)\s*(?:[一二两三四五六七八九十百千万\d]+(?:\.\d+)?)\s*"
+    r"(?:块|块钱|元|百|千|k)?(?:以内|以下|左右)?",
+    re.I,
+)
+_PRESALES_FEATURE_PREF_RE = re.compile(
+    r"(?:是|为)?必须(?:的|要|得)|硬性(?:要求|条件)|刚需|必带|"
+    r"(?:必须|一定)(?:要|得)?(?:带|有|支持)|"
+    r"得(?:有|带|支持)?(?:主动)?(?:降噪|anc|麦克风|麦|背光|rgb|静音|无线|蓝牙|机械|防水|长续航|热插拔|三模|低延迟)|"
+    r"别的都?无所谓|其他都?无所谓|其余都?无所谓|不挑别的|不看别的|没别的要求|"
+    r"光靠.{0,10}(?:不算|不行)|被动隔音不算",
+    re.I,
+)
+_PRESALES_USAGE_SCENARIO_RE = re.compile(
+    r"(?:坐地铁|坐公交|通勤|上班|办公|打游戏|玩游戏|电竞|开会|上网课|学习|出差|跑步|运动|健身|剪辑|写代码|码字|宿舍|图书馆)用(?:的|途)?|"
+    r"(?:用来|拿来|用于)(?:坐地铁|通勤|办公|打游戏|玩游戏|听歌|看剧|开会|学习|出差|运动|码字)",
+    re.I,
+)
+_PRESALES_SCENARIO_FEATURE_RE = re.compile(
+    r"(?:主动)?降噪|anc|静音|无线|蓝牙|有线|机械|背光|rgb|续航|便携|轻巧|入耳|头戴",
+    re.I,
+)
+_PRESALES_AFTER_SALES_OR_FAULT_RE = re.compile(
+    r"退(?:货|款|钱|掉|回)|换货|无理由|订单|单号|DEMO-|物流|快递|签收|收货|"
+    r"保修|质保|发票|维修|寄修|返修|售后|人工|客服|规则|"
+    r"坏了?|故障|失灵|没反应|无响应|没声|没声音|无声|没有声音|不出声|听不见|听不到|不响|"
+    r"单耳|只有一边|断连|断开|连不上|配不上|掉线|搜不到|"
+    r"双击|连击|串键|乱码|滚轮.{0,4}(?:跳|坏|失灵|卡|回滚)|回滚|漂移|卡顿|跳帧|丢帧|"
+    r"光标不动|指针不动|杂音|电流声|啸叫|底噪|爆音|沙沙|滋滋|"
+    r"充不进|充不上|充不满|掉电|耗电快|没电|不存电|灯不亮|背光不亮|灯灭|"
+    r"按不动|点不动|打不出来|不灵敏|不好使|没效果|失效|异常|变差|减弱|不行了|用不了|不能用|"
+    r"排查|怎么修|咋修|修好|怎么办|咋办|咋整|怎么解决|解决不了|还是不行|没用|无效|"
+    r"怎么(?:调|设置|配对|连接|开启|关闭|切换)|"
+    r"夹耳|戴着难受|戴着不舒服|硌手|握着不舒服|手感太差|手感不喜欢|"
+    r"(?:我|这|那)(?:副|个|款|只|把|台)?(?:刚|新|之前|上次|昨天|前天)?(?:买的|入手的|用的)(?:耳机|鼠标|键盘)|"
+    r"我的(?:耳机|鼠标|键盘)|刚买的|新买的|"
+    r"(?:买了|用了)(?:[一二两三四五六七八九十\d]+[天周月年]|几天|半年)",
+    re.I,
+)
+_EXPLICIT_TROUBLESHOOT_ASK_RE = re.compile(
+    r"排查|怎么修|咋修|如何修|能修好|修得好|修一下|怎么解决|咋解决|"
+    r"怎么弄好|咋弄好|怎么检查|怎么查|能不能修|"
+    r"(?:先|能先|可以先)(?:帮我)?(?:看看怎么|修|调|测)|"
+    r"教我怎么(?:修|调|连|排)"
+)
+_ACTIVE_RETURN_CONTINUATION_RE = re.compile(
+    r"(?:还是|还|仍|仍然|依然|照旧|继续)(?:按|按照|用|以)[^，,。！？!?;；]{1,24}退|"
+    r"(?:退货?|申请)?(?:的)?(?:原因|理由)(?:先)?(?:别|不要|不用|不|暂不|暂时不)(?:改|换|变|动|修改|变更|更换)|"
+    r"(?:先)?(?:别|不要|不用|暂不|暂时不|不是在?|并不是在?)"
+    r"(?:改|换|变|动|修改|变更|更换)(?:这次|本次|原|旧|申请|退货)?(?:的)?(?:申请)?(?:原因|理由)|"
+    r"(?:这)?(?:只是|就是|仅|仅仅)?(?:补|补充)(?:一?句|一?下)|顺嘴说一?下|顺便补一?句|新增症状|"
+    r"(?:继续|还是|照常|照旧)退(?:货|掉)?|继续(?:走|办)(?:退货|这个退货)|退货(?:继续|不变|照旧)|"
+    r"(?:把)?(?:退货|申请)?(?:原因|理由)(?:改|换)(?:成|为)|"
+    r"(?:改|换)成[^，,。！？!?;；]{1,20}(?:退|吧)|"
+    r"(?:先)?(?:别|不要)(?:直接)?(?:提交|执行|办|创建入口|生成链接)"
+)
 
 
 def _is_presales_shopping_intent(text: str) -> bool:
-    """保守识别购前选品意图，让含特性词的售前咨询回退主模型走 recommend_products。"""
+    """保守识别购前选品意图，让含预算/特性偏好/场景的售前咨询走 recommend_products。"""
     src = (text or "").strip()
-    return bool(src and _PRESALES_SHOPPING_RE.search(src))
+    if not src:
+        return False
+    if _PRESALES_SHOPPING_RE.search(src):
+        return True
+    if has_safety_risk_term(src) or _PRESALES_AFTER_SALES_OR_FAULT_RE.search(src):
+        return False
+    if not _PRESALES_CATEGORY_RE.search(src):
+        return False
+    return bool(
+        _PRESALES_BUDGET_RE.search(src)
+        or _PRESALES_FEATURE_PREF_RE.search(src)
+        or (
+            _PRESALES_USAGE_SCENARIO_RE.search(src)
+            and _PRESALES_SCENARIO_FEATURE_RE.search(src)
+        )
+    )
+
+
+def _is_pure_presales_shopping_query(text: str) -> bool:
+    """识别零故障/零售后/零安全信号的纯售前选品提问，用于代码强制拦截误走 query_quality_support。"""
+    src = (text or "").strip()
+    if not src or has_safety_risk_term(src) or _PRESALES_AFTER_SALES_OR_FAULT_RE.search(src):
+        return False
+    return _is_presales_shopping_intent(src)
+
+
+def _is_active_return_supplement_turn(state: dict, text: str) -> bool:
+    """识别活跃退货流程中补充症状并保持/调整退货流程的轮次（保留安全风险与显式求排查放行）。"""
+    src = (text or "").strip()
+    if not src:
+        return False
+    if state.get("return_stage") not in {"collecting", "awaiting_confirmation"}:
+        return False
+    if not (state.get("return_has_request") or state.get("return_order_id")):
+        return False
+    if has_safety_risk_term(src):
+        return False
+    if _EXPLICIT_TROUBLESHOOT_ASK_RE.search(src):
+        return False
+    return bool(_ACTIVE_RETURN_CONTINUATION_RE.search(src))
 
 
 _PRIORITY_HANDOFF_SPLIT_RE = re.compile(
@@ -1028,6 +1134,8 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
             text = last.text.strip()
             if _is_presales_shopping_intent(text) and not has_safety_risk_term(text):
                 return None
+            if _is_active_return_supplement_turn(state, text):
+                return None
             has_prior_human = any(isinstance(m, HumanMessage) for m in messages[:-1])
             if not has_prior_human:
                 return self._deterministic_first_turn(
@@ -1236,8 +1344,33 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
             return shortcut
         if execution["next_tools"]:
             tools = [t for t in tools if t.name in execution["next_tools"]]
-        elif turn_tool_state(state)["suppress_recall_tool"]:
-            tools = [t for t in tools if t.name != "recall_issue_memory"]
+        else:
+            if turn_tool_state(state)["suppress_recall_tool"]:
+                tools = [t for t in tools if t.name != "recall_issue_memory"]
+            latest_human = next(
+                (m for m in reversed(state.get("messages") or []) if isinstance(m, HumanMessage)),
+                None,
+            )
+            latest_text = latest_human.text.strip() if latest_human is not None else ""
+            if latest_text:
+                if (
+                    "handle_return" in allowed_tools
+                    and _is_active_return_supplement_turn(state, latest_text)
+                ):
+                    tools = [
+                        t
+                        for t in tools
+                        if t.name not in {"query_quality_support", "record_issue_memory"}
+                    ]
+                elif (
+                    "recommend_products" in allowed_tools
+                    and _is_pure_presales_shopping_query(latest_text)
+                ):
+                    tools = [
+                        t
+                        for t in tools
+                        if t.name not in {"query_quality_support", "record_issue_memory"}
+                    ]
         return handler(request.override(tools=tools))
 
     def wrap_tool_call(self, request, handler):
@@ -1265,6 +1398,39 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
                 "code": "TOOL_BATCH_STATE_CHANGED",
                 "message": "调用与预检不一致，请重新核对当前状态。",
             }
+        if (
+            error is None
+            and decision["allowed"]
+            and request.tool_call["name"] == "query_quality_support"
+        ):
+            latest_human = next(
+                (
+                    m
+                    for m in reversed(request.state.get("messages") or [])
+                    if isinstance(m, HumanMessage)
+                ),
+                None,
+            )
+            latest_text = latest_human.text.strip() if latest_human is not None else ""
+            if _is_active_return_supplement_turn(request.state, latest_text):
+                error = {
+                    "code": "ACTIVE_RETURN_FLOW_GUARD",
+                    "message": (
+                        "当前会话正处于进行中的退货流程，且用户本轮是在补充症状并维持或调整退货申请，并未请求故障排查。"
+                        "请勿调用 query_quality_support，改用 handle_return"
+                        "（turn_kind='provide_information', is_return_request=false；"
+                        "若保持原原因用 reason_update='keep' 并通过 reported_facts 记录症状）"
+                        "继续退货引导。"
+                    ),
+                }
+            elif _is_pure_presales_shopping_query(latest_text):
+                error = {
+                    "code": "PRESALES_ROUTE_REQUIRED",
+                    "message": (
+                        "当前用户提问属于售前选品/导购需求（包含品类、预算或功能偏好且无设备故障描述），"
+                        "请调用 recommend_products 进行商品推荐，不要调用 query_quality_support。"
+                    ),
+                }
         if error is None and decision["allowed"]:
             started = time.perf_counter()
             outcome = "exception"
