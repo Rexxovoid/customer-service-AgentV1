@@ -34,18 +34,27 @@ from orderagent.support_symptoms import (
     QUESTION_SPLIT_RE,
     SNAPSHOT_CATEGORY_HINTS,
     adapt_experience_reply,
+    advice_is_bluetooth_only,
+    advice_is_usb_or_wired_only,
+    authoritative_connection_mode,
     build_connection_clarification_question,
     detect_assumed_unstated_mouse_usb_connection,
     extract_action_spans,
+    extract_explicit_environment,
+    has_ambiguous_wireless_without_mode,
+    has_excluded_bluetooth,
     has_explicit_model_code,
     has_known_connection,
     has_known_model,
     has_known_system,
     has_positive_bluetooth_connection,
     has_positive_term,
+    has_positive_usb_or_wired_connection,
     is_known_single_side_audio,
+    is_prior_advice_connection_superseded,
     normalize_connection_clarification,
     pick_low_risk_clarification,
+    strip_connection_tokens,
     symptom_label,
 )
 from orderagent.tools.issue_event_policy import save_resolution_before_end
@@ -319,11 +328,36 @@ def quality_question(fields: list[str]) -> str:
 
 
 def _merge_problem_environment(
-    previous_env: str, current_env: str, snapshot: dict | None
+    previous_env: str,
+    current_env: str,
+    snapshot: dict | None,
+    *,
+    latest_user: str = "",
 ) -> str:
-    """在同一问题内保留无冲突的已说明环境，避免多轮补信息后重复追问。"""
+    """在同一问题内保留无冲突的已说明环境；最新明确连接方式优先覆盖冲突旧连接并保留系统等无冲突事实。"""
     prev = (previous_env or "").strip()
     curr = (current_env or "").strip()
+    latest_mode = authoritative_connection_mode(latest_user)
+    if latest_mode is None and not (
+        has_positive_bluetooth_connection(latest_user)
+        or has_positive_usb_or_wired_connection(latest_user)
+    ):
+        latest_mode = authoritative_connection_mode(curr)
+    if latest_mode == "bluetooth":
+        prev = strip_connection_tokens(prev, mode="usb_wired")
+        curr = strip_connection_tokens(curr, mode="usb_wired")
+        if not has_positive_bluetooth_connection(curr):
+            curr = f"{curr} 蓝牙".strip() if curr else "蓝牙"
+    elif latest_mode == "usb_wired":
+        prev = strip_connection_tokens(prev, mode="bluetooth")
+        curr = strip_connection_tokens(curr, mode="bluetooth")
+        if latest_user and not has_positive_usb_or_wired_connection(curr):
+            if "接收器" in latest_user or "2.4" in latest_user.casefold():
+                curr = f"{curr} USB接收器".strip() if curr else "USB接收器"
+            elif "有线" in latest_user or "插线" in latest_user or "插着" in latest_user:
+                curr = f"{curr} 有线".strip() if curr else "有线"
+            elif "usb" in latest_user.casefold():
+                curr = f"{curr} USB".strip() if curr else "USB"
     if prev and curr:
         conflict = issue_facts(
             [
@@ -342,8 +376,13 @@ def _merge_problem_environment(
     else:
         merged = curr or prev
     facts = (snapshot or {}).get("current_facts") or {}
-    if facts and not (snapshot or {}).get("conflicts"):
+    snap_conflicts = (snapshot or {}).get("conflicts") or {}
+    if facts:
         for field_name in ("当前系统", "当前连接"):
+            if field_name in snap_conflicts:
+                continue
+            if field_name == "当前连接" and latest_mode is not None:
+                continue
             val = facts.get(field_name)
             if not val or val.casefold() in merged.casefold():
                 continue
@@ -360,6 +399,28 @@ def _merge_problem_environment(
             else:
                 merged = val
     return merged[:200].strip()
+
+
+def _sanitize_ungrounded_mouse_context(
+    query: SupportQuery,
+    effective_env: str,
+    grounded_user_text: str,
+) -> tuple[str, str]:
+    """当鼠标故障的真实用户原话未确认连接方式且未排除蓝牙时，剥离模型臆测的具体连接词。"""
+    if query.category != "mice" or not (grounded_user_text or "").strip():
+        return query.issue, effective_env
+    if (
+        has_known_connection(grounded_user_text)
+        or has_positive_usb_or_wired_connection(grounded_user_text)
+        or has_positive_bluetooth_connection(grounded_user_text)
+        or has_excluded_bluetooth(grounded_user_text)
+    ):
+        return query.issue, effective_env
+    clean_env = strip_connection_tokens(effective_env, mode="all")
+    if has_ambiguous_wireless_without_mode(grounded_user_text) and "无线" not in clean_env:
+        clean_env = f"{clean_env} 无线".strip() if clean_env else "无线"
+    clean_issue = strip_connection_tokens(query.issue, mode="all") or query.issue
+    return clean_issue, clean_env[:200].strip()
 
 
 def _snapshot_matches_category(snapshot: dict | None, category: str) -> bool:
@@ -532,9 +593,11 @@ class QualityDecisionContext:
     has_cached_handoff: bool = False
     conflict_fields: tuple[str, ...] = ()
     effective_env: str = ""
+    current_turn_env: str = ""
     attempts: tuple[str, ...] = ()
     latest_user: str = ""
     all_user_statements: tuple[str, ...] = ()
+    grounded_user_statements: tuple[str, ...] = ()
     safety_risk: bool = False
     fast_safety_handoff: bool = False
     last_advice: dict[str, Any] = field(default_factory=dict)
@@ -750,13 +813,21 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
     query = ctx.query
     if query is None:
         raise ValueError("retrieved=True 时必须提供 query")
-    has_prior_advice = bool(_last_advice_display_text(ctx.last_advice))
+    last_advice_text = _last_advice_display_text(ctx.last_advice)
+    prior_advice_superseded = is_prior_advice_connection_superseded(
+        last_advice_text,
+        ctx.latest_user,
+        ctx.current_turn_env or query.environment,
+    )
+    has_prior_advice = bool(last_advice_text) and not prior_advice_superseded
     remaining_last_actions = (
         _unconfirmed_last_advice_actions(ctx.last_advice, ctx.all_user_statements)
         if has_prior_advice
         else ()
     )
-    if ctx.selector_last_advice_feedback in {
+    if not has_prior_advice:
+        reported_last = False
+    elif ctx.selector_last_advice_feedback in {
         "not_reported",
         "partially_tried",
         "not_tried",
@@ -779,6 +850,34 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
         and not ctx.safety_risk
         and not reported_last
         and not already_asked_last
+    )
+    grounded_user_text = " ".join(
+        part
+        for part in (
+            ctx.grounded_user_statements
+            or query.original_statements
+            or ((ctx.latest_user,) if ctx.latest_user else ())
+        )
+        if part
+    )
+    sanitized_issue, sanitized_env = _sanitize_ungrounded_mouse_context(
+        query, ctx.effective_env, grounded_user_text
+    )
+    latest_conn_mode = authoritative_connection_mode(ctx.latest_user)
+    if latest_conn_mode == "bluetooth":
+        sanitized_issue = (
+            strip_connection_tokens(sanitized_issue, mode="usb_wired") or sanitized_issue
+        )
+        sanitized_env = strip_connection_tokens(sanitized_env, mode="usb_wired")
+        if not has_positive_bluetooth_connection(sanitized_env):
+            sanitized_env = f"{sanitized_env} 蓝牙".strip() if sanitized_env else "蓝牙"
+    elif latest_conn_mode == "usb_wired":
+        sanitized_issue = (
+            strip_connection_tokens(sanitized_issue, mode="bluetooth") or sanitized_issue
+        )
+        sanitized_env = strip_connection_tokens(sanitized_env, mode="bluetooth")
+    grounded_non_conn_text = (
+        strip_connection_tokens(grounded_user_text, mode="all") if grounded_user_text else ""
     )
 
     # 5A：知识检索抛出异常
@@ -839,7 +938,16 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
             and not has_prior_advice
             and not already_clarified_no_rule
         ):
-            known_text = " ".join([query.issue, ctx.effective_env, ctx.latest_user])
+            known_text = " ".join(
+                part
+                for part in (
+                    sanitized_issue,
+                    sanitized_env,
+                    ctx.latest_user,
+                    grounded_non_conn_text,
+                )
+                if part
+            )
             picked = _pick_selector_clarification(
                 ctx.selector_clarifying_question,
                 ctx.selector_clarifying_slot,
@@ -885,7 +993,9 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
             and ctx.rag_decision in {"not_applicable", "missing_information"}
             and not ctx.safety_risk
         ):
-            known_text = " ".join([query.issue, ctx.effective_env, ctx.latest_user])
+            known_text = " ".join(
+                part for part in (sanitized_issue, sanitized_env, ctx.latest_user) if part
+            )
             is_bluetooth_mouse = (
                 query.category == "mice" and has_positive_bluetooth_connection(known_text)
             )
@@ -903,10 +1013,10 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
                     )
                 else:
                     reason = POST_CLARIFY_MODEL_REASON if has_model else POST_CLARIFY_GENERAL_REASON
-            elif already_offered_after_tried:
+            elif already_offered_after_tried and not prior_advice_superseded:
                 reason = "已完成已给排查步骤且仍无其他适用规则"
             elif is_bluetooth_mouse:
-                if _already_asked_connection(ctx.asked_questions):
+                if _already_asked_connection(ctx.asked_questions) or prior_advice_superseded:
                     reason = f"{POST_CLARIFY_GENERAL_REASON}；{BLUETOOTH_MOUSE_NO_RULE_REASON}"
                 else:
                     reason = BLUETOOTH_MOUSE_NO_RULE_REASON
@@ -1048,11 +1158,14 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
     known_text = " ".join(
         part
         for part in (
-            query.issue,
-            query.environment,
-            ctx.effective_env,
+            sanitized_issue,
+            sanitized_env,
             ctx.latest_user,
-            *ctx.all_user_statements,
+            *(
+                ctx.grounded_user_statements
+                if ctx.grounded_user_statements
+                else ctx.all_user_statements
+            ),
         )
         if part
     )
@@ -1073,6 +1186,7 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
             branch="B16_RULE_CLARIFY",
             message=_with_handoff_suggestion(conn_q, ctx.question_count),
             error_code="",
+            reset_advice=prior_advice_superseded,
             append_clarification=conn_q,
             advice=clarify_advice,
             result_extras={
@@ -1459,15 +1573,45 @@ def create_support_tools(
         )
         prev_key = runtime.state.get("support_problem_key")
         switched_problem = bool(prev_key and prev_key != key) or new_issue
+        latest_user = query.original_statements[-1] if query.original_statements else ""
         previous_env = "" if new_issue else env_history.get(key, "")
         env_snapshot = (
             snapshot
             if not switched_problem and _snapshot_matches_category(snapshot, query.category)
             else None
         )
-        effective_env = _merge_problem_environment(previous_env, query.environment, env_snapshot)
+        snapshot_user_texts = (
+            tuple(
+                str(e.get("payload", {}).get("text") or "")
+                for e in (snapshot or {}).get("events", ())
+                if e.get("kind") in {"statement", "supplement", "feedback", "correction"}
+                and e.get("payload", {}).get("text")
+            )
+            if not switched_problem and not new_issue and snapshot
+            else ()
+        )
+        grounded_user_statements = tuple(
+            dict.fromkeys(
+                part
+                for part in (
+                    *snapshot_user_texts,
+                    *(query.original_statements if not switched_problem else (latest_user,)),
+                )
+                if part
+            )
+        )
+        grounded_user_text = " ".join(grounded_user_statements)
+        raw_current_env = query.environment
+        effective_env = _merge_problem_environment(
+            previous_env, raw_current_env, env_snapshot, latest_user=latest_user
+        )
+        sanitized_issue, effective_env = _sanitize_ungrounded_mouse_context(
+            query, effective_env, grounded_user_text
+        )
         if effective_env:
             env_history[key] = effective_env
+        elif key in env_history:
+            env_history.pop(key, None)
         historical = getattr(runtime.context, "historical_attempts", ())
         if new_issue:
             historical = ()
@@ -1480,30 +1624,39 @@ def create_support_tools(
             )
         attempts = list(dict.fromkeys([*historical, *history.get(key, [])]))
         last_advice = {} if switched_problem else dict(state.get("support_advice") or {})
+        last_advice_text = _last_advice_display_text(last_advice)
+        prior_superseded = is_prior_advice_connection_superseded(
+            last_advice_text, latest_user, raw_current_env
+        )
+        if prior_superseded:
+            latest_mode = (
+                authoritative_connection_mode(latest_user)
+                or authoritative_connection_mode(raw_current_env)
+            )
+            if latest_mode == "bluetooth":
+                attempts = [item for item in attempts if not advice_is_usb_or_wired_only(item)]
+            elif latest_mode == "usb_wired":
+                attempts = [item for item in attempts if not advice_is_bluetooth_only(item)]
+            if not has_known_system(effective_env) and has_known_system(grounded_user_text):
+                os_tokens = strip_connection_tokens(
+                    extract_explicit_environment(grounded_user_text), mode="all"
+                )
+                if os_tokens and os_tokens.casefold() not in effective_env.casefold():
+                    effective_env = f"{os_tokens} {effective_env}".strip()[:200]
+                    env_history[key] = effective_env
         query = query.model_copy(
             update={
+                "issue": sanitized_issue,
                 "environment": effective_env,
                 "attempted_solutions": attempts,
-                "last_displayed_advice": _last_advice_display_text(last_advice),
+                "last_displayed_advice": "" if prior_superseded else last_advice_text,
             }
-        )
-        latest_user = query.original_statements[-1] if query.original_statements else ""
-        snapshot_user_texts = (
-            tuple(
-                str(e.get("payload", {}).get("text") or "")
-                for e in (snapshot or {}).get("events", ())
-                if e.get("kind") in {"statement", "supplement", "feedback"}
-                and e.get("payload", {}).get("text")
-            )
-            if not switched_problem and not new_issue and snapshot
-            else ()
         )
         all_user_statements = tuple(
             dict.fromkeys(
                 part
                 for part in (
-                    *snapshot_user_texts,
-                    *(query.original_statements if not switched_problem else (latest_user,)),
+                    *grounded_user_statements,
                     query.issue,
                 )
                 if part
@@ -1576,9 +1729,11 @@ def create_support_tools(
             if snapshot and snapshot.get("conflicts")
             else (),
             effective_env=effective_env,
+            current_turn_env=raw_current_env,
             attempts=tuple(attempts),
             latest_user=latest_user,
             all_user_statements=all_user_statements,
+            grounded_user_statements=grounded_user_statements,
             safety_risk=safety_risk,
             fast_safety_handoff=fast_safety_handoff,
             last_advice=last_advice,
