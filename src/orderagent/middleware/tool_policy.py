@@ -286,6 +286,102 @@ def _match_priority_explicit_handoff(text: str, state: dict) -> str | None:
     return None
 
 
+_ORDER_STATUS_INQUIRY_RE = re.compile(
+    r"发没发|发了没|发了吗|发出来没|发出去|发货|寄出|物流|快递|运单|签收|到哪了|到货|"
+    r"查单|查一下单|查订单|订单状态|订单进度|"
+    r"(?:订单号|单号).{0,8}(?:找不[到着]|忘[了记]|丢了|没记住|没有)|"
+    r"(?:找不[到着]|忘[了记]|没记住).{0,8}(?:订单号|单号)",
+    re.I,
+)
+_EXPLICIT_ORDER_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:DEMO|RETURN)-[A-Z]{2}-O-\d+(?![A-Za-z0-9])|"
+    r"(?<![A-Za-z0-9])[A-Z]{2,}-[A-Z0-9]+-[A-Z0-9-]{2,}(?![A-Za-z0-9])",
+)
+_REPLY_CLAUSE_SPLIT_RE = re.compile(r"[，,。！？!?;；\n]+")
+_MEMORY_SCOPE_QUALIFIER_RE = re.compile(
+    r"历史(?:咨询|对话|聊天)?(?:记忆|记录)|咨询(?:历史)?(?:记忆|记录)|聊天记录|对话记录"
+)
+_HARD_MISLEADING_ORDER_DB_CLAIM_RE = re.compile(
+    r"(?:您|你)?名下(?:暂时)?(?:没|没有|无|暂无|未)(?:查到|找到|查询到|记录|有).{0,6}订单|"
+    r"(?:查不到|查不出|没查到|没有查到|未查到|未查询到|未检索到|未能查到|无(?:法)?查(?:询)?到|"
+    r"没找到|没有找到|未找到|找不到).{0,10}(?:您|你)?名下.{0,8}订单|"
+    r"(?:订单系统|物流系统|系统里?|后台|数据库)(?:中|里)?(?:暂时)?(?:没|没有|无|暂无|未|查不|找不|无法查).{0,10}订单"
+)
+_UNQUALIFIED_NO_ORDER_FOUND_RE = re.compile(
+    r"(?:查不到|查不出|没查到|没有查到|未查到|未查询到|未检索到|未能查到|无(?:法)?查(?:询)?到|"
+    r"没找到|没有找到|未找到|找不到).{0,16}(?:订单记录|订单信息|订单号|订单)|"
+    r"(?:暂时(?:没有|无)|暂无|没有|无)(?:关于)?(?:您|你)?(?:的|名下的|相关)?(?:任何)?订单记录"
+)
+_HONEST_LOST_ORDER_ID_MEMORY_REPLY = (
+    "目前仅核对了历史咨询记忆，历史咨询记忆中未保存您的订单号；"
+    "当前暂不支持按账号直接检索订单和物流系统，需要完整订单号才能查询发货进度。"
+    "麻烦您查看下单短信、邮件或购物平台的订单详情页，把订单号发给我，我拿到后立即为您查询。"
+)
+_HONEST_LOST_ORDER_ID_DIRECT_REPLY = (
+    "当前暂不支持按账号或商品名称直接检索订单和物流系统，需要完整订单号才能查询发货进度。"
+    "麻烦您查看下单短信、邮件或购物平台的订单详情页，把订单号发给我，我拿到后立即为您查询。"
+)
+
+
+def _is_lost_order_id_inquiry_without_id(text: str) -> bool:
+    """判断用户是否在未提供订单号的情况下询问发货/物流/订单状态。"""
+    src = (text or "").strip()
+    if not src or _EXPLICIT_ORDER_ID_RE.search(src):
+        return False
+    return bool(_ORDER_STATUS_INQUIRY_RE.search(src))
+
+
+def _contains_misleading_order_db_claim(reply: str) -> bool:
+    """检测未调用 query_order 时的草稿回复是否把无记录说成查询过订单系统/名下无订单。"""
+    src = (reply or "").strip()
+    if not src:
+        return False
+    for clause in _REPLY_CLAUSE_SPLIT_RE.split(src):
+        piece = clause.strip()
+        if not piece:
+            continue
+        if _HARD_MISLEADING_ORDER_DB_CLAIM_RE.search(piece):
+            return True
+        if _UNQUALIFIED_NO_ORDER_FOUND_RE.search(piece) and not _MEMORY_SCOPE_QUALIFIER_RE.search(
+            piece
+        ):
+            return True
+    return False
+
+
+def _rewrite_misleading_lost_order_reply(
+    state: dict, latest: HumanMessage, reply: str
+) -> str | None:
+    """当用户未给单号查发货、本轮未调用 query_order 且回复含误导性查单口径时，确定性纠偏。"""
+    if not _is_lost_order_id_inquiry_without_id(latest.text):
+        return None
+    messages = state.get("messages") or []
+    start = next(
+        (i for i in range(len(messages) - 1, -1, -1) if messages[i] is latest),
+        -1,
+    )
+    if start < 0:
+        return None
+    turn_messages = messages[start + 1 :]
+    called_tools: set[str] = set()
+    for msg in turn_messages:
+        if isinstance(msg, ToolMessage) and msg.name:
+            called_tools.add(msg.name)
+        elif isinstance(msg, AIMessage) and msg.tool_calls:
+            for call in msg.tool_calls:
+                if call.get("name"):
+                    called_tools.add(call["name"])
+    if "query_order" in called_tools:
+        return None
+    if not called_tools <= {"recall_issue_memory", "record_issue_memory"}:
+        return None
+    if not _contains_misleading_order_db_claim(reply):
+        return None
+    if "recall_issue_memory" in called_tools:
+        return _HONEST_LOST_ORDER_ID_MEMORY_REPLY
+    return _HONEST_LOST_ORDER_ID_DIRECT_REPLY
+
+
 def _loop_breaker_message(tool_name: str | None) -> str:
     """重复无效调用熔断后的安全回复：绝不伪造业务结果，引导精简重试或转人工。"""
     if tool_name == "query_quality_support":
@@ -623,6 +719,24 @@ class BusinessToolPolicyMiddleware(AgentMiddleware):
         if isinstance(last, AIMessage) and not last.tool_calls and last.text.strip():
             updated_text = last.text
             changed = False
+            if latest is not None:
+                guarded_reply = _rewrite_misleading_lost_order_reply(state, latest, updated_text)
+                if guarded_reply is not None:
+                    emit_diagnostic(
+                        "tool_execution_diagnostic",
+                        {
+                            "stage": "lost_order_id_reply_guard",
+                            "policy_version": (state.get("tool_execution") or {}).get(
+                                "policy_version"
+                            ),
+                            "tool": "query_order",
+                            "executed": False,
+                            "outcome": "rewritten_misleading_order_lookup_claim",
+                            "error_code": "ORDER_ID_REQUIRED_MEMORY_SCOPE",
+                        },
+                    )
+                    updated_text = guarded_reply
+                    changed = True
             if finish == "length":
                 emit_diagnostic(
                     "model_output_diagnostic",

@@ -506,10 +506,16 @@ _OS_FAMILY_SPECS: tuple[tuple[str, str], ...] = (
     ("Linux", _OS_LINUX_BOUNDED_PAT),
 )
 _CONN_BLUETOOTH_PAT = r"蓝牙|bluetooth"
-_CONN_RECEIVER_PAT = r"(?:usb\s*)?接收器|2\.4\s?g"
-_CONN_WIRED_PAT = r"有线|插线"
-_CONN_USB_EXTRACT_PAT = r"(?<![a-z])usb(?!\s*(?:接收器|口?充电|线充电|充电))"
+_CONN_RECEIVER_PAT = r"(?:usb\s*)?小?接收器|2\.4\s?g"
+_CONN_WIRED_PAT = r"有线|插线|插(?:着|了)(?:一?根)?线"
+_CONN_USB_EXTRACT_PAT = r"(?<![a-z])usb(?!\s*(?:小?接收器|口?充电|线充电|充电线?))"
 _CONN_WIRELESS_PAT = r"无线"
+_COLLOQUIAL_DONGLE_PAT = r"小豆豆|小接收器|小接头|\bdongle\b"
+_COLLOQUIAL_WIRELESS_RE = re.compile(
+    r"(?:不用|不要|不|没|没有|未|无)(?:用|去|需要?)?插(?:东西|线|usb|接口|电脑|接头|小头)|"
+    r"(?:不用|不要|不|没|没有|未|无)(?:用|去|需要?)?接线",
+    re.I,
+)
 _CONN_EXTRACTION_SPECS: tuple[tuple[str, str], ...] = (
     ("蓝牙", _CONN_BLUETOOTH_PAT),
     ("USB接收器", _CONN_RECEIVER_PAT),
@@ -585,9 +591,11 @@ _ENV_TOKEN_ALT = _join_patterns(
     _CONN_WIRELESS_PAT,
 )
 _ENV_NEGATION_PREFIX_RE = re.compile(
-    r"(?:不是|非|并非|不用|没用|没有用|未用|从不用|从没用|没怎么用|不走|不连|没连|没有连|未连|"
-    r"不接|没接|没有接|未接|不开|没开|没有开|未开|不支持|不带|排除(?:了|掉)?|没有|无|别|不要)"
-    r"(?:通过|用|连|接|开|走|是|过)?(?:的|这|那|个|这个|那个|我的|你的)?"
+    r"(?:(?:不是|非|并非|不用|没用|没有用|未用|从不用|从没用|没怎么用|不走|不连|没连|没有连|未连|"
+    r"不接|没接|没有接|未接|不开|没开|没有开|未开|不插|没插|没有插|未插|"
+    r"不支持|不带|排除(?:了|掉)?|没有|无|别|不要)"
+    r"(?:通过|用|连|接|开|走|插|着|了|是|过)?(?:的|这|那|个|这个|那个|我的|你的)?|"
+    r"(?:不|没|未)(?:用|走|连|接|开|插)?)"
     rf"(?:(?:{_ENV_TOKEN_ALT})(?:的)?\s*(?:[、和及与或]|或者|还是)\s*)?$",
     re.I,
 )
@@ -711,6 +719,29 @@ def has_explicit_model_code(text: str) -> bool:
 
 
 _BLUETOOTH_ENV_RE = re.compile(_CONN_BLUETOOTH_PAT, re.I)
+_USB_OR_WIRED_ENV_RE = re.compile(
+    _join_patterns(
+        _CONN_WIRED_PAT,
+        _CONN_RECEIVER_PAT,
+        _COLLOQUIAL_DONGLE_PAT,
+        r"(?<![a-z])usb(?!\s*(?:口?充电|线充电|充电线?))",
+        r"type-?c",
+        r"3\.5",
+    ),
+    re.I,
+)
+_STRIP_USB_WIRED_CONN_RE = re.compile(
+    r"(?:有线(?:鼠标|连接)?|插线|插(?:着|了)(?:一?根)?线|"
+    r"(?:2\.4\s?g\s*[/、与和]?\s*)?(?:usb\s*)?接收器|"
+    r"2\.4\s?g|\bdongle\b|"
+    r"(?<![a-z])usb(?![a-z])(?:\s*(?:连接|接口|端口|有线))?|"
+    r"type-?c|3\.5\s?mm?)",
+    re.I,
+)
+_STRIP_BLUETOOTH_CONN_RE = re.compile(
+    r"(?:蓝牙(?:配对|连接|鼠标)?|\bbluetooth\b)",
+    re.I,
+)
 
 
 def has_known_connection(text: str) -> bool:
@@ -721,6 +752,60 @@ def has_known_connection(text: str) -> bool:
 def has_positive_bluetooth_connection(text: str) -> bool:
     """判断文本是否正向明确说明使用蓝牙连接，排除“不是蓝牙/未连蓝牙/排除了蓝牙”等表达。"""
     return _has_positive_env(text, _BLUETOOTH_ENV_RE)
+
+
+def has_positive_usb_or_wired_connection(text: str) -> bool:
+    """判断文本是否正向明确说明使用有线/USB/2.4G接收器连接，排除“不插线/没插线/不是USB”等表达。"""
+    return _has_positive_env(text, _USB_OR_WIRED_ENV_RE)
+
+
+def has_ambiguous_wireless_without_mode(text: str) -> bool:
+    """判断文本是否仅用口语无线表述（如“不用插东西/不插线/无线”）且未明确蓝牙或接收器、未排除蓝牙。"""
+    src = (text or "").strip()
+    if not src:
+        return False
+    if (
+        has_known_connection(src)
+        or has_positive_bluetooth_connection(src)
+        or has_positive_usb_or_wired_connection(src)
+        or has_excluded_bluetooth(src)
+    ):
+        return False
+    return bool(_has_positive_env(src, _WIRELESS_RE) or _COLLOQUIAL_WIRELESS_RE.search(src))
+
+
+def authoritative_connection_mode(text: str) -> str | None:
+    """提取文本中单一明确且无冲突的连接大类（bluetooth 或 usb_wired），含糊或并存返回 None。"""
+    has_bt = has_positive_bluetooth_connection(text)
+    has_usb = has_positive_usb_or_wired_connection(text)
+    if has_bt and not has_usb:
+        return "bluetooth"
+    if has_usb and not has_bt:
+        return "usb_wired"
+    return None
+
+
+def strip_connection_tokens(text: str, *, mode: str = "all") -> str:
+    """从环境或文本中移除冲突/未证实的连接方式词，保留系统、品牌与型号等无冲突上下文。"""
+    src = str(text or "")
+    if not src.strip():
+        return ""
+    cleaned = src
+    changed = False
+    if mode in {"usb_wired", "all"}:
+        next_val, count = _STRIP_USB_WIRED_CONN_RE.subn(" ", cleaned)
+        if count:
+            cleaned = next_val
+            changed = True
+    if mode in {"bluetooth", "all"}:
+        next_val, count = _STRIP_BLUETOOTH_CONN_RE.subn(" ", cleaned)
+        if count:
+            cleaned = next_val
+            changed = True
+    if not changed:
+        return src.strip()
+    cleaned = re.sub(r"[/、,，;；]+", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def has_known_system(text: str) -> bool:
@@ -1349,12 +1434,63 @@ def _reply_positively_covers_bluetooth(reply: str) -> bool:
     return False
 
 
+_BLUETOOTH_ADVICE_ACTION_RE = re.compile(
+    r"蓝牙|bluetooth|重新配对|取消.{0,4}配对|移除.{0,4}配对|删除.{0,4}配对|忽略此设备",
+    re.I,
+)
+
+
+def advice_is_usb_or_wired_only(advice_text: str) -> bool:
+    """判断既往展示建议是否仅面向 USB/有线/接收器排查（未正向覆盖蓝牙分支）。"""
+    src = (advice_text or "").strip()
+    if not src:
+        return False
+    return bool(_MOUSE_USB_ONLY_ADVICE_RE.search(src)) and not _reply_positively_covers_bluetooth(
+        src
+    )
+
+
+def advice_is_bluetooth_only(advice_text: str) -> bool:
+    """判断既往展示建议是否仅面向蓝牙排查（不含 USB/有线/接收器拔插步骤）。"""
+    src = (advice_text or "").strip()
+    if not src:
+        return False
+    if _MOUSE_USB_ONLY_ADVICE_RE.search(src):
+        return False
+    return _reply_positively_covers_bluetooth(src) or bool(
+        _BLUETOOTH_ADVICE_ACTION_RE.search(src)
+    )
+
+
+def is_prior_advice_connection_superseded(
+    last_advice_text: str, latest_user: str, current_env: str = ""
+) -> bool:
+    """判断最新用户表述/连接纠偏是否使既往单连接排查建议失效（USB→蓝牙 或 蓝牙→有线/USB接收器）。"""
+    if not (last_advice_text or "").strip():
+        return False
+    mode = authoritative_connection_mode(latest_user)
+    if mode is None and not (
+        has_positive_bluetooth_connection(latest_user)
+        or has_positive_usb_or_wired_connection(latest_user)
+    ):
+        mode = authoritative_connection_mode(current_env)
+    if mode == "bluetooth" and advice_is_usb_or_wired_only(last_advice_text):
+        return True
+    if mode == "usb_wired" and advice_is_bluetooth_only(last_advice_text):
+        return True
+    return False
+
+
 def detect_assumed_unstated_mouse_usb_connection(reply: str, user_context: str) -> bool:
     """检测鼠标故障在用户未说明连接方式且未排除蓝牙时，回复是否仅给出 USB/有线/接收器排查。"""
     src = (reply or "").strip()
     if not src:
         return False
-    if has_known_connection(user_context) or has_excluded_bluetooth(user_context):
+    if (
+        has_known_connection(user_context)
+        or has_positive_usb_or_wired_connection(user_context)
+        or has_excluded_bluetooth(user_context)
+    ):
         return False
     if not _MOUSE_USB_ONLY_ADVICE_RE.search(src):
         return False
@@ -1367,8 +1503,8 @@ def build_connection_clarification_question(category: str, known_text: str) -> s
     """生成完整且口语化的连接方式单问，确保未排除蓝牙时始终涵盖蓝牙选项。"""
     cat_noun = {"headphones": "耳机", "mice": "鼠标", "keyboards": "键盘"}.get(category, "设备")
     low = (known_text or "").casefold()
-    if _has_positive_env(low, _WIRELESS_RE):
-        return f"这款{cat_noun}目前是用蓝牙还是 USB 接收器连接的？"
+    if _has_positive_env(low, _WIRELESS_RE) or _COLLOQUIAL_WIRELESS_RE.search(low):
+        return f"这款{cat_noun}目前是用蓝牙还是 USB/2.4G 接收器连接的？"
     if category in {"mice", "keyboards"}:
         return f"这款{cat_noun}目前是通过有线、2.4G/USB 接收器还是蓝牙连接的？"
     return f"这款{cat_noun}目前是通过蓝牙、2.4G/USB 接收器还是有线连接的？"
