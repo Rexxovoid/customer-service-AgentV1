@@ -1115,7 +1115,7 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
     confirmed_bt_mouse = (
         query.category == "mice" and authoritative_connection_mode(bt_known_text) == "bluetooth"
     )
-    if confirmed_bt_mouse:
+    if confirmed_bt_mouse and knowledge.data_origin == "ragflow_retrieval":
         rule_text = " ".join(
             part
             for part in (knowledge.applicability, knowledge.answer, knowledge.customer_reply)
