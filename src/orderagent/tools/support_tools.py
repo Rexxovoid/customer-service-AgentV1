@@ -1600,12 +1600,27 @@ def create_support_tools(
             if not switched_problem and not new_issue and snapshot
             else ()
         )
+        same_active_problem = bool(prev_key) and not switched_problem and not new_issue
+        if same_active_problem:
+            reset_idx = -1
+            for idx, msg in enumerate(state["messages"]):
+                if (isinstance(msg, ToolMessage) and msg.name == "end_support_session") or (
+                    isinstance(msg, AIMessage) and msg.text.startswith("本次咨询已结束。")
+                ):
+                    reset_idx = idx
+            problem_user_texts = tuple(
+                m.text
+                for m in state["messages"][reset_idx + 1 :]
+                if isinstance(m, HumanMessage) and m.text
+            )
+        else:
+            problem_user_texts = (latest_user,) if latest_user else ()
         grounded_user_statements = tuple(
             dict.fromkeys(
                 part
                 for part in (
                     *snapshot_user_texts,
-                    *(query.original_statements if not switched_problem else (latest_user,)),
+                    *problem_user_texts,
                 )
                 if part
             )
@@ -1666,7 +1681,8 @@ def create_support_tools(
             dict.fromkeys(
                 part
                 for part in (
-                    *grounded_user_statements,
+                    *snapshot_user_texts,
+                    *(query.original_statements if not switched_problem else (latest_user,)),
                     query.issue,
                 )
                 if part
