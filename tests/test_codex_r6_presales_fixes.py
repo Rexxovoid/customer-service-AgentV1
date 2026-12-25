@@ -75,6 +75,8 @@ def presales_tool(recommender: ProductRecommender) -> PresalesRecommendTool:
         ("帮我挑耳机，主动降噪，1000块以内，入耳头戴都行。", False),
         ("帮我挑耳机，主动降噪，1000块以内，头戴或入耳都可以。", False),
         ("帮我挑耳机，主动降噪，1000块以内，头戴/入耳都行。", False),
+        ("帮我挑耳机，主动降噪，1000块以内，头戴或者入耳也行。", False),
+        ("帮我挑耳机，主动降噪，1000块以内，头戴或入耳也可以。", False),
         ("帮我挑耳机，主动降噪，1000块以内，佩戴方式不限。", False),
         ("帮我挑耳机，主动降噪，1000块以内，不限定戴法。", False),
         ("上下班挤地铁用的耳机，1k以内，得有ANC，别的没啥要求，给瞅瞅呗", True),
@@ -457,6 +459,17 @@ def _make_relaxed_800_tool_msg_with_samsung_level_u(call_id: str) -> ToolMessage
                 "Samsung Level U Wireless：无主动降噪依据，约 504 元。"
             ),
         ),
+        (
+            "single-turn-relaxed-passive-only-qualified",
+            None,
+            "800块以内的降噪耳机看看",
+            (
+                "Phiaton PS202NC（具备主动降噪（非被动隔音），约 641 元）。\n"
+                "Spracht Konf-X-Buds ANC-3010（具备主动降噪（区别于被动隔音），约 576 元）。\n"
+                "Samsung Level U Wireless：资料只写了被动隔音，"
+                "属于被动隔音（非主动降噪），约 504 元。"
+            ),
+        ),
     ],
 )
 def test_r6_turn_cards_strips_samsung_level_u_across_multiturn_and_prose_layouts(
@@ -601,6 +614,63 @@ def test_r6_turn_cards_controls_for_positive_exclusion_header_negated_passive_an
     assert len(cards_ms) == 1
     assert len(cards_ms[0]["products"]) == 2
     assert all(p["category_name"] == "鼠标" for p in cards_ms[0]["products"])
+
+    # 5) Gate 1A 零误杀：有效 ANC 卡片含“非被动隔音/区别于被动隔音/而非单纯被动隔音/不是靠被动隔音”
+    #    以及未要求主动降噪时的“具备被动隔音设计”均必须保留；中文数词正向引出标题亦保留首款
+    cards_anc_phrase_safe = turn_cards(
+        [
+            HumanMessage(content="帮我挑耳机，主动降噪，1000块以内，不要头戴", id="h-anc-safe"),
+            tool_call("recommend_products", {"category": "耳机"}, "call-in-ear-header"),
+            in_ear_tool,
+            AIMessage(
+                content=(
+                    "已排除头戴式，目前有 2 款入耳式主动降噪耳机：\n"
+                    "1. Phiaton PS202NC：具备主动降噪（非被动隔音），而非单纯被动隔音，约641元。\n"
+                    "2. Spracht Konf-X-Buds ANC-3010：具备主动降噪（区别于被动隔音），"
+                    "不是靠被动隔音，约576元。"
+                )
+            ),
+        ],
+        "h-anc-safe",
+    )
+    assert len(cards_anc_phrase_safe) == 1
+    assert [p["id"] for p in cards_anc_phrase_safe[0]["products"]] == ["HP-P-0153", "HP-P-0111"]
+
+    cards_cn_num_hdr = turn_cards(
+        [
+            HumanMessage(content="不要头戴的了，塞耳朵里的有吗", id="h-cn-hdr"),
+            tool_call("recommend_products", {"category": "耳机"}, "call-in-ear-header"),
+            in_ear_tool,
+            AIMessage(
+                content=(
+                    "已排除头戴式，以下两款入耳式耳机：\n"
+                    "1. Phiaton PS202NC — 约 641 元\n"
+                    "2. Spracht Konf-X-Buds ANC-3010 — 约 576 元"
+                )
+            ),
+        ],
+        "h-cn-hdr",
+    )
+    assert len(cards_cn_num_hdr) == 1
+    assert [p["id"] for p in cards_cn_num_hdr[0]["products"]] == ["HP-P-0153", "HP-P-0111"]
+
+    cards_passive_ok = turn_cards(
+        [
+            HumanMessage(content="600块以内的无线入耳耳机推荐一款", id="h-passive-ok"),
+            tool_call("recommend_products", {"category": "耳机"}, "call-passive-ok"),
+            _make_relaxed_800_tool_msg_with_samsung_level_u("call-passive-ok"),
+            AIMessage(
+                content=(
+                    "Phiaton PS202NC（有线，约 641 元）。\n"
+                    "Spracht Konf-X-Buds ANC-3010（约 576 元）。\n"
+                    "Samsung Level U Wireless：无线入耳式，具备被动隔音设计，约 504 元。"
+                )
+            ),
+        ],
+        "h-passive-ok",
+    )
+    assert len(cards_passive_ok) == 1
+    assert SAMSUNG_LEVEL_U_ID in [p["id"] for p in cards_passive_ok[0]["products"]]
 
 
 # =============================================================================

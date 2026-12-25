@@ -1443,7 +1443,7 @@ def _build_wear_and_indifferent_patterns() -> tuple[
     wear_list = rf"{wear_unit}(?:{_NEG_LIST_SEP_STRICT_RE_PART}{wear_unit})*"
 
     indiff_suffix = (
-        r"(?:都|全|皆|两者|两种|统统)?"
+        r"(?:都|全|皆|两者|两种|统统|也)?"
         r"(?:行|可以|可|成|能接受|都能接受|无所谓|不挑|不限|不限定|随便|随意|没问题|"
         r"(?<![a-z0-9])(?:ok|fine|either)(?![a-z0-9]))"
     )
