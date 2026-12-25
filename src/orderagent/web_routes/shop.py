@@ -23,6 +23,7 @@ from orderagent.repositories.chat_repository import ChatConflict
 from orderagent.repositories.product_recommender import (
     CANONICAL_BRAND_ALIASES,
     canonicalize_brand_key,
+    query_excludes_non_anc,
     query_requires_active_noise_cancelling,
 )
 from orderagent.web_routes import (
@@ -141,6 +142,7 @@ _RE_PREFIX_EXCLUSION = re.compile(
 )
 _RE_POST_EXCLUSION_STRONG = re.compile(
     r"(?:不推荐|不予推荐|不做推荐|暂不推荐|未推荐|不建议)"
+    r"(?:优先|重点|首选)?"
     r"(?:该款|这款|此款|它|其|该型号|该耳机|该鼠标|该键盘|购买|选择|入手|考虑|使用|作为推荐)?"
     r"(?=\s*(?:$|[，,。！？!?;；）)\r\n]))|"
     r"(?:不列入推荐|未列入推荐|不纳入推荐|未纳入推荐|不作推荐|不作为推荐|不计入推荐|不算在推荐|不适合推荐)|"
@@ -148,9 +150,17 @@ _RE_POST_EXCLUSION_STRONG = re.compile(
     r"(?:排除|剔除|过滤掉|筛掉|筛除)(?:了)?(?:该款|这款|此款|它|其|该型号|该耳机|该鼠标|该键盘)?"
     r"(?=\s*(?:$|[，,。！？!?;；）)\r\n]))|"
     r"排除在[^\n，,。！？!?;；]{0,12}外|"
+    r"(?:不符合|不满足)(?:您|你|用户)?(?:所)?(?:说|提|要)?(?:的)?"
+    r"(?:[“「\"][^”」\"]{0,24}[”」\"])(?:的?(?:要求|条件|需求|标准|限制))?|"
     r"(?:不符合|不满足)(?:您|你|用户)?(?:的)?(?:[“「\"][^”」\"]{0,24}[”」\"])?(?:的)?"
     r"(?:必须)?(?:主动降噪|降噪|预算|有线|无线|蓝牙|头戴|入耳|机械|品牌|筛选|全部)?(?:的)?"
     r"(?:要求|条件|需求|标准|限制)|"
+    r"(?:按(?:您|你|用户)?(?:的)?(?:要求|条件|需求)[^，,。！？!?;；\r\n]{0,6})?"
+    r"(?:不合适|不适用|不适合)(?=\s*(?:$|[，,。！？!?;；）)\r\n]))|"
+    r"(?:列出|列出来|放出来|提到)?仅(?:作|作为|供)对比|"
+    r"(?:无|缺少|缺乏|没有)主动降噪依据|"
+    r"(?:未|没有|无)明确(?:标注|标明|记载|写明)?主动降噪|"
+    r"(?<!并非)(?<!不是)(?<!不属)(?<!绝)非主动降噪|"
     r"(?<![a-z])(?:not\s+recommended|excluded\s+from|does\s+not\s+meet|doesn['’]t\s+meet)(?![a-z])",
     re.I,
 )
@@ -163,8 +173,13 @@ _RE_POST_EXCLUSION_NON_RELAXED = re.compile(
     re.I,
 )
 _RE_SUMMARY_LINE_START = re.compile(
-    r"^\s*(?:提示|注意|说明|提醒|总结|综上|补充|备注|需要说明|以上|这几款|这两款|这\d+款|"
-    r"如果|您如果|你如果|需要的话|想戴|偏入耳|⚠️)",
+    r"^\s*(?:提示|注意|说明|提醒|总结|综上|补充|备注|需要说明|几点说明|另外|以上|"
+    r"这几款|这两款|这\d+款|如果|您如果|你如果|需要的话|想戴|偏入耳|⚠️)",
+    re.I,
+)
+_RE_ITEM_DETAIL_CONTINUATION = re.compile(
+    r"^\s*(?:未满足的条件|2016\s*年?历史参考价|历史参考价|佩戴方式|主动降噪|"
+    r"无主动降噪|缺少主动降噪|未明确标注|原文|资料)",
     re.I,
 )
 
@@ -179,6 +194,7 @@ class _ProductCardEvent:
     action: str | None
     applied_features: tuple[str, ...]
     candidate_reasons: dict[str, tuple[str, ...]]
+    candidate_relaxed_gaps: dict[str, tuple[str, ...]]
 
 
 def _message_text(message) -> str:
@@ -525,10 +541,30 @@ def _is_mention_excluded(
             tail = post_slice[tail_sep + 1 :] if tail_sep != -1 else post_slice
             if _RE_PREFIX_EXCLUSION.search(tail):
                 post_slice = post_slice[: tail_sep + 1] if tail_sep != -1 else ""
-    # 截断到空行、通用总结行或下一段排除小标题之前，避免误污染最后一款商品
+    # 截断到空行（除非紧跟同商品明细段落且非总结/排除小标题）、通用总结行或下一段排除小标题之前
     blank_match = re.search(r"\r?\n\s*\r?\n", post_slice)
     if blank_match:
-        post_slice = post_slice[: blank_match.start()]
+        after_blank = post_slice[blank_match.end() :]
+        first_after_line = after_blank.splitlines()[0].strip() if after_blank.strip() else ""
+        keep_detail_block = bool(
+            first_after_line
+            and not _RE_SUMMARY_LINE_START.match(first_after_line)
+            and not (
+                first_after_line.endswith(("：", ":"))
+                and _RE_EXCLUSION_HEADER.search(first_after_line)
+            )
+            and (
+                next_other_start < len(answer_text)
+                or _RE_ITEM_DETAIL_CONTINUATION.match(first_after_line)
+            )
+        )
+        if not keep_detail_block:
+            post_slice = post_slice[: blank_match.start()]
+        else:
+            # 最多向后保留一个明细段落，遇到第二处空行仍截断，避免污染末尾总结
+            second_blank = re.search(r"\r?\n\s*\r?\n", after_blank)
+            if second_blank:
+                post_slice = post_slice[: blank_match.end() + second_blank.start()]
     lines = post_slice.splitlines(keepends=True)
     scoped_parts: list[str] = []
     for idx, seg in enumerate(lines):
@@ -548,13 +584,52 @@ def _is_mention_excluded(
     return False
 
 
+def _has_verified_anc_reason(reasons: tuple[str, ...]) -> bool:
+    return any("主动降噪" in reason and "非主动降噪" not in reason for reason in reasons)
+
+
 def _filter_card_for_user_anc_constraint(
-    event: _ProductCardEvent, *, user_wants_anc: bool
+    event: _ProductCardEvent,
+    *,
+    user_wants_anc: bool,
+    user_excludes_non_anc: bool = False,
 ) -> dict | None:
-    """兜底校验：用户明确要求主动降噪但工具误按泛“降噪”检索时，剔除仅被动隔音候选。"""
+    """兜底校验：用户要求主动降噪或明确拒绝非主动降噪时，剔除无主动降噪依据的候选。"""
     card = event.card
     if card is None:
         return None
+
+    # 1) 用户明确拒绝非主动降噪/被动隔音或将主动降噪设为硬要求时，即使放宽结果也不透出无ANC耳机候选
+    if (
+        user_excludes_non_anc
+        and event.action in {"recommend", "no_match_relaxed"}
+        and (event.candidate_reasons or event.candidate_relaxed_gaps)
+    ):
+        kept = []
+        for product in card["products"]:
+            cat_name = product.get("category_name") or event.applied_category_name
+            if cat_name and cat_name != "耳机":
+                kept.append(product)
+                continue
+            pid = str(product.get("id") or "")
+            gaps = event.candidate_relaxed_gaps.get(pid, ())
+            reasons = event.candidate_reasons.get(pid, ())
+            lacks_anc_in_gap = any("主动降噪" in gap for gap in gaps)
+            if lacks_anc_in_gap:
+                continue
+            if reasons and not _has_verified_anc_reason(reasons):
+                continue
+            kept.append(product)
+        if len(kept) != len(card["products"]):
+            if not kept:
+                return None
+            return {
+                **card,
+                "total_matches": len(kept),
+                "products": kept,
+            }
+
+    # 2) 用户明确要求主动降噪但工具误按泛“降噪”检索时，剔除仅被动隔音候选
     if (
         not user_wants_anc
         or event.action != "recommend"
@@ -566,9 +641,8 @@ def _filter_card_for_user_anc_constraint(
     kept = [
         product
         for product in card["products"]
-        if any(
-            "主动降噪" in reason and "非主动降噪" not in reason
-            for reason in event.candidate_reasons.get(str(product.get("id") or ""), ())
+        if _has_verified_anc_reason(
+            event.candidate_reasons.get(str(product.get("id") or ""), ())
         )
     ]
     if len(kept) == len(card["products"]):
@@ -783,7 +857,9 @@ def turn_cards(messages, message_id: str) -> list[dict]:
     if start is None:
         return []
 
-    user_wants_anc = query_requires_active_noise_cancelling(_message_text(messages[start]))
+    human_text = _message_text(messages[start])
+    user_wants_anc = query_requires_active_noise_cancelling(human_text)
+    user_excludes_non_anc = query_excludes_non_anc(human_text)
     order_cards: list[dict] = []
     seen_orders: set[str] = set()
     call_to_batch: dict[str, int] = {}
@@ -855,13 +931,20 @@ def turn_cards(messages, message_id: str) -> list[dict]:
             )
             action = data.get("action") if isinstance(data.get("action"), str) else None
             candidate_reasons: dict[str, tuple[str, ...]] = {}
+            candidate_relaxed_gaps: dict[str, tuple[str, ...]] = {}
             if message.name == "recommend_products" and isinstance(data.get("candidates"), list):
                 for cand in data["candidates"][:5]:
                     if isinstance(cand, dict) and cand.get("product_id"):
+                        pid = str(cand["product_id"])
                         reasons = cand.get("matched_reasons")
                         if isinstance(reasons, list):
-                            candidate_reasons[str(cand["product_id"])] = tuple(
+                            candidate_reasons[pid] = tuple(
                                 str(r) for r in reasons if isinstance(r, str)
+                            )
+                        gaps = cand.get("relaxed_gaps")
+                        if isinstance(gaps, list):
+                            candidate_relaxed_gaps[pid] = tuple(
+                                str(g) for g in gaps if isinstance(g, str)
                             )
             if has_ai_batches:
                 call_batch = call_to_batch.get(message.tool_call_id)
@@ -878,6 +961,7 @@ def turn_cards(messages, message_id: str) -> list[dict]:
                     action=action,
                     applied_features=applied_features,
                     candidate_reasons=candidate_reasons,
+                    candidate_relaxed_gaps=candidate_relaxed_gaps,
                 )
             )
 
@@ -910,7 +994,11 @@ def turn_cards(messages, message_id: str) -> list[dict]:
 
     pre_aligned: list[tuple[_ProductCardEvent, dict]] = []
     for ev in selected_events:
-        card = _filter_card_for_user_anc_constraint(ev, user_wants_anc=user_wants_anc)
+        card = _filter_card_for_user_anc_constraint(
+            ev,
+            user_wants_anc=user_wants_anc,
+            user_excludes_non_anc=user_excludes_non_anc,
+        )
         if card is not None:
             pre_aligned.append((ev, card))
 
