@@ -689,6 +689,122 @@ def test_r6_bug1_reverse_control_wired_mouse_keeps_normal_usb_advice_and_ask_las
     assert not gw.requests
 
 
+def test_r6_bug1_four_turn_mouse_without_issue_repository_preserves_turn2_usb_grounding(tmp_path):
+    """回归：issue_repository=None 时 4 轮鼠标会话须保留第 2 轮已确认 USB，第 4 轮不得误剥离。"""
+    seen_envs: list[str] = []
+    kb_step1 = SupportKnowledge(
+        id="R6-4T-USB-1",
+        category="mice",
+        question="鼠标左键没反应",
+        answer="拔下鼠标USB线稍等几秒再直连电脑USB口测试，不要经过扩展坞。",
+        customer_reply="先把鼠标USB线拔下来等几秒，直接插到电脑USB口再试试。",
+        applicability="Windows 电脑 USB 有线鼠标",
+        source={"handling": "basic_troubleshooting"},
+        data_origin="local",
+    )
+    kb_step2 = SupportKnowledge(
+        id="R6-4T-USB-2",
+        category="mice",
+        question="鼠标左键没反应备用排查",
+        answer="换一个电脑自带的USB接口或在另一台电脑上对照测试，请勿拆机。",
+        customer_reply="再换一个电脑自带USB口或换台电脑对照测一下，请勿拆机。",
+        applicability="Windows 电脑 USB 有线鼠标",
+        source={"handling": "basic_troubleshooting"},
+        data_origin="local",
+    )
+
+    class FourTurnRepo:
+        def find(self, query: SupportQuery):
+            seen_envs.append(query.environment)
+            if "usb" not in query.environment.casefold():
+                return SupportKnowledge(
+                    id="R6-4T-CL",
+                    category="mice",
+                    question="鼠标左键没反应",
+                    answer="需先确认连接方式。",
+                    customer_reply="",
+                    applicability="Windows 鼠标",
+                    source={"handling": "clarify"},
+                    missing_information=["需核对的条件：usb / 有线"],
+                    data_origin="local",
+                )
+            if kb_step1.answer not in query.attempted_solutions:
+                return kb_step1
+            return kb_step2
+
+    gw = RecordingGateway()
+    graph = create_order_agent(
+        Settings(after_sales_db_path=tmp_path / "r6_4t.db"),
+        model=ScriptedChatModel(
+            responses=[
+                tool_call(
+                    "query_quality_support",
+                    {"category": "mice", "issue": "左键点不动", "environment": "Windows 11"},
+                    "ft-1",
+                ),
+                tool_call(
+                    "query_quality_support",
+                    {
+                        "category": "mice",
+                        "issue": "左键点不动",
+                        "environment": "USB",
+                        "is_question": False,
+                    },
+                    "ft-2",
+                ),
+                tool_call(
+                    "query_quality_support",
+                    {"category": "mice", "issue": "左键点不动", "environment": "USB"},
+                    "ft-3",
+                ),
+                tool_call(
+                    "query_quality_support",
+                    {"category": "mice", "issue": "左键点不动", "environment": "USB"},
+                    "ft-4",
+                ),
+            ]
+        ),
+        handoff_gateway=gw,
+        support_repository=FourTurnRepo(),
+        issue_repository=None,
+    )
+    cfg = {"configurable": {"thread_id": "t-r6-4t"}}
+    ctx = ToolContext(user_id=USER.user_id, conversation_id="conv-r6-4t")
+
+    s1 = graph.invoke(
+        {"messages": [HumanMessage(content="我这鼠标在Windows 11电脑上左键点不动了", id="ft-m1")]},
+        config=cfg,
+        context=ctx,
+    )
+    assert s1["support_phase"] == "awaiting_information"
+
+    s2 = graph.invoke(
+        {"messages": [HumanMessage(content="是插USB线直接连电脑的", id="ft-m2")]},
+        config=cfg,
+        context=ctx,
+    )
+    assert s2["support_phase"] == "advised"
+    assert s2["support_advice"]["id"] == "R6-4T-USB-1"
+
+    s3 = graph.invoke(
+        {"messages": [HumanMessage(content="我拔下来重插了还是点不动，还有别的招吗", id="ft-m3")]},
+        config=cfg,
+        context=ctx,
+    )
+    assert s3["support_phase"] == "advised"
+    assert s3["support_advice"]["id"] == "R6-4T-USB-2"
+
+    s4 = graph.invoke(
+        {"messages": [HumanMessage(content="换了个接口还是不行", id="ft-m4")]},
+        config=cfg,
+        context=ctx,
+    )
+    assert s4["support_phase"] == "awaiting_information"
+    assert "不用重复试" in s4["messages"][-1].text
+    assert "USB" in seen_envs[-1]
+    assert not gw.requests
+
+
 # =====================================================================
 # Bug 2 (P2): 忘单号记忆查询口径守卫（recall_issue_memory + tool_policy）
 # =====================================================================
