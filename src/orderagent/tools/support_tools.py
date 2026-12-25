@@ -41,6 +41,7 @@ from orderagent.support_symptoms import (
     has_known_connection,
     has_known_model,
     has_known_system,
+    has_positive_bluetooth_connection,
     has_positive_term,
     is_known_single_side_audio,
     normalize_connection_clarification,
@@ -62,6 +63,9 @@ NO_RULE_CLARIFY_REASON = "low_risk_no_applicable_rule_missing_context"
 OFFER_HANDOFF_AFTER_TRIED_REASON = "low_risk_post_advice_tried_no_applicable_rule"
 POST_CLARIFY_MODEL_REASON = "补充条件后仍无适用规则；已核对但缺对应型号可验证步骤"
 POST_CLARIFY_GENERAL_REASON = "补充条件后仍无适用规则；已核对但缺对应型号或条件可验证步骤"
+BLUETOOTH_MOUSE_NO_RULE_REASON = (
+    "蓝牙鼠标当前故障暂无自助排查资料覆盖（有别于USB有线/接收器排查）"
+)
 ASK_LAST_ADVICE_RESULT = (
     "刚才给你的排查步骤你试过了吗？方便告诉我结果，"
     "如果都试过还是不行我可以帮你转人工处理。"
@@ -253,7 +257,19 @@ def transfer_support(
             message = "售后资料查询暂时没有响应。" + message
         elif code in {"KNOWLEDGE_NO_RULE", "RAG_NO_CANDIDATES", "RAG_NO_APPLICABLE_RULE"}:
             tail = "，无需重复描述刚才的情况。" if connected else "。"
-            if POST_CLARIFY_MODEL_REASON in reason:
+            if BLUETOOTH_MOUSE_NO_RULE_REASON in reason:
+                if POST_CLARIFY_GENERAL_REASON in reason:
+                    message = (
+                        "已核对您补充的信息，"
+                        "当前知识库暂未覆盖蓝牙鼠标该故障的自助排查步骤（不套用USB鼠标排查）"
+                        f"{tail}"
+                    ) + message
+                else:
+                    message = (
+                        "当前知识库暂未覆盖蓝牙鼠标该故障的自助排查步骤（不套用USB鼠标排查）"
+                        f"{tail}"
+                    ) + message
+            elif POST_CLARIFY_MODEL_REASON in reason:
                 message = f"已核对您补充的信息，目前缺少对应型号的可验证排查步骤{tail}" + message
             elif POST_CLARIFY_GENERAL_REASON in reason:
                 message = (
@@ -863,16 +879,45 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
                     ),
                 )
         reason = RAG_ERROR_MESSAGES.get(code, "知识服务异常，无法核实适用规则")
-        if code == "RAG_NO_APPLICABLE_RULE" and ctx.rag_decision in {
-            "not_applicable",
-            "missing_information",
-        }:
+        bt_diagnostic: tuple[str, dict[str, Any]] | None = None
+        if (
+            code == "RAG_NO_APPLICABLE_RULE"
+            and ctx.rag_decision in {"not_applicable", "missing_information"}
+            and not ctx.safety_risk
+        ):
+            known_text = " ".join([query.issue, ctx.effective_env, ctx.latest_user])
+            is_bluetooth_mouse = (
+                query.category == "mice" and has_positive_bluetooth_connection(known_text)
+            )
             if already_clarified_no_rule:
-                known_text = " ".join([query.issue, ctx.effective_env, ctx.latest_user])
                 has_model = "型号" in " ".join(ctx.asked_questions) or has_known_model(known_text)
-                reason = POST_CLARIFY_MODEL_REASON if has_model else POST_CLARIFY_GENERAL_REASON
+                if is_bluetooth_mouse and not has_model:
+                    reason = f"{POST_CLARIFY_GENERAL_REASON}；{BLUETOOTH_MOUSE_NO_RULE_REASON}"
+                    bt_diagnostic = (
+                        "rag_diagnostic",
+                        {
+                            "stage": "no_applicable_rule_handoff",
+                            "error_code": code,
+                            "failure_reasons": ["BLUETOOTH_MOUSE_KB_GAP"],
+                        },
+                    )
+                else:
+                    reason = POST_CLARIFY_MODEL_REASON if has_model else POST_CLARIFY_GENERAL_REASON
             elif already_offered_after_tried:
                 reason = "已完成已给排查步骤且仍无其他适用规则"
+            elif is_bluetooth_mouse:
+                if _already_asked_connection(ctx.asked_questions):
+                    reason = f"{POST_CLARIFY_GENERAL_REASON}；{BLUETOOTH_MOUSE_NO_RULE_REASON}"
+                else:
+                    reason = BLUETOOTH_MOUSE_NO_RULE_REASON
+                bt_diagnostic = (
+                    "rag_diagnostic",
+                    {
+                        "stage": "no_applicable_rule_handoff",
+                        "error_code": code,
+                        "failure_reasons": ["BLUETOOTH_MOUSE_KB_GAP"],
+                    },
+                )
         return QualityDecision(
             action=QualityAction.HANDOFF,
             branch="B10_RETRIEVAL_ERROR_HANDOFF",
@@ -880,6 +925,7 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
             error_code=code,
             safety_risk=ctx.safety_risk,
             persist_histories=False,
+            diagnostic=bt_diagnostic,
         )
 
     # 5B：本地知识检索返回 None
