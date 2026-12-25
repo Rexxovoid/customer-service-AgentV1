@@ -717,6 +717,27 @@ def _pick_selector_clarification(
     return valid_slot, text, _SLOT_FIELD_LABELS[valid_slot]
 
 
+_REDUNDANT_BT_CONN_CLARIFY_RE = re.compile(
+    r"连接方式|怎么连|如何连|纯蓝牙|"
+    r"(?:usb|2\.4\s?g|接收器|有线|插线)|"
+    r"蓝牙.{0,12}(?:还是|或|或者).{0,12}(?:接收器|有线|usb|2\.4\s?g)",
+    re.I,
+)
+_NON_CONN_CLARIFY_SLOT_RE = re.compile(r"系统|操作系统|windows|macos|型号|品牌", re.I)
+
+
+def _is_redundant_bt_connection_clarify(missing_information: list[str] | tuple[str, ...]) -> bool:
+    """判断澄清列表是否全部在重复追问连接方式/是否支持USB接收器（而非系统或型号）。"""
+    items = [str(item or "").strip() for item in missing_information if str(item or "").strip()]
+    if not items:
+        return False
+    return all(
+        bool(_REDUNDANT_BT_CONN_CLARIFY_RE.search(item))
+        and not _NON_CONN_CLARIFY_SLOT_RE.search(item)
+        for item in items
+    )
+
+
 def _make_ask_last_result_decision(
     branch: str,
     remaining_last_actions: tuple[str, ...],
@@ -1087,6 +1108,44 @@ def decide_quality_action(ctx: QualityDecisionContext) -> QualityDecision:
             safety_risk=False,
             persist_histories=False,
         )
+
+    bt_known_text = " ".join(
+        part for part in (sanitized_issue, sanitized_env, ctx.latest_user) if part
+    )
+    confirmed_bt_mouse = (
+        query.category == "mice" and authoritative_connection_mode(bt_known_text) == "bluetooth"
+    )
+    if confirmed_bt_mouse:
+        rule_text = " ".join(
+            part
+            for part in (knowledge.applicability, knowledge.answer, knowledge.customer_reply)
+            if part
+        )
+        redundant_bt_clarify = handling == "clarify" and _is_redundant_bt_connection_clarify(
+            knowledge.missing_information
+        )
+        if advice_is_usb_or_wired_only(rule_text) or redundant_bt_clarify:
+            bt_reason = (
+                f"{POST_CLARIFY_GENERAL_REASON}；{BLUETOOTH_MOUSE_NO_RULE_REASON}"
+                if _already_asked_connection(ctx.asked_questions) or prior_advice_superseded
+                else BLUETOOTH_MOUSE_NO_RULE_REASON
+            )
+            return QualityDecision(
+                action=QualityAction.HANDOFF,
+                branch="B10_RETRIEVAL_ERROR_HANDOFF",
+                reason=f"RAG_NO_APPLICABLE_RULE：{bt_reason}",
+                error_code="RAG_NO_APPLICABLE_RULE",
+                safety_risk=False,
+                persist_histories=False,
+                diagnostic=(
+                    "rag_diagnostic",
+                    {
+                        "stage": "no_applicable_rule_handoff",
+                        "error_code": "RAG_NO_APPLICABLE_RULE",
+                        "failure_reasons": ["BLUETOOTH_MOUSE_KB_GAP"],
+                    },
+                ),
+            )
 
     advice = knowledge.model_dump(mode="json")
     if handling == "clarify":
